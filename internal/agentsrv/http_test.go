@@ -606,36 +606,55 @@ func TestStalledDownloadsLeavePairingRoom(t *testing.T) {
 
 func TestDownloadsOverTheClientLimitWait(t *testing.T) {
 	t.Parallel()
-	const wait = 200 * time.Millisecond
-	ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = wait }})
+	t.Run("refused after the wait", func(t *testing.T) {
+		t.Parallel()
+		const wait = 200 * time.Millisecond
+		ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = wait }})
+		holdDownloads(t, ts.localURL())
+
+		start := time.Now()
+		resp := responseHead(t, sendRequest(t, ts.localURL(), "/download/a2a-serve"))
+		answered := time.Since(start)
+
+		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+			t.Fatalf("GET /download/a2a-serve over the client's limit = %d with Retry-After %q, want %d with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), http.StatusServiceUnavailable)
+		}
+		if answered < wait {
+			t.Fatalf("GET /download/a2a-serve over the client's limit answered after %v, want it to wait %v", answered, wait)
+		}
+	})
+	t.Run("served once a download ends", func(t *testing.T) {
+		t.Parallel()
+		// The server sees a download end only once a write to its closed
+		// connection fails, which a loaded host may delay for long.
+		ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = time.Hour }})
+		held := holdDownloads(t, ts.localURL())
+
+		waiting := sendRequest(t, ts.localURL(), "/download/a2a-serve")
+		if err := held[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		served := responseHead(t, waiting)
+
+		if served.StatusCode != http.StatusOK {
+			t.Fatalf("GET /download/a2a-serve once a download of the client ended status = %d, want %d", served.StatusCode, http.StatusOK)
+		}
+	})
+}
+
+// holdDownloads starts as many downloads as one client may make from u, and
+// returns their connections, which read nothing past the head.
+func holdDownloads(t *testing.T, u string) []net.Conn {
+	t.Helper()
 	var held []net.Conn
 	for range maxDownloadsPerClient {
-		conn := sendRequest(t, ts.localURL(), "/download/a2a-serve")
+		conn := sendRequest(t, u, "/download/a2a-serve")
 		if resp := responseHead(t, conn); resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET /download/a2a-serve status = %d, want %d", resp.StatusCode, http.StatusOK)
 		}
 		held = append(held, conn)
 	}
-
-	start := time.Now()
-	refused := sendRequest(t, ts.localURL(), "/download/a2a-serve")
-	resp := responseHead(t, refused)
-	answered := time.Since(start)
-	waiting := sendRequest(t, ts.localURL(), "/download/a2a-serve")
-	if err := held[0].Close(); err != nil {
-		t.Fatal(err)
-	}
-	served := responseHead(t, waiting)
-
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("GET /download/a2a-serve over the client's limit = %d with Retry-After %q, want %d with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), http.StatusServiceUnavailable)
-	}
-	if answered < wait {
-		t.Fatalf("GET /download/a2a-serve over the client's limit answered after %v, want it to wait %v", answered, wait)
-	}
-	if served.StatusCode != http.StatusOK {
-		t.Fatalf("GET /download/a2a-serve once a download of the client ended status = %d, want %d", served.StatusCode, http.StatusOK)
-	}
+	return held
 }
 
 // responseHead reads the head of the response on conn.
