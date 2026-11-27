@@ -95,6 +95,7 @@ type AfterCall struct {
 	ID        string `json:"id,omitempty"`
 	Kind      string `json:"kind,omitempty"`
 	Title     string `json:"title,omitempty"`
+	MCP       string `json:"mcp,omitempty"`
 	Status    string `json:"status,omitempty"`
 	Output    string `json:"output,omitempty"`
 	Truncated bool   `json:"truncated,omitempty"`
@@ -844,7 +845,15 @@ func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolReques
 	}
 	// Approval for RequireConfirmation tools already happened in hooks/beforeTool.
 	toolCtx := agent.NewToolContext(inv.invCtx, "", nil, &toolconfirmation.ToolConfirmation{Confirmed: true})
-	res, err := runnable.Run(toolCtx, args)
+	res, err := b.runBeforeToolCallbacks(inv, toolCtx, t, args)
+	if res == nil && err == nil {
+		res, err = runnable.Run(toolCtx, args)
+	}
+	replaced, cbErr := b.runAfterToolCallbacks(inv, toolCtx, t, args, res, err)
+	if replaced != nil || cbErr != nil {
+		res = replaced
+		err = cbErr
+	}
 	if err != nil {
 		slog.Error("ADK tool failed", "tool", toolName, "error", err)
 		return nil, nil, fmt.Errorf("tool error: %w", err)
@@ -897,30 +906,12 @@ func (p sandboxToolProxy) Name() string        { return p.name }
 func (p sandboxToolProxy) Description() string { return p.description }
 func (p sandboxToolProxy) IsLongRunning() bool { return false }
 
-func (b *A2AServeBackend) resolveToolForHook(agentName, mcpTool, title, kind string, sa *SandboxAgent) tool.Tool {
-	var candidates []tool.Tool
-	if sa != nil {
-		candidates = append(candidates, sa.Tools()...)
+func (b *A2AServeBackend) findHostTool(agentName, mcpTool string, sa *SandboxAgent) tool.Tool {
+	short, ok := strings.CutPrefix(mcpTool, "host.")
+	if !ok || short == "" {
+		return nil
 	}
-	b.mu.Lock()
-	if entry := b.agents[agentName]; entry != nil {
-		for _, t := range entry.tools {
-			candidates = append(candidates, t)
-		}
-	}
-	b.mu.Unlock()
-
-	mcpShort := strings.TrimPrefix(mcpTool, "host.")
-	for _, t := range candidates {
-		if mcpShort != "" && t.Name() == mcpShort {
-			return t
-		}
-		if t.Name() != "" && strings.Contains(title, t.Name()) {
-			return t
-		}
-	}
-	proxyName := firstNonEmpty(mcpTool, kind, title, "sandbox_tool")
-	return sandboxToolProxy{name: proxyName, description: title}
+	return b.findTool(agentName, short, sa)
 }
 
 func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSession, agentName string, params *BeforeToolParams) (*BeforeToolResult, error) {
@@ -936,21 +927,35 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 	if inv != nil {
 		sa = inv.agent
 	}
-	resolved := b.resolveToolForHook(agentName, call.MCP, call.Title, call.Kind, sa)
-	toolArgs := map[string]any{
-		"id":      call.ID,
-		"kind":    call.Kind,
-		"title":   call.Title,
-		"command": call.Command,
-		"mcp":     call.MCP,
-	}
 
 	decision := "allow"
 	message := ""
+	logTool := firstNonEmpty(call.MCP, call.Kind, call.Title, "sandbox_tool")
 
-	if inv != nil {
+	if strings.HasPrefix(call.MCP, "host.") {
+		// Before/after-tool callbacks for host MCP tools run in callADKTool with
+		// real arguments and results; hooks/beforeTool only handles confirmation.
+		if hostTool := b.findHostTool(agentName, call.MCP, sa); hostTool != nil {
+			logTool = hostTool.Name()
+			if ct, ok := hostTool.(ConfirmableTool); ok && ct.RequiresConfirmation() {
+				decision = "ask"
+				message = fmt.Sprintf("explicit user approval required for %s", firstNonEmpty(call.MCP, hostTool.Name(), call.Title))
+			}
+		}
+	} else if inv != nil {
+		proxy := sandboxToolProxy{
+			name:        logTool,
+			description: call.Title,
+		}
+		toolArgs := map[string]any{
+			"id":      call.ID,
+			"kind":    call.Kind,
+			"title":   call.Title,
+			"command": call.Command,
+			"mcp":     call.MCP,
+		}
 		toolCtx := agent.NewToolContext(inv.invCtx, call.ID, nil, nil)
-		override, err := b.runBeforeToolCallbacks(inv, toolCtx, resolved, toolArgs)
+		override, err := b.runBeforeToolCallbacks(inv, toolCtx, proxy, toolArgs)
 		if err != nil {
 			decision = "deny"
 			message = err.Error()
@@ -964,13 +969,6 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 		}
 	}
 
-	if decision == "allow" {
-		if ct, ok := resolved.(ConfirmableTool); ok && ct.RequiresConfirmation() {
-			decision = "ask"
-			message = fmt.Sprintf("explicit user approval required for %s", firstNonEmpty(call.MCP, resolved.Name(), call.Title))
-		}
-	}
-
 	b.recordHook(HookEvent{
 		Hook:      "beforeTool",
 		ContextID: params.Context,
@@ -979,7 +977,7 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 		Decision:  decision,
 		Message:   message,
 	})
-	slog.Info("hooks/beforeTool", "context", params.Context, "task", params.Task, "tool", resolved.Name(), "decision", decision)
+	slog.Info("hooks/beforeTool", "context", params.Context, "task", params.Task, "tool", logTool, "decision", decision)
 	return &BeforeToolResult{Decision: decision, Message: message}, nil
 }
 
@@ -992,21 +990,25 @@ func (b *A2AServeBackend) handleAfterTool(_ context.Context, _ *mcp.ServerSessio
 	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
 		inv = nil
 	}
-	if inv != nil {
-		resolved := b.resolveToolForHook(agentName, "", call.Title, call.Kind, inv.agent)
+	if inv != nil && !strings.HasPrefix(call.MCP, "host.") {
+		proxy := sandboxToolProxy{
+			name:        firstNonEmpty(call.MCP, call.Kind, call.Title, "sandbox_tool"),
+			description: call.Title,
+		}
 		toolCtx := agent.NewToolContext(inv.invCtx, call.ID, nil, nil)
 		toolArgs := map[string]any{
 			"id":    call.ID,
 			"kind":  call.Kind,
 			"title": call.Title,
+			"mcp":   call.MCP,
 		}
 		resultMap := map[string]any{
 			"status":    call.Status,
 			"output":    call.Output,
 			"truncated": call.Truncated,
 		}
-		if err := b.runAfterToolCallbacks(inv, toolCtx, resolved, toolArgs, resultMap); err != nil {
-			slog.Warn("after_tool callback returned error", "tool", resolved.Name(), "error", err)
+		if _, err := b.runAfterToolCallbacks(inv, toolCtx, proxy, toolArgs, resultMap, nil); err != nil {
+			slog.Warn("after_tool callback returned error", "tool", proxy.Name(), "error", err)
 		}
 	}
 
@@ -1056,22 +1058,24 @@ func (b *A2AServeBackend) runBeforeToolCallbacks(inv *activeInvocation, toolCtx 
 	return nil, nil
 }
 
-func (b *A2AServeBackend) runAfterToolCallbacks(inv *activeInvocation, toolCtx agent.Context, t tool.Tool, args, result map[string]any) error {
+func (b *A2AServeBackend) runAfterToolCallbacks(inv *activeInvocation, toolCtx agent.Context, t tool.Tool, args, result map[string]any, toolErr error) (map[string]any, error) {
 	for _, p := range b.effectivePlugins(inv) {
 		if cb := p.AfterToolCallback(); cb != nil {
-			if _, err := cb(toolCtx, t, args, result, nil); err != nil {
-				return err
+			res, err := cb(toolCtx, t, args, result, toolErr)
+			if res != nil || err != nil {
+				return res, err
 			}
 		}
 	}
 	if inv.agent != nil {
 		for _, cb := range inv.agent.AfterToolCallbacks() {
-			if _, err := cb(toolCtx, t, args, result, nil); err != nil {
-				return err
+			res, err := cb(toolCtx, t, args, result, toolErr)
+			if res != nil || err != nil {
+				return res, err
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func (b *A2AServeBackend) runBeforeModelCallbacks(inv *activeInvocation, cbCtx agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {

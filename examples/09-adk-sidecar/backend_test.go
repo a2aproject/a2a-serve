@@ -460,8 +460,11 @@ func TestMCPToolsAndHooks(t *testing.T) {
 	if got := len(backend.HookEvents()); got != 4 {
 		t.Fatalf("len(Backend.HookEvents()) = %d, want 4", got)
 	}
-	if got := len(guardrail.ToolResults()); got != 1 {
-		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want 1", got)
+	if got := len(guardrail.ToolResults()); got != 2 {
+		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want 2", got)
+	}
+	if got := guardrail.ToolResults()[0].Tool; got != "get_deployment_policy" {
+		t.Fatalf("GuardrailPlugin.ToolResults()[0].Tool = %q, want %q", got, "get_deployment_policy")
 	}
 }
 
@@ -666,6 +669,209 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 	}
 	if got := decodeJSONMap(t, body)["result"].(map[string]any)["decision"]; got != "allow" {
 		t.Fatalf("reviewer hooks/beforeTool decision = %v, want %q", got, "allow")
+	}
+}
+
+func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
+	t.Parallel()
+	upstream := newMockGeminiUpstream(t)
+
+	var mu sync.Mutex
+	var beforeTools []string
+	var afterTools []string
+	var seenBeforeArgs map[string]any
+	var seenAfterResult map[string]any
+
+	cbPlugin, err := plugin.New(plugin.Config{
+		Name: "host-tool-cbs",
+		BeforeToolCallback: func(_ agent.Context, tl tool.Tool, args map[string]any) (map[string]any, error) {
+			mu.Lock()
+			beforeTools = append(beforeTools, tl.Name())
+			mu.Unlock()
+			if tl.Name() != "echo" {
+				return nil, nil
+			}
+			mu.Lock()
+			seenBeforeArgs = map[string]any{"text": args["text"]}
+			mu.Unlock()
+			if args["text"] == "shortcircuit" {
+				return map[string]any{"result": "short-circuited by beforeTool"}, nil
+			}
+			args["text"] = "edited:" + args["text"].(string)
+			return nil, nil
+		},
+		AfterToolCallback: func(_ agent.Context, tl tool.Tool, _ map[string]any, result map[string]any, _ error) (map[string]any, error) {
+			mu.Lock()
+			afterTools = append(afterTools, tl.Name())
+			mu.Unlock()
+			if tl.Name() != "echo" {
+				return nil, nil
+			}
+			mu.Lock()
+			seenAfterResult = result
+			mu.Unlock()
+			if result["result"] == "host echo: edited:replace-me" {
+				return map[string]any{"result": "replaced by afterTool"}, nil
+			}
+			return nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("plugin.New() error = %v, want nil", err)
+	}
+
+	backend := startTestBackend(t, upstream.server.URL, cbPlugin)
+	tools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
+	if err != nil {
+		t.Fatalf("DefaultADKTools() error = %v, want nil", err)
+	}
+	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		Name:    "coder",
+		Backend: backend,
+		Tools:   tools,
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
+	}
+	backend.RegisterInvocation("ctx-cb", newTestInvocationContext(t, "ctx-cb", coder), coder)
+	t.Cleanup(func() { backend.UnregisterInvocation("ctx-cb") })
+
+	toolsURL := backend.ToolsURL("coder")
+	baseHdrs := map[string]string{
+		"Accept":                "application/json, text/event-stream",
+		"Content-Type":          "application/json",
+		adksidecar.HeaderToken:  backend.HostToken(),
+		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
+	}
+	status, hdrs, body := postJSON(t, toolsURL, baseHdrs, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "test", "version": "1.0"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("initialize status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	sessionHdrs := func(origin, ctxID string) map[string]string {
+		h := map[string]string{
+			"Accept":                "application/json, text/event-stream",
+			"Content-Type":          "application/json",
+			adksidecar.HeaderToken:  backend.HostToken(),
+			adksidecar.HeaderOrigin: origin,
+			"Mcp-Session-Id":        hdrs.Get("Mcp-Session-Id"),
+			"Mcp-Protocol-Version":  "2025-06-18",
+		}
+		if ctxID != "" {
+			h[adksidecar.HeaderContext] = ctxID
+		}
+		return h
+	}
+	status, _, body = postJSON(t, toolsURL, sessionHdrs(adksidecar.OriginSidecar, ""), map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/initialized",
+	})
+	if status != http.StatusAccepted {
+		t.Fatalf("notifications/initialized status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
+	}
+
+	// Shell command containing "echo" in its title must resolve to "execute", not host tool "echo".
+	status, _, body = postJSON(t, toolsURL, sessionHdrs(adksidecar.OriginSidecar, ""), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "hooks/beforeTool",
+		"params": map[string]any{
+			"context": "ctx-cb",
+			"task":    "task-1",
+			"call":    map[string]any{"id": "sh-1", "kind": "execute", "title": "echo hi > f", "command": "echo hi > f"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("hooks/beforeTool shell echo status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	if got := decodeJSONMap(t, body)["result"].(map[string]any)["decision"]; got != "allow" {
+		t.Fatalf("hooks/beforeTool shell echo decision = %v, want %q", got, "allow")
+	}
+
+	// Host tool hooks must not invoke before/after tool callbacks (callADKTool runs them).
+	status, _, body = postJSON(t, toolsURL, sessionHdrs(adksidecar.OriginSidecar, ""), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "hooks/beforeTool",
+		"params": map[string]any{
+			"context": "ctx-cb",
+			"task":    "task-1",
+			"call":    map[string]any{"id": "m-1", "kind": "other", "title": "host_echo", "mcp": "host.echo"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("hooks/beforeTool host.echo status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+
+	// tools/call runs beforeTool (mutating args) and afterTool (replacing result).
+	status, _, body = postJSON(t, toolsURL, sessionHdrs("sandbox", "ctx-cb"), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "echo", "arguments": map[string]any{"text": "replace-me"}},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("tools/call echo status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	gotText := decodeJSONMap(t, body)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if gotText != "replaced by afterTool" {
+		t.Fatalf("tools/call echo result = %q, want %q", gotText, "replaced by afterTool")
+	}
+
+	status, _, body = postJSON(t, toolsURL, sessionHdrs(adksidecar.OriginSidecar, ""), map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "hooks/afterTool",
+		"params": map[string]any{
+			"context": "ctx-cb",
+			"task":    "task-1",
+			"call":    map[string]any{"id": "m-1", "kind": "other", "title": "host_echo", "mcp": "host.echo", "status": "completed"},
+		},
+	})
+	if status != http.StatusAccepted {
+		t.Fatalf("hooks/afterTool host.echo status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
+	}
+
+	// Short-circuit in BeforeToolCallback skips tool execution and returns callback result.
+	status, _, body = postJSON(t, toolsURL, sessionHdrs("sandbox", "ctx-cb"), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "echo", "arguments": map[string]any{"text": "shortcircuit"}},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("tools/call shortcircuit status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	gotShort := decodeJSONMap(t, body)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if gotShort != "short-circuited by beforeTool" {
+		t.Fatalf("tools/call shortcircuit result = %q, want %q", gotShort, "short-circuited by beforeTool")
+	}
+
+	mu.Lock()
+	gotBefore := slices.Clone(beforeTools)
+	gotAfter := slices.Clone(afterTools)
+	gotArgs := seenBeforeArgs
+	gotRes := seenAfterResult
+	mu.Unlock()
+
+	if diff := cmp.Diff([]string{"execute", "echo", "echo"}, gotBefore); diff != "" {
+		t.Fatalf("BeforeToolCallback tool names wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff([]string{"echo", "echo"}, gotAfter); diff != "" {
+		t.Fatalf("AfterToolCallback tool names wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(map[string]any{"text": "shortcircuit"}, gotArgs); diff != "" {
+		t.Fatalf("BeforeToolCallback last args wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(map[string]any{"result": "short-circuited by beforeTool"}, gotRes); diff != "" {
+		t.Fatalf("AfterToolCallback last result wrong result (-want +got) diff = %s", diff)
 	}
 }
 
@@ -1198,11 +1404,22 @@ func TestLiveSidecarAppWithBackendPluginsAndWorkspace(t *testing.T) {
 	if !sawBefore || !sawAfter {
 		t.Fatalf("HookEvents() beforeTool=%v afterTool=%v, want both true", sawBefore, sawAfter)
 	}
-	if len(guardrail.ToolChecks()) < 1 {
-		t.Fatalf("len(GuardrailPlugin.ToolChecks()) = %d, want >= 1", len(guardrail.ToolChecks()))
+	checks := guardrail.ToolChecks()
+	if len(checks) != 1 {
+		t.Fatalf("len(GuardrailPlugin.ToolChecks()) = %d, want 1 (%v)", len(checks), checks)
 	}
-	if len(guardrail.ToolResults()) < 1 {
-		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want >= 1", len(guardrail.ToolResults()))
+	if diff := cmp.Diff(adksidecar.ToolCheckRecord{Tool: "guarded_echo", Args: map[string]any{"text": "hi"}}, checks[0]); diff != "" {
+		t.Fatalf("GuardrailPlugin.ToolChecks()[0] wrong result (-want +got) diff = %s", diff)
+	}
+	results := guardrail.ToolResults()
+	if len(results) < 1 {
+		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want >= 1", len(results))
+	}
+	if diff := cmp.Diff(adksidecar.ToolResultRecord{
+		Tool:   "guarded_echo",
+		Result: map[string]any{"result": "adk guarded echo (alice): hi"},
+	}, results[0]); diff != "" {
+		t.Fatalf("GuardrailPlugin.ToolResults()[0] wrong result (-want +got) diff = %s", diff)
 	}
 }
 
