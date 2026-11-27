@@ -1528,6 +1528,10 @@ func (b *A2AServeBackend) serveViaADKModel(
 	effectivePath, contextID, taskID, mode string,
 	llmReq *model.LLMRequest,
 ) {
+	if mode == "sse" {
+		b.serveViaADKModelSSE(w, r, inv, cbCtx, route, effectivePath, contextID, taskID, llmReq)
+		return
+	}
 	llmResp, err := invokeADKModel(r.Context(), inv.agent.Model(), llmReq)
 	if err != nil {
 		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
@@ -1554,6 +1558,140 @@ func (b *A2AServeBackend) serveViaADKModel(
 	if _, err := w.Write(rendered.Body); err != nil {
 		slog.Debug("writing ADK model response", "error", err)
 	}
+}
+
+func (b *A2AServeBackend) serveViaADKModelSSE(
+	w http.ResponseWriter,
+	r *http.Request,
+	inv *activeInvocation,
+	cbCtx agent.Context,
+	route modelRoute,
+	effectivePath, contextID, taskID string,
+	llmReq *model.LLMRequest,
+) {
+	flusher, _ := w.(http.Flusher)
+	enc := route.adapter.newSSEEncoder()
+	headersSent := false
+	ensureHeaders := func() {
+		if headersSent {
+			return
+		}
+		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusOK, false)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		headersSent = true
+	}
+
+	var sawPartial bool
+	var gotAny bool
+	for resp, err := range inv.agent.Model().GenerateContent(r.Context(), llmReq, true) {
+		if err != nil {
+			if !headersSent {
+				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+				http.Error(w, fmt.Sprintf("calling ADK model.LLM: %v", err), http.StatusBadGateway)
+			} else {
+				slog.Warn("ADK model.LLM stream failed", "provider", route.name, "error", err)
+			}
+			return
+		}
+		if resp == nil {
+			continue
+		}
+		gotAny = true
+
+		// ADK streaming models emit Partial deltas followed by an aggregated final
+		// non-partial summary; skip re-emitting the summary's duplicate content on
+		// the wire while preserving its finish metadata.
+		if sawPartial && !resp.Partial {
+			enc.NoteFinal(resp)
+			continue
+		}
+		if resp.Partial {
+			sawPartial = true
+		}
+
+		replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, resp)
+		if cbErr != nil {
+			if !headersSent {
+				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+				http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
+			} else {
+				slog.Warn("after_model callback error mid-stream", "provider", route.name, "error", cbErr)
+			}
+			return
+		}
+		if replaced != nil {
+			resp = inheritChunkMetadata(resp, replaced)
+		}
+
+		out, err := enc.Encode(resp)
+		if err != nil {
+			if !headersSent {
+				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusInternalServerError, false)
+				http.Error(w, fmt.Sprintf("rendering ADK model chunk: %v", err), http.StatusInternalServerError)
+			} else {
+				slog.Warn("rendering ADK model chunk failed", "provider", route.name, "error", err)
+			}
+			return
+		}
+		if len(out) == 0 {
+			continue
+		}
+		ensureHeaders()
+		if _, err := w.Write(out); err != nil {
+			slog.Debug("writing streamed ADK model chunk", "error", err)
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+
+	if !gotAny {
+		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+		http.Error(w, "calling ADK model.LLM: ADK model.LLM returned no response", http.StatusBadGateway)
+		return
+	}
+
+	tail, err := enc.Finish()
+	if err != nil {
+		if !headersSent {
+			b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusInternalServerError, false)
+			http.Error(w, fmt.Sprintf("finishing ADK model stream: %v", err), http.StatusInternalServerError)
+		} else {
+			slog.Warn("finishing ADK model stream failed", "provider", route.name, "error", err)
+		}
+		return
+	}
+	ensureHeaders()
+	if len(tail) > 0 {
+		if _, err := w.Write(tail); err != nil {
+			slog.Debug("writing final ADK model stream frame", "error", err)
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+func inheritChunkMetadata(orig, replaced *model.LLMResponse) *model.LLMResponse {
+	if replaced == nil || orig == nil {
+		return replaced
+	}
+	cp := *replaced
+	if cp.FinishReason == "" {
+		cp.FinishReason = orig.FinishReason
+	}
+	if cp.UsageMetadata == nil {
+		cp.UsageMetadata = orig.UsageMetadata
+	}
+	if cp.ModelVersion == "" {
+		cp.ModelVersion = orig.ModelVersion
+	}
+	cp.Partial = orig.Partial
+	cp.TurnComplete = orig.TurnComplete
+	return &cp
 }
 
 func invokeADKModel(ctx context.Context, llm model.LLM, req *model.LLMRequest) (*model.LLMResponse, error) {

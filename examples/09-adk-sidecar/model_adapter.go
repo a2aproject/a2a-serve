@@ -42,6 +42,12 @@ type sseChunkParser interface {
 	Next(data string) (*model.LLMResponse, func(*model.LLMResponse) ([]byte, error), error)
 }
 
+type sseStreamEncoder interface {
+	Encode(resp *model.LLMResponse) ([]byte, error)
+	NoteFinal(resp *model.LLMResponse)
+	Finish() ([]byte, error)
+}
+
 // ModelAdapter translates a provider's HTTP API to and from ADK's
 // model.LLMRequest and model.LLMResponse.
 type ModelAdapter interface {
@@ -52,6 +58,7 @@ type ModelAdapter interface {
 	ParseResponse(body []byte, mode string) (*model.LLMResponse, error)
 	RenderResponse(resp *model.LLMResponse, mode string) (Rendered, error)
 	newSSEParser() sseChunkParser
+	newSSEEncoder() sseStreamEncoder
 }
 
 func snapshotLLMRequest(req *model.LLMRequest) (requestSnapshot, error) {
@@ -304,6 +311,56 @@ func parseGeminiChunk(raw []byte) (*model.LLMResponse, error) {
 
 func (GeminiAdapter) newSSEParser() sseChunkParser {
 	return geminiSSEParser{}
+}
+
+func (GeminiAdapter) newSSEEncoder() sseStreamEncoder {
+	return &geminiSSEEncoder{}
+}
+
+type geminiSSEEncoder struct {
+	sentFinish   bool
+	finishReason genai.FinishReason
+	usage        *genai.GenerateContentResponseUsageMetadata
+}
+
+func (e *geminiSSEEncoder) Encode(resp *model.LLMResponse) ([]byte, error) {
+	if resp == nil {
+		return nil, nil
+	}
+	if resp.FinishReason != "" {
+		e.sentFinish = true
+		e.finishReason = resp.FinishReason
+	}
+	if resp.UsageMetadata != nil {
+		e.usage = resp.UsageMetadata
+	}
+	return renderGeminiSSEChunk(resp, nil)
+}
+
+func (e *geminiSSEEncoder) NoteFinal(resp *model.LLMResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.FinishReason != "" {
+		e.finishReason = resp.FinishReason
+	}
+	if resp.UsageMetadata != nil {
+		e.usage = resp.UsageMetadata
+	}
+}
+
+func (e *geminiSSEEncoder) Finish() ([]byte, error) {
+	if e.sentFinish {
+		return nil, nil
+	}
+	finish := e.finishReason
+	if finish == "" {
+		finish = genai.FinishReasonStop
+	}
+	return renderGeminiSSEChunk(&model.LLMResponse{
+		FinishReason:  finish,
+		UsageMetadata: e.usage,
+	}, nil)
 }
 
 type geminiSSEParser struct{}
@@ -824,6 +881,206 @@ func (AnthropicAdapter) newSSEParser() sseChunkParser {
 	return &anthropicSSEParser{
 		toolsByIndex: make(map[int]*activeAnthropicTool),
 	}
+}
+
+func (AnthropicAdapter) newSSEEncoder() sseStreamEncoder {
+	return &anthropicSSEEncoder{}
+}
+
+type anthropicSSEEncoder struct {
+	started      bool
+	openType     string
+	blockIndex   int
+	modelVersion string
+	finishReason genai.FinishReason
+	usage        *genai.GenerateContentResponseUsageMetadata
+}
+
+func (e *anthropicSSEEncoder) Encode(resp *model.LLMResponse) ([]byte, error) {
+	if resp == nil {
+		return nil, nil
+	}
+	e.NoteFinal(resp)
+
+	var buf bytes.Buffer
+	if !e.started {
+		if err := e.writeMessageStart(&buf); err != nil {
+			return nil, err
+		}
+	}
+	if resp.Content == nil {
+		return buf.Bytes(), nil
+	}
+	for _, p := range resp.Content.Parts {
+		if p == nil {
+			continue
+		}
+		if p.FunctionCall != nil || p.FunctionResponse != nil {
+			if err := e.closeOpenBlock(&buf); err != nil {
+				return nil, err
+			}
+			for _, blk := range encodeAnthropicParts([]*genai.Part{p}) {
+				ev, err := formatAnthropicSSEEvent("content_block_start", map[string]any{
+					"type":          "content_block_start",
+					"index":         e.blockIndex,
+					"content_block": blk,
+				})
+				if err != nil {
+					return nil, err
+				}
+				buf.Write(ev)
+				stopEv, err := formatAnthropicSSEEvent("content_block_stop", map[string]any{
+					"type":  "content_block_stop",
+					"index": e.blockIndex,
+				})
+				if err != nil {
+					return nil, err
+				}
+				buf.Write(stopEv)
+				e.blockIndex++
+			}
+			continue
+		}
+
+		blockType := "text"
+		deltaType := "text_delta"
+		deltaField := "text"
+		startBlock := map[string]any{"type": "text", "text": ""}
+		if p.Thought {
+			blockType = "thinking"
+			deltaType = "thinking_delta"
+			deltaField = "thinking"
+			startBlock = map[string]any{"type": "thinking", "thinking": ""}
+		}
+		if e.openType != "" && e.openType != blockType {
+			if err := e.closeOpenBlock(&buf); err != nil {
+				return nil, err
+			}
+		}
+		if e.openType == "" {
+			ev, err := formatAnthropicSSEEvent("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         e.blockIndex,
+				"content_block": startBlock,
+			})
+			if err != nil {
+				return nil, err
+			}
+			buf.Write(ev)
+			e.openType = blockType
+		}
+		if p.Text != "" {
+			ev, err := formatAnthropicSSEEvent("content_block_delta", map[string]any{
+				"type":  "content_block_delta",
+				"index": e.blockIndex,
+				"delta": map[string]any{"type": deltaType, deltaField: p.Text},
+			})
+			if err != nil {
+				return nil, err
+			}
+			buf.Write(ev)
+		}
+	}
+	return buf.Bytes(), nil
+}
+
+func (e *anthropicSSEEncoder) NoteFinal(resp *model.LLMResponse) {
+	if resp == nil {
+		return
+	}
+	if resp.ModelVersion != "" {
+		e.modelVersion = resp.ModelVersion
+	}
+	if resp.FinishReason != "" {
+		e.finishReason = resp.FinishReason
+	}
+	if resp.UsageMetadata != nil {
+		e.usage = resp.UsageMetadata
+	}
+}
+
+func (e *anthropicSSEEncoder) Finish() ([]byte, error) {
+	var buf bytes.Buffer
+	if !e.started {
+		if err := e.writeMessageStart(&buf); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.closeOpenBlock(&buf); err != nil {
+		return nil, err
+	}
+	stopReason := "end_turn"
+	if e.finishReason == genai.FinishReasonMaxTokens {
+		stopReason = "max_tokens"
+	}
+	usage := map[string]any{"input_tokens": int32(0), "output_tokens": int32(0)}
+	if e.usage != nil {
+		usage["input_tokens"] = e.usage.PromptTokenCount
+		usage["output_tokens"] = e.usage.CandidatesTokenCount
+	}
+	deltaEv, err := formatAnthropicSSEEvent("message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
+		"usage": usage,
+	})
+	if err != nil {
+		return nil, err
+	}
+	buf.Write(deltaEv)
+	stopEv, err := formatAnthropicSSEEvent("message_stop", map[string]any{"type": "message_stop"})
+	if err != nil {
+		return nil, err
+	}
+	buf.Write(stopEv)
+	return buf.Bytes(), nil
+}
+
+func (e *anthropicSSEEncoder) writeMessageStart(buf *bytes.Buffer) error {
+	modelName := e.modelVersion
+	if modelName == "" {
+		modelName = "claude"
+	}
+	usage := map[string]any{"input_tokens": int32(0), "output_tokens": int32(0)}
+	if e.usage != nil {
+		usage["input_tokens"] = e.usage.PromptTokenCount
+		usage["output_tokens"] = e.usage.CandidatesTokenCount
+	}
+	ev, err := formatAnthropicSSEEvent("message_start", map[string]any{
+		"type": "message_start",
+		"message": map[string]any{
+			"id":            "msg_adk",
+			"type":          "message",
+			"role":          "assistant",
+			"model":         modelName,
+			"content":       []any{},
+			"stop_reason":   nil,
+			"stop_sequence": nil,
+			"usage":         usage,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	buf.Write(ev)
+	e.started = true
+	return nil
+}
+
+func (e *anthropicSSEEncoder) closeOpenBlock(buf *bytes.Buffer) error {
+	if e.openType == "" {
+		return nil
+	}
+	ev, err := formatAnthropicSSEEvent("content_block_stop", map[string]any{
+		"type":  "content_block_stop",
+		"index": e.blockIndex,
+	})
+	if err != nil {
+		return err
+	}
+	buf.Write(ev)
+	e.openType = ""
+	e.blockIndex++
+	return nil
 }
 
 type anthropicSSEParser struct {

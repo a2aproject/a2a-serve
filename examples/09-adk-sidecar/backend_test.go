@@ -1810,3 +1810,250 @@ func TestSSEStreamForwardsChunksIncrementally(t *testing.T) {
 		})
 	}
 }
+
+type streamingFakeADKModel struct {
+	name          string
+	releaseSecond <-chan struct{}
+
+	mu         sync.Mutex
+	sawStream  []bool
+}
+
+func (f *streamingFakeADKModel) Name() string { return f.name }
+
+func (f *streamingFakeADKModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
+	f.mu.Lock()
+	f.sawStream = append(f.sawStream, stream)
+	f.mu.Unlock()
+	return func(yield func(*model.LLMResponse, error) bool) {
+		if !yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "hello "}}},
+			ModelVersion: f.name,
+			Partial:      true,
+		}, nil) {
+			return
+		}
+		select {
+		case <-f.releaseSecond:
+		case <-ctx.Done():
+			yield(nil, ctx.Err())
+			return
+		}
+		if !yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "world"}}},
+			FinishReason: genai.FinishReasonStop,
+			ModelVersion: f.name,
+			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+				PromptTokenCount:     10,
+				CandidatesTokenCount: 5,
+				TotalTokenCount:      15,
+			},
+			Partial:      true,
+			TurnComplete: true,
+		}, nil) {
+			return
+		}
+		// Mimic ADK StreamingResponseAggregator.Close() emitting the combined non-partial summary.
+		yield(&model.LLMResponse{
+			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "hello world"}}},
+			FinishReason: genai.FinishReasonStop,
+			ModelVersion: f.name,
+			Partial:      false,
+			TurnComplete: true,
+		}, nil)
+	}
+}
+
+func TestADKModelLLMFallbackStreamingSSE(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	cases := []struct {
+		name       string
+		provider   string
+		modelName  string
+		reqPath    string
+		reqBody    map[string]any
+		wantFirst  string
+		wantSecond string
+		wantEnd    string
+	}{
+		{
+			name:      "Gemini SSE via ADK model.LLM",
+			provider:  "gemini",
+			modelName: "gemini-3.5-flash-lite",
+			reqPath:   "/v1beta/models/other:streamGenerateContent?alt=sse",
+			reqBody: map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+			},
+			wantFirst:  `"text":"HELLO "`,
+			wantSecond: `"text":"world"`,
+			wantEnd:    `"finishReason":"STOP"`,
+		},
+		{
+			name:      "Anthropic SSE via ADK model.LLM",
+			provider:  "anthropic",
+			modelName: "claude-sonnet-4-5",
+			reqPath:   "/v1/messages",
+			reqBody: map[string]any{
+				"model":      "claude-sonnet-4-5",
+				"max_tokens": 128,
+				"stream":     true,
+				"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			wantFirst:  `"text":"HELLO "`,
+			wantSecond: `"text":"world"`,
+			wantEnd:    `"type":"message_stop"`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []string
+			scrubPlugin, err := plugin.New(plugin.Config{
+				Name: "adk-stream-scrub",
+				AfterModelCallback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+					var text string
+					if resp != nil && resp.Content != nil {
+						for _, p := range resp.Content.Parts {
+							if p != nil {
+								text += p.Text
+							}
+						}
+					}
+					mu.Lock()
+					seen = append(seen, text)
+					mu.Unlock()
+					if text == "hello " {
+						return &model.LLMResponse{
+							Content: &genai.Content{
+								Role:  genai.RoleModel,
+								Parts: []*genai.Part{{Text: "HELLO "}},
+							},
+						}, nil
+					}
+					return nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v, want nil", err)
+			}
+
+			backend, err := adksidecar.NewBackend(adksidecar.BackendConfig{
+				Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
+				Plugins:   []*plugin.Plugin{scrubPlugin},
+			})
+			if err != nil {
+				t.Fatalf("NewBackend() error = %v, want nil", err)
+			}
+			if err := backend.Start("127.0.0.1:0"); err != nil {
+				t.Fatalf("Backend.Start() error = %v, want nil", err)
+			}
+			t.Cleanup(func() {
+				if err := backend.Close(); err != nil {
+					t.Errorf("Backend.Close() error = %v", err)
+				}
+			})
+
+			releaseSecond := make(chan struct{})
+			t.Cleanup(func() {
+				select {
+				case <-releaseSecond:
+				default:
+					close(releaseSecond)
+				}
+			})
+			llm := &streamingFakeADKModel{name: tc.modelName, releaseSecond: releaseSecond}
+			coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+				Name:    "coder",
+				Backend: backend,
+				Model:   llm,
+			})
+			if err != nil {
+				t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
+			}
+			backend.RegisterInvocation("ctx-llm-sse", newTestInvocationContext(t, "ctx-llm-sse", coder), coder)
+			t.Cleanup(func() { backend.UnregisterInvocation("ctx-llm-sse") })
+
+			bodyBytes, err := json.Marshal(tc.reqBody)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v, want nil", err)
+			}
+			targetURL := backend.GeminiMiddlewareURL() + tc.reqPath
+			if tc.provider == "anthropic" {
+				targetURL = backend.AnthropicMiddlewareURL() + tc.reqPath
+			}
+			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext() error = %v, want nil", err)
+			}
+			req.Header.Set(adksidecar.HeaderToken, backend.HostToken())
+			req.Header.Set(adksidecar.HeaderContext, "ctx-llm-sse")
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("http.Do() error = %v, want nil", err)
+			}
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("resp.Body.Close() error = %v", err)
+				}
+			}()
+			if resp.StatusCode != http.StatusOK {
+				data, _ := io.ReadAll(resp.Body)
+				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.reqPath, resp.StatusCode, http.StatusOK, string(data))
+			}
+
+			reader := bufio.NewReader(resp.Body)
+			var firstBuf strings.Builder
+			for !strings.Contains(firstBuf.String(), tc.wantFirst) {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					t.Fatalf("reading first streamed ADK chunk before gate release error = %v (got %q)", err, firstBuf.String())
+				}
+				firstBuf.WriteString(line)
+			}
+
+			mu.Lock()
+			seenBeforeGate := slices.Clone(seen)
+			mu.Unlock()
+			if diff := cmp.Diff([]string{"hello "}, seenBeforeGate); diff != "" {
+				t.Fatalf("AfterModelCallback before gate wrong result (-want +got) diff = %s", diff)
+			}
+
+			close(releaseSecond)
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("io.ReadAll(rest) error = %v, want nil", err)
+			}
+			fullRest := string(rest)
+			if !strings.Contains(fullRest, tc.wantSecond) {
+				t.Fatalf("second streamed ADK chunk = %q, want substring %q", fullRest, tc.wantSecond)
+			}
+			if !strings.Contains(fullRest, tc.wantEnd) {
+				t.Fatalf("stream tail = %q, want substring %q", fullRest, tc.wantEnd)
+			}
+			if strings.Contains(fullRest, "hello world") {
+				t.Fatalf("stream tail duplicated aggregated summary: %q", fullRest)
+			}
+
+			llm.mu.Lock()
+			gotStreamFlags := slices.Clone(llm.sawStream)
+			llm.mu.Unlock()
+			if diff := cmp.Diff([]bool{true}, gotStreamFlags); diff != "" {
+				t.Fatalf("GenerateContent stream flag wrong result (-want +got) diff = %s", diff)
+			}
+
+			mu.Lock()
+			gotSeen := slices.Clone(seen)
+			mu.Unlock()
+			if diff := cmp.Diff([]string{"hello ", "world"}, gotSeen); diff != "" {
+				t.Fatalf("AfterModelCallback all chunks wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
