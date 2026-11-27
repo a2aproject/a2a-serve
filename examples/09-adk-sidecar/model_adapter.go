@@ -38,6 +38,10 @@ type requestSnapshot struct {
 	config   []byte
 }
 
+type sseChunkParser interface {
+	Next(data string) (*model.LLMResponse, func(*model.LLMResponse) ([]byte, error), error)
+}
+
 // ModelAdapter translates a provider's HTTP API to and from ADK's
 // model.LLMRequest and model.LLMResponse.
 type ModelAdapter interface {
@@ -47,6 +51,7 @@ type ModelAdapter interface {
 	ApplyRequest(path string, body []byte, before requestSnapshot, req *model.LLMRequest) (string, []byte, error)
 	ParseResponse(body []byte, mode string) (*model.LLMResponse, error)
 	RenderResponse(resp *model.LLMResponse, mode string) (Rendered, error)
+	newSSEParser() sseChunkParser
 }
 
 func snapshotLLMRequest(req *model.LLMRequest) (requestSnapshot, error) {
@@ -237,26 +242,21 @@ func (GeminiAdapter) ParseResponse(body []byte, mode string) (*model.LLMResponse
 	var modelVersion string
 
 	for _, chunk := range chunks {
-		var resp genai.GenerateContentResponse
-		if err := json.Unmarshal(chunk, &resp); err != nil {
-			return nil, fmt.Errorf("parsing GenerateContentResponse chunk: %w", err)
+		parsed, err := parseGeminiChunk(chunk)
+		if err != nil {
+			return nil, err
 		}
-		for _, cand := range resp.Candidates {
-			if cand == nil {
-				continue
-			}
-			if cand.Content != nil {
-				parts = append(parts, cand.Content.Parts...)
-			}
-			if cand.FinishReason != "" {
-				finishReason = cand.FinishReason
-			}
+		if parsed.Content != nil {
+			parts = append(parts, parsed.Content.Parts...)
 		}
-		if resp.UsageMetadata != nil {
-			usage = resp.UsageMetadata
+		if parsed.FinishReason != "" {
+			finishReason = parsed.FinishReason
 		}
-		if resp.ModelVersion != "" {
-			modelVersion = resp.ModelVersion
+		if parsed.UsageMetadata != nil {
+			usage = parsed.UsageMetadata
+		}
+		if parsed.ModelVersion != "" {
+			modelVersion = parsed.ModelVersion
 		}
 	}
 
@@ -269,6 +269,98 @@ func (GeminiAdapter) ParseResponse(body []byte, mode string) (*model.LLMResponse
 		UsageMetadata: usage,
 		ModelVersion:  modelVersion,
 	}, nil
+}
+
+func parseGeminiChunk(raw []byte) (*model.LLMResponse, error) {
+	var resp genai.GenerateContentResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("parsing GenerateContentResponse chunk: %w", err)
+	}
+	var parts []*genai.Part
+	var finishReason genai.FinishReason
+	for _, cand := range resp.Candidates {
+		if cand == nil {
+			continue
+		}
+		if cand.Content != nil {
+			parts = append(parts, cand.Content.Parts...)
+		}
+		if cand.FinishReason != "" {
+			finishReason = cand.FinishReason
+		}
+	}
+	return &model.LLMResponse{
+		Content: &genai.Content{
+			Role:  genai.RoleModel,
+			Parts: mergeTextParts(parts),
+		},
+		FinishReason:  finishReason,
+		UsageMetadata: resp.UsageMetadata,
+		ModelVersion:  resp.ModelVersion,
+		Partial:       finishReason == "",
+		TurnComplete:  finishReason != "",
+	}, nil
+}
+
+func (GeminiAdapter) newSSEParser() sseChunkParser {
+	return geminiSSEParser{}
+}
+
+type geminiSSEParser struct{}
+
+func (geminiSSEParser) Next(data string) (*model.LLMResponse, func(*model.LLMResponse) ([]byte, error), error) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return nil, nil, nil
+	}
+	chunk, err := parseGeminiChunk([]byte(trimmed))
+	if err != nil {
+		return nil, nil, err
+	}
+	render := func(replaced *model.LLMResponse) ([]byte, error) {
+		return renderGeminiSSEChunk(replaced, chunk)
+	}
+	return chunk, render, nil
+}
+
+func renderGeminiSSEChunk(replaced, orig *model.LLMResponse) ([]byte, error) {
+	content := &genai.Content{
+		Role:  genai.RoleModel,
+		Parts: []*genai.Part{{Text: ""}},
+	}
+	if replaced != nil && replaced.Content != nil {
+		copied := *replaced.Content
+		copied.Role = genai.RoleModel
+		if len(copied.Parts) == 0 {
+			copied.Parts = []*genai.Part{{Text: ""}}
+		}
+		content = &copied
+	}
+	var finish genai.FinishReason
+	if replaced != nil && replaced.FinishReason != "" {
+		finish = replaced.FinishReason
+	} else if orig != nil {
+		finish = orig.FinishReason
+	}
+	payload := &genai.GenerateContentResponse{
+		Candidates: []*genai.Candidate{
+			{
+				Content:      content,
+				FinishReason: finish,
+				Index:        0,
+			},
+		},
+	}
+	if replaced != nil && replaced.UsageMetadata != nil {
+		payload.UsageMetadata = replaced.UsageMetadata
+	} else if orig != nil && orig.UsageMetadata != nil {
+		payload.UsageMetadata = orig.UsageMetadata
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]byte("data: "), data...), "\r\n\r\n"...), nil
 }
 
 // RenderResponse encodes an ADK model.LLMResponse in the Gemini API format
@@ -704,6 +796,192 @@ func (AnthropicAdapter) RenderResponse(resp *model.LLMResponse, mode string) (Re
 	return Rendered{Body: buf.Bytes(), ContentType: "text/event-stream"}, nil
 }
 
+type anthropicSSEEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message struct {
+		Model string          `json:"model"`
+		Usage *anthropicUsage `json:"usage"`
+	} `json:"message"`
+	ContentBlock *anthropicBlock `json:"content_block"`
+	Delta        struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *anthropicUsage `json:"usage"`
+}
+
+type activeAnthropicTool struct {
+	id    string
+	name  string
+	input strings.Builder
+}
+
+func (AnthropicAdapter) newSSEParser() sseChunkParser {
+	return &anthropicSSEParser{
+		toolsByIndex: make(map[int]*activeAnthropicTool),
+	}
+}
+
+type anthropicSSEParser struct {
+	modelVersion string
+	toolsByIndex map[int]*activeAnthropicTool
+}
+
+func (p *anthropicSSEParser) Next(data string) (*model.LLMResponse, func(*model.LLMResponse) ([]byte, error), error) {
+	trimmed := strings.TrimSpace(data)
+	if trimmed == "" || trimmed == "[DONE]" {
+		return nil, nil, nil
+	}
+	var ev anthropicSSEEvent
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+		return nil, nil, fmt.Errorf("parsing Anthropic SSE event: %w", err)
+	}
+	switch ev.Type {
+	case "message_start":
+		if ev.Message.Model != "" {
+			p.modelVersion = ev.Message.Model
+		}
+		return nil, nil, nil
+	case "content_block_start":
+		if ev.ContentBlock == nil {
+			return nil, nil, nil
+		}
+		idx := ev.Index
+		switch ev.ContentBlock.Type {
+		case "text":
+			if ev.ContentBlock.Text == "" {
+				return nil, nil, nil
+			}
+			chunk := &model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.ContentBlock.Text}}},
+				ModelVersion: p.modelVersion,
+				Partial:      true,
+			}
+			render := func(replaced *model.LLMResponse) ([]byte, error) {
+				return formatAnthropicSSEEvent("content_block_start", map[string]any{
+					"type":          "content_block_start",
+					"index":         idx,
+					"content_block": map[string]any{"type": "text", "text": extractResponseText(replaced)},
+				})
+			}
+			return chunk, render, nil
+		case "thinking":
+			if ev.ContentBlock.Thinking == "" {
+				return nil, nil, nil
+			}
+			chunk := &model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.ContentBlock.Thinking, Thought: true}}},
+				ModelVersion: p.modelVersion,
+				Partial:      true,
+			}
+			render := func(replaced *model.LLMResponse) ([]byte, error) {
+				return formatAnthropicSSEEvent("content_block_start", map[string]any{
+					"type":          "content_block_start",
+					"index":         idx,
+					"content_block": map[string]any{"type": "thinking", "thinking": extractResponseText(replaced)},
+				})
+			}
+			return chunk, render, nil
+		case "tool_use":
+			p.toolsByIndex[idx] = &activeAnthropicTool{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
+		}
+		return nil, nil, nil
+	case "content_block_delta":
+		idx := ev.Index
+		switch ev.Delta.Type {
+		case "text_delta":
+			if ev.Delta.Text == "" {
+				return nil, nil, nil
+			}
+			chunk := &model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.Delta.Text}}},
+				ModelVersion: p.modelVersion,
+				Partial:      true,
+			}
+			render := func(replaced *model.LLMResponse) ([]byte, error) {
+				return formatAnthropicSSEEvent("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": idx,
+					"delta": map[string]any{"type": "text_delta", "text": extractResponseText(replaced)},
+				})
+			}
+			return chunk, render, nil
+		case "thinking_delta":
+			if ev.Delta.Thinking == "" {
+				return nil, nil, nil
+			}
+			chunk := &model.LLMResponse{
+				Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: ev.Delta.Thinking, Thought: true}}},
+				ModelVersion: p.modelVersion,
+				Partial:      true,
+			}
+			render := func(replaced *model.LLMResponse) ([]byte, error) {
+				return formatAnthropicSSEEvent("content_block_delta", map[string]any{
+					"type":  "content_block_delta",
+					"index": idx,
+					"delta": map[string]any{"type": "thinking_delta", "thinking": extractResponseText(replaced)},
+				})
+			}
+			return chunk, render, nil
+		case "input_json_delta":
+			if at, ok := p.toolsByIndex[idx]; ok {
+				at.input.WriteString(ev.Delta.PartialJSON)
+			}
+		}
+		return nil, nil, nil
+	case "content_block_stop":
+		at, ok := p.toolsByIndex[ev.Index]
+		if !ok {
+			return nil, nil, nil
+		}
+		args := map[string]any{}
+		if raw := strings.TrimSpace(at.input.String()); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &args); err != nil {
+				return nil, nil, fmt.Errorf("parsing Anthropic tool_use input JSON: %w", err)
+			}
+		}
+		delete(p.toolsByIndex, ev.Index)
+		chunk := &model.LLMResponse{
+			Content: &genai.Content{
+				Role: genai.RoleModel,
+				Parts: []*genai.Part{{
+					FunctionCall: &genai.FunctionCall{ID: at.id, Name: at.name, Args: args},
+				}},
+			},
+			ModelVersion: p.modelVersion,
+			Partial:      true,
+		}
+		return chunk, nil, nil
+	default:
+		return nil, nil, nil
+	}
+}
+
+func formatAnthropicSSEEvent(event string, data any) ([]byte, error) {
+	b, err := json.Marshal(data)
+	if err != nil {
+		return nil, err
+	}
+	return fmt.Appendf(nil, "event: %s\ndata: %s\n\n", event, b), nil
+}
+
+func extractResponseText(resp *model.LLMResponse) string {
+	if resp == nil || resp.Content == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range resp.Content.Parts {
+		if p != nil && p.Text != "" {
+			b.WriteString(p.Text)
+		}
+	}
+	return b.String()
+}
+
 func parseAnthropicSSE(body []byte) (*model.LLMResponse, error) {
 	var parts []*genai.Part
 	var stopReason string
@@ -711,12 +989,7 @@ func parseAnthropicSSE(body []byte) (*model.LLMResponse, error) {
 	var usage anthropicUsage
 	var hasUsage bool
 
-	type activeTool struct {
-		id    string
-		name  string
-		input strings.Builder
-	}
-	toolsByIndex := map[int]*activeTool{}
+	toolsByIndex := map[int]*activeAnthropicTool{}
 
 	for line := range strings.SplitSeq(string(body), "\n") {
 		line = strings.TrimRight(line, "\r")
@@ -728,23 +1001,7 @@ func parseAnthropicSSE(body []byte) (*model.LLMResponse, error) {
 		if data == "" || data == "[DONE]" {
 			continue
 		}
-		var ev struct {
-			Type    string `json:"type"`
-			Index   int    `json:"index"`
-			Message struct {
-				Model string          `json:"model"`
-				Usage *anthropicUsage `json:"usage"`
-			} `json:"message"`
-			ContentBlock *anthropicBlock `json:"content_block"`
-			Delta        struct {
-				Type        string `json:"type"`
-				Text        string `json:"text"`
-				Thinking    string `json:"thinking"`
-				PartialJSON string `json:"partial_json"`
-				StopReason  string `json:"stop_reason"`
-			} `json:"delta"`
-			Usage *anthropicUsage `json:"usage"`
-		}
+		var ev anthropicSSEEvent
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
 			return nil, fmt.Errorf("parsing Anthropic SSE event: %w", err)
 		}
@@ -772,7 +1029,7 @@ func parseAnthropicSSE(body []byte) (*model.LLMResponse, error) {
 					parts = append(parts, &genai.Part{Text: ev.ContentBlock.Thinking, Thought: true})
 				}
 			case "tool_use":
-				toolsByIndex[ev.Index] = &activeTool{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
+				toolsByIndex[ev.Index] = &activeAnthropicTool{id: ev.ContentBlock.ID, name: ev.ContentBlock.Name}
 			}
 		case "content_block_delta":
 			switch ev.Delta.Type {

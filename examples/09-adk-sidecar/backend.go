@@ -47,7 +47,8 @@ const (
 	MethodAfterTool  = "hooks/afterTool"
 	HooksCapability  = "a2a-sidecar/hooks"
 
-	// MaxModelResponse bounds a model answer buffered for after_model callbacks.
+	// MaxModelResponse bounds a non-streaming model answer or single SSE event
+	// buffered for callbacks.
 	MaxModelResponse = 16 << 20
 	maxMCPBody       = 1 << 20
 )
@@ -1329,6 +1330,11 @@ func (b *A2AServeBackend) serveModelMiddleware(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if mode == "sse" {
+		b.serveSSEStream(w, inv, cbCtx, route, upResp)
+		return
+	}
+
 	collected, err := io.ReadAll(io.LimitReader(upResp.Body, MaxModelResponse+1))
 	if err != nil {
 		http.Error(w, fmt.Sprintf("reading %s answer: %v", route.name, err), http.StatusBadGateway)
@@ -1368,6 +1374,148 @@ func (b *A2AServeBackend) serveModelMiddleware(w http.ResponseWriter, r *http.Re
 	w.WriteHeader(http.StatusOK)
 	if _, err := w.Write(collected); err != nil {
 		slog.Debug("writing model response", "error", err)
+	}
+}
+
+func (b *A2AServeBackend) serveSSEStream(
+	w http.ResponseWriter,
+	inv *activeInvocation,
+	cbCtx agent.Context,
+	route modelRoute,
+	upResp *http.Response,
+) {
+	flusher, _ := w.(http.Flusher)
+	parser := route.adapter.newSSEParser()
+	br := bufio.NewReader(upResp.Body)
+	headersSent := false
+	ensureHeaders := func() {
+		if headersSent {
+			return
+		}
+		copyResponseHeaders(w.Header(), upResp.Header)
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
+		w.WriteHeader(http.StatusOK)
+		headersSent = true
+	}
+
+	for {
+		raw, data, ok, err := readSSEEvent(br, MaxModelResponse)
+		if err != nil {
+			if !headersSent {
+				http.Error(w, fmt.Sprintf("reading %s answer: %v", route.name, err), http.StatusBadGateway)
+			} else {
+				slog.Warn("reading upstream model stream failed", "provider", route.name, "error", err)
+			}
+			return
+		}
+		if !ok {
+			ensureHeaders()
+			return
+		}
+
+		chunk, renderReplacement, err := parser.Next(data)
+		if err != nil {
+			slog.Warn("cannot read model answer chunk for callbacks", "provider", route.name, "error", err)
+			if !headersSent {
+				http.Error(w, fmt.Sprintf("the backend cannot read the %s answer: %v", route.name, err), http.StatusBadGateway)
+			}
+			return
+		}
+
+		out := raw
+		if chunk != nil {
+			replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, chunk)
+			if cbErr != nil {
+				if !headersSent {
+					http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
+				} else {
+					slog.Warn("after_model callback error mid-stream", "provider", route.name, "error", cbErr)
+				}
+				return
+			}
+			if replaced != nil && renderReplacement != nil {
+				rendered, err := renderReplacement(replaced)
+				if err != nil {
+					if !headersSent {
+						http.Error(w, fmt.Sprintf("rendering replacement chunk: %v", err), http.StatusInternalServerError)
+					} else {
+						slog.Warn("rendering replacement chunk failed", "provider", route.name, "error", err)
+					}
+					return
+				}
+				out = rendered
+			}
+		}
+
+		ensureHeaders()
+		if _, err := w.Write(out); err != nil {
+			slog.Debug("writing streamed model chunk", "error", err)
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+func readSSEEvent(br *bufio.Reader, maxBytes int) ([]byte, string, bool, error) {
+	var raw bytes.Buffer
+	var dataLines []string
+	var hasContent bool
+
+	for {
+		remaining := maxBytes - raw.Len()
+		if remaining <= 0 {
+			return nil, "", false, fmt.Errorf("SSE event exceeds %d bytes", maxBytes)
+		}
+		line, eof, err := readLineBounded(br, remaining)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if len(line) == 0 && eof {
+			if raw.Len() == 0 {
+				return nil, "", false, nil
+			}
+			return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
+		}
+		raw.Write(line)
+		trimmed := strings.TrimRight(string(line), "\r\n")
+		if trimmed == "" {
+			if hasContent {
+				return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
+			}
+			continue
+		}
+		hasContent = true
+		if after, ok := strings.CutPrefix(trimmed, "data:"); ok {
+			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
+		}
+		if eof {
+			return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
+		}
+	}
+}
+
+func readLineBounded(br *bufio.Reader, limit int) ([]byte, bool, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > limit {
+			return nil, false, fmt.Errorf("SSE event exceeds %d bytes", limit)
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return line, false, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return line, true, nil
+		}
+		return nil, false, err
 	}
 }
 

@@ -1,6 +1,7 @@
 package adksidecar_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -1563,5 +1564,249 @@ func TestADKModelLLMFallbackRouting(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"direct from ADK model.LLM"}, guardrail.ModelResponses()); diff != "" {
 		t.Fatalf("GuardrailPlugin.ModelResponses() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestSSEStreamForwardsChunksIncrementally(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		provider     string
+		reqPath      string
+		reqBody      map[string]any
+		firstEvents  string
+		secondEvents string
+		replaceFrom  string
+		replaceTo    string
+		wantFirst    string
+		wantSecond   string
+		wantSeen     []string
+	}{
+		{
+			name:     "Gemini SSE",
+			provider: "gemini",
+			reqPath:  "/v1beta/models/m1:streamGenerateContent?alt=sse",
+			reqBody: map[string]any{
+				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
+			},
+			firstEvents:  `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"first "}]}}]}` + "\n\n",
+			secondEvents: `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"second"}]},"finishReason":"STOP"}],"futureField":1}` + "\n\n",
+			replaceFrom:  "first ",
+			replaceTo:    "FIRST ",
+			wantFirst:    `"text":"FIRST "`,
+			wantSecond:   `"futureField":1`,
+			wantSeen:     []string{"first ", "second"},
+		},
+		{
+			name:     "Anthropic SSE",
+			provider: "anthropic",
+			reqPath:  "/v1/messages",
+			reqBody: map[string]any{
+				"model":      "claude-sonnet-4-5",
+				"max_tokens": 128,
+				"stream":     true,
+				"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
+			},
+			firstEvents: strings.Join([]string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}`,
+				``,
+				`event: content_block_start`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+				``,
+				`event: content_block_delta`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"secret "}}`,
+				``,
+				``,
+			}, "\n"),
+			secondEvents: strings.Join([]string{
+				`event: content_block_delta`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}`,
+				``,
+				`event: content_block_stop`,
+				`data: {"type":"content_block_stop","index":0}`,
+				``,
+				`event: message_delta`,
+				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
+				``,
+				`event: message_stop`,
+				`data: {"type":"message_stop"}`,
+				``,
+				``,
+			}, "\n"),
+			replaceFrom: "secret ",
+			replaceTo:   "REDACTED ",
+			wantFirst:   `"text":"REDACTED "`,
+			wantSecond:  `"text":"world"`,
+			wantSeen:    []string{"secret ", "world"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			releaseSecond := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					http.Error(w, "no flusher", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				w.WriteHeader(http.StatusOK)
+				if _, err := io.WriteString(w, tc.firstEvents); err != nil {
+					t.Errorf("writing first SSE chunk: %v", err)
+					return
+				}
+				flusher.Flush()
+				select {
+				case <-releaseSecond:
+				case <-r.Context().Done():
+					return
+				}
+				if _, err := io.WriteString(w, tc.secondEvents); err != nil {
+					t.Errorf("writing second SSE chunk: %v", err)
+					return
+				}
+				flusher.Flush()
+			}))
+			t.Cleanup(func() {
+				select {
+				case <-releaseSecond:
+				default:
+					close(releaseSecond)
+				}
+				upstream.Close()
+			})
+
+			var mu sync.Mutex
+			var seen []string
+			scrubPlugin, err := plugin.New(plugin.Config{
+				Name: "chunk-scrub",
+				AfterModelCallback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
+					var text string
+					if resp != nil && resp.Content != nil {
+						for _, p := range resp.Content.Parts {
+							if p != nil {
+								text += p.Text
+							}
+						}
+					}
+					mu.Lock()
+					seen = append(seen, text)
+					mu.Unlock()
+					if text == tc.replaceFrom {
+						return &model.LLMResponse{
+							Content: &genai.Content{
+								Role:  genai.RoleModel,
+								Parts: []*genai.Part{{Text: tc.replaceTo}},
+							},
+						}, nil
+					}
+					return nil, nil
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.New() error = %v, want nil", err)
+			}
+
+			cfg := adksidecar.BackendConfig{
+				Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
+				Plugins:   []*plugin.Plugin{scrubPlugin},
+			}
+			if tc.provider == "gemini" {
+				cfg.GeminiAPIKey = "real-gemini-key"
+				cfg.GeminiUpstream = upstream.URL
+			} else {
+				cfg.AnthropicAPIKey = "real-anthropic-key"
+				cfg.AnthropicUpstream = upstream.URL
+			}
+			backend, err := adksidecar.NewBackend(cfg)
+			if err != nil {
+				t.Fatalf("NewBackend() error = %v, want nil", err)
+			}
+			if err := backend.Start("127.0.0.1:0"); err != nil {
+				t.Fatalf("Backend.Start() error = %v, want nil", err)
+			}
+			t.Cleanup(func() {
+				if err := backend.Close(); err != nil {
+					t.Errorf("Backend.Close() error = %v", err)
+				}
+			})
+
+			coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{Name: "coder", Backend: backend})
+			if err != nil {
+				t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
+			}
+			backend.RegisterInvocation("ctx-stream", newTestInvocationContext(t, "ctx-stream", coder), coder)
+			t.Cleanup(func() { backend.UnregisterInvocation("ctx-stream") })
+
+			bodyBytes, err := json.Marshal(tc.reqBody)
+			if err != nil {
+				t.Fatalf("json.Marshal() error = %v, want nil", err)
+			}
+			targetURL := backend.GeminiMiddlewareURL() + tc.reqPath
+			if tc.provider == "anthropic" {
+				targetURL = backend.AnthropicMiddlewareURL() + tc.reqPath
+			}
+			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+			if err != nil {
+				t.Fatalf("http.NewRequestWithContext() error = %v, want nil", err)
+			}
+			req.Header.Set(adksidecar.HeaderToken, backend.HostToken())
+			req.Header.Set(adksidecar.HeaderContext, "ctx-stream")
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("http.Do() error = %v, want nil", err)
+			}
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("resp.Body.Close() error = %v", err)
+				}
+			}()
+			if resp.StatusCode != http.StatusOK {
+				data, _ := io.ReadAll(resp.Body)
+				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.reqPath, resp.StatusCode, http.StatusOK, string(data))
+			}
+
+			reader := bufio.NewReader(resp.Body)
+			var firstBuf strings.Builder
+			for !strings.Contains(firstBuf.String(), tc.wantFirst) {
+				line, err := reader.ReadString('\n')
+				if err != nil {
+					t.Fatalf("reading first streamed chunk before gate release error = %v (got %q)", err, firstBuf.String())
+				}
+				firstBuf.WriteString(line)
+			}
+
+			mu.Lock()
+			seenBeforeGate := slices.Clone(seen)
+			mu.Unlock()
+			if diff := cmp.Diff([]string{tc.replaceFrom}, seenBeforeGate); diff != "" {
+				t.Fatalf("AfterModelCallback before gate wrong result (-want +got) diff = %s", diff)
+			}
+
+			close(releaseSecond)
+			rest, err := io.ReadAll(reader)
+			if err != nil {
+				t.Fatalf("io.ReadAll(rest) error = %v, want nil", err)
+			}
+			if !strings.Contains(string(rest), tc.wantSecond) {
+				t.Fatalf("second streamed chunk = %q, want substring %q", string(rest), tc.wantSecond)
+			}
+
+			mu.Lock()
+			gotSeen := slices.Clone(seen)
+			mu.Unlock()
+			if diff := cmp.Diff(tc.wantSeen, gotSeen); diff != "" {
+				t.Fatalf("AfterModelCallback all chunks wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }

@@ -15,7 +15,7 @@ This example embeds opencode in a Go ADK host using `a2a-serve-sidecar`, bridgin
 `--egress-middleware` sends Gemini calls (`generativelanguage.googleapis.com`) to `/gemini` and Anthropic calls (`api.anthropic.com`) to `/anthropic`, where `model_adapter.go` translates them to and from ADK's `model.LLMRequest` and `model.LLMResponse`:
 
 - `BeforeModelCallback` sees the whole request: contents with function calls and responses, the system instruction, tools, and generation settings. Changes made by a callback go upstream; an unchanged request goes out as sent. A callback that returns a `*model.LLMResponse` answers the agent in the provider's wire format without calling upstream.
-- `AfterModelCallback` sees the whole answer, and a `*model.LLMResponse` that a callback returns replaces it.
+- `AfterModelCallback` sees each SSE chunk as it arrives (or the whole answer for non-streaming calls), and a `*model.LLMResponse` that a callback returns replaces it.
 - Plugin callbacks run first, then `SandboxAgent`'s own callbacks, and the first one that returns a response wins. A model call that the backend cannot parse is refused.
 - When `SandboxAgent` is given an ADK `model.LLM` and the backend has no upstream API key for that provider, the backend invokes `model.LLM.GenerateContent` directly and renders its response back to the agent.
 
