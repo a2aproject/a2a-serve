@@ -214,7 +214,7 @@ func TestControlEndpointsNeedHostToken(t *testing.T) {
 	backend := startTestBackend(t, upstream.server.URL)
 
 	urls := []string{
-		backend.ToolsURL(),
+		backend.ToolsURL("coder"),
 		backend.GeminiMiddlewareURL() + "/v1beta/models/m:generateContent",
 		backend.WorkspaceURL() + "/stat?path=.",
 	}
@@ -275,7 +275,8 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		return h
 	}
 
-	status, hdrs, body := postJSON(t, backend.ToolsURL(), baseHeaders(map[string]string{
+	toolsURL := backend.ToolsURL("coder")
+	status, hdrs, body := postJSON(t, toolsURL, baseHeaders(map[string]string{
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -310,7 +311,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		return h
 	}
 
-	status, _, body = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -320,7 +321,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("notifications/initialized status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
 	}
 
-	status, _, body = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin: "sandbox",
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -342,7 +343,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("tools/list wrong result (-want +got) diff = %s", diff)
 	}
 
-	status, _, body = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin:  "sandbox",
 		adksidecar.HeaderContext: "ctx-unknown",
 	}), map[string]any{
@@ -358,7 +359,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("tools/call unknown context isError = %v, want true (body=%s)", isErr, string(body))
 	}
 
-	status, _, body = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin:  "sandbox",
 		adksidecar.HeaderContext: "ctx-1",
 	}), map[string]any{
@@ -376,7 +377,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("get_deployment_policy require_canary = %v, want true", reqCanary)
 	}
 
-	status, _, _ = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, _ = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin: "sandbox",
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -414,7 +415,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		},
 	}
 	for _, tc := range beforeCases {
-		status, _, body := postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+		status, _, body := postJSON(t, toolsURL, sessionHeaders(map[string]string{
 			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 		}), map[string]any{
 			"jsonrpc": "2.0",
@@ -431,7 +432,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		}
 	}
 
-	status, _, body = postJSON(t, backend.ToolsURL(), sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -446,7 +447,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	})
 	badSessionHeaders["Mcp-Session-Id"] = "nonexistent-session"
-	status, _, _ = postJSON(t, backend.ToolsURL(), badSessionHeaders, map[string]any{
+	status, _, _ = postJSON(t, toolsURL, badSessionHeaders, map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "hooks/afterTool",
 		"params":  map[string]any{"context": "ctx-1", "task": "task-1", "call": map[string]any{"id": "1", "status": "completed"}},
@@ -460,6 +461,210 @@ func TestMCPToolsAndHooks(t *testing.T) {
 	}
 	if got := len(guardrail.ToolResults()); got != 1 {
 		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want 1", got)
+	}
+}
+
+func TestPerAgentMCPToolIsolation(t *testing.T) {
+	t.Parallel()
+	upstream := newMockGeminiUpstream(t)
+	backend := startTestBackend(t, upstream.server.URL)
+
+	allTools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
+	if err != nil {
+		t.Fatalf("DefaultADKTools() error = %v, want nil", err)
+	}
+	var echoTool, policyTool, deployTool tool.Tool
+	for _, tl := range allTools {
+		switch tl.Name() {
+		case "echo":
+			echoTool = tl
+		case "get_deployment_policy":
+			policyTool = tl
+		case "deploy_service":
+			deployTool = tl
+		}
+	}
+
+	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		Name:    "coder",
+		Backend: backend,
+		Tools:   []tool.Tool{policyTool, deployTool},
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxAgent(coder) error = %v, want nil", err)
+	}
+	reviewer, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		Name:    "reviewer",
+		Backend: backend,
+		Tools:   []tool.Tool{echoTool},
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxAgent(reviewer) error = %v, want nil", err)
+	}
+	backend.RegisterInvocation("ctx-coder", newTestInvocationContext(t, "ctx-coder", coder), coder)
+	backend.RegisterInvocation("ctx-reviewer", newTestInvocationContext(t, "ctx-reviewer", reviewer), reviewer)
+	t.Cleanup(func() {
+		backend.UnregisterInvocation("ctx-coder")
+		backend.UnregisterInvocation("ctx-reviewer")
+	})
+
+	initMCP := func(agentName string) (string, func(map[string]string) map[string]string) {
+		t.Helper()
+		u := backend.ToolsURL(agentName)
+		base := func(extra map[string]string) map[string]string {
+			h := map[string]string{
+				"Accept":               "application/json, text/event-stream",
+				"Content-Type":         "application/json",
+				adksidecar.HeaderToken: backend.HostToken(),
+			}
+			for k, v := range extra {
+				h[k] = v
+			}
+			return h
+		}
+		status, hdrs, body := postJSON(t, u, base(map[string]string{
+			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
+		}), map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-06-18",
+				"capabilities":    map[string]any{},
+				"clientInfo":      map[string]any{"name": agentName, "version": "1.0"},
+			},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST %s initialize status = %d, want %d (body=%s)", u, status, http.StatusOK, string(body))
+		}
+		sid := hdrs.Get("Mcp-Session-Id")
+		if sid == "" {
+			t.Fatalf("POST %s initialize missing Mcp-Session-Id", u)
+		}
+		sessionHdrs := func(extra map[string]string) map[string]string {
+			h := base(extra)
+			h["Mcp-Session-Id"] = sid
+			h["Mcp-Protocol-Version"] = "2025-06-18"
+			return h
+		}
+		status, _, body = postJSON(t, u, sessionHdrs(map[string]string{
+			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
+		}), map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "notifications/initialized",
+		})
+		if status != http.StatusAccepted {
+			t.Fatalf("POST %s notifications/initialized status = %d, want %d (body=%s)", u, status, http.StatusAccepted, string(body))
+		}
+		return u, sessionHdrs
+	}
+
+	status, _, _ := postJSON(t, backend.ToolsURL("unknown"), map[string]string{
+		"Accept":               "application/json, text/event-stream",
+		"Content-Type":         "application/json",
+		adksidecar.HeaderToken: backend.HostToken(),
+	}, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
+	if status != http.StatusNotFound {
+		t.Fatalf("POST /a/unknown/mcp status = %d, want %d", status, http.StatusNotFound)
+	}
+
+	coderURL, coderHdrs := initMCP("coder")
+	reviewerURL, reviewerHdrs := initMCP("reviewer")
+
+	listTools := func(u string, hdrs map[string]string) []string {
+		t.Helper()
+		status, _, body := postJSON(t, u, hdrs, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/list",
+			"params":  map[string]any{},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("POST %s tools/list status = %d, want %d (body=%s)", u, status, http.StatusOK, string(body))
+		}
+		raw := decodeJSONMap(t, body)["result"].(map[string]any)["tools"].([]any)
+		names := make([]string, 0, len(raw))
+		for _, item := range raw {
+			names = append(names, item.(map[string]any)["name"].(string))
+		}
+		slices.Sort(names)
+		return names
+	}
+
+	if diff := cmp.Diff([]string{"deploy_service", "get_deployment_policy"}, listTools(coderURL, coderHdrs(map[string]string{adksidecar.HeaderOrigin: "sandbox"}))); diff != "" {
+		t.Fatalf("coder tools/list wrong result (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff([]string{"echo"}, listTools(reviewerURL, reviewerHdrs(map[string]string{adksidecar.HeaderOrigin: "sandbox"}))); diff != "" {
+		t.Fatalf("reviewer tools/list wrong result (-want +got) diff = %s", diff)
+	}
+
+	status, _, body := postJSON(t, reviewerURL, reviewerHdrs(map[string]string{
+		adksidecar.HeaderOrigin:  "sandbox",
+		adksidecar.HeaderContext: "ctx-reviewer",
+	}), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "deploy_service", "arguments": map[string]any{"service": "payments", "version": "v2"}},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("reviewer tools/call deploy_service status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	resp := decodeJSONMap(t, body)
+	if _, hasErr := resp["error"]; !hasErr {
+		t.Fatalf("reviewer tools/call deploy_service response = %v, want JSON-RPC error", resp)
+	}
+
+	status, _, body = postJSON(t, coderURL, coderHdrs(map[string]string{
+		adksidecar.HeaderOrigin:  "sandbox",
+		adksidecar.HeaderContext: "ctx-reviewer",
+	}), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "get_deployment_policy", "arguments": map[string]any{"service": "payments"}},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("cross-agent context tools/call status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	if isErr, _ := decodeJSONMap(t, body)["result"].(map[string]any)["isError"].(bool); !isErr {
+		t.Fatalf("cross-agent context tools/call isError = %v, want true (body=%s)", isErr, string(body))
+	}
+
+	status, _, body = postJSON(t, reviewerURL, reviewerHdrs(map[string]string{
+		adksidecar.HeaderOrigin:  "sandbox",
+		adksidecar.HeaderContext: "ctx-reviewer",
+	}), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "echo", "arguments": map[string]any{"text": "hi reviewer"}},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("reviewer tools/call echo status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	gotEcho := decodeJSONMap(t, body)["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+	if gotEcho != "host echo: hi reviewer" {
+		t.Fatalf("reviewer tools/call echo = %q, want %q", gotEcho, "host echo: hi reviewer")
+	}
+
+	status, _, body = postJSON(t, reviewerURL, reviewerHdrs(map[string]string{
+		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
+	}), map[string]any{
+		"jsonrpc": "2.0",
+		"id":      6,
+		"method":  "hooks/beforeTool",
+		"params": map[string]any{
+			"context": "ctx-reviewer",
+			"task":    "task-1",
+			"call":    map[string]any{"id": "1", "kind": "other", "title": "host_deploy_service", "mcp": "host.deploy_service"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("reviewer hooks/beforeTool status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+	}
+	if got := decodeJSONMap(t, body)["result"].(map[string]any)["decision"]; got != "allow" {
+		t.Fatalf("reviewer hooks/beforeTool decision = %v, want %q", got, "allow")
 	}
 }
 
@@ -1012,10 +1217,12 @@ func TestSidecarToolsConformance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DefaultADKTools() error = %v", err)
 	}
-	backend.RegisterTools(tools...)
+	if err := backend.RegisterTools("coder", tools...); err != nil {
+		t.Fatalf("Backend.RegisterTools() error = %v, want nil", err)
+	}
 
 	cmd := exec.Command("go", "test", "-v", "./sidecar/conformance",
-		"-tools", backend.ToolsURL(),
+		"-tools", backend.ToolsURL("coder"),
 		"-token", backend.HostToken(),
 	)
 	cmd.Dir = repoRoot
@@ -1124,11 +1331,12 @@ func TestSandboxAgentProfileAndModelFormatting(t *testing.T) {
 		})
 	}
 
-	cmd := backend.BuildSidecarCommand("claude", "", "sonnet")
+	cmd := backend.BuildSidecarCommand("reviewer", "claude", "", "sonnet")
 	joined := strings.Join(cmd, " ")
 	for _, want := range []string{
 		"--agent claude",
 		"--model sonnet",
+		"--tools " + backend.ToolsURL("reviewer"),
 		"--egress-middleware generativelanguage.googleapis.com=" + backend.GeminiMiddlewareURL(),
 		"--egress-middleware api.anthropic.com=" + backend.AnthropicMiddlewareURL(),
 	} {

@@ -23,6 +23,7 @@ import (
 )
 
 const (
+	DefaultAgentName    = "coder"
 	DefaultAgentProfile = "opencode"
 	DefaultModelName    = "gemini-3.5-flash-lite"
 )
@@ -96,7 +97,7 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 		return nil, errors.New("SandboxAgent requires a non-nil Backend")
 	}
 	if cfg.Name == "" {
-		cfg.Name = "coder"
+		cfg.Name = DefaultAgentName
 	}
 	profile := strings.TrimSpace(cfg.Agent)
 	if profile == "" {
@@ -131,6 +132,9 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 		return nil, err
 	}
 	sa.Agent = a
+	if err := cfg.Backend.RegisterTools(sa.name, sa.tools...); err != nil {
+		return nil, fmt.Errorf("registering MCP tools for %q: %w", sa.name, err)
+	}
 	return sa, nil
 }
 

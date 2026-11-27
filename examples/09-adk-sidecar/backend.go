@@ -140,9 +140,15 @@ type activeInvocation struct {
 }
 
 type sidecarKey struct {
-	agent   string
+	name    string
+	profile string
 	command string
 	model   string
+}
+
+type agentMCP struct {
+	server *mcp.Server
+	tools  map[string]tool.Tool
 }
 
 type readyLine struct {
@@ -193,7 +199,7 @@ type BackendConfig struct {
 }
 
 // A2AServeBackend starts and shares a2a-serve-sidecar processes and serves the
-// ADK control endpoints (/mcp, /gemini/..., /anthropic/..., /workspace/...).
+// ADK control endpoints (/a/<name>/mcp, /gemini/..., /anthropic/..., /workspace/...).
 type A2AServeBackend struct {
 	sandbox           string
 	egress            string
@@ -211,16 +217,15 @@ type A2AServeBackend struct {
 	httpClient *http.Client
 	gemini     GeminiAdapter
 	anthropic  AnthropicAdapter
-	mcpServer  *mcp.Server
 	mcpHandler http.Handler
 	handler    http.Handler
 
 	// startMu serializes sidecar subprocess launches without holding mu while
-	// the new sidecar connects back to /mcp.
+	// the new sidecar connects back to /a/<name>/mcp.
 	startMu sync.Mutex
 
 	mu               sync.Mutex
-	tools            map[string]tool.Tool
+	agents           map[string]*agentMCP
 	invocations      map[string]*activeInvocation
 	sidecars         map[sidecarKey]*managedSidecar
 	middlewareEvents []MiddlewareEvent
@@ -278,35 +283,15 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 		anthropicUpstream: strings.TrimRight(cfg.AnthropicUpstream, "/"),
 		plugins:           slices.Clone(cfg.Plugins),
 		httpClient:        &http.Client{Timeout: 10 * time.Minute},
-		tools:             make(map[string]tool.Tool),
+		agents:            make(map[string]*agentMCP),
 		invocations:       make(map[string]*activeInvocation),
 		sidecars:          make(map[sidecarKey]*managedSidecar),
 	}
 
-	b.mcpServer = mcp.NewServer(
-		&mcp.Implementation{Name: "adk-a2a-serve-backend", Version: "0.1.0"},
-		&mcp.ServerOptions{
-			Capabilities: &mcp.ServerCapabilities{
-				Tools: &mcp.ToolCapabilities{},
-				Experimental: map[string]any{
-					HooksCapability: map[string]any{
-						"beforeTool": true,
-						"afterTool":  true,
-					},
-				},
-			},
-		},
-	)
-
-	if err := mcp.AddReceivingCustomMethod(b.mcpServer, MethodBeforeTool, b.handleBeforeTool); err != nil {
-		return nil, fmt.Errorf("registering %s: %w", MethodBeforeTool, err)
-	}
-	if err := mcp.AddReceivingCustomMethod(b.mcpServer, MethodAfterTool, b.handleAfterTool); err != nil {
-		return nil, fmt.Errorf("registering %s: %w", MethodAfterTool, err)
-	}
-
 	b.mcpHandler = mcp.NewStreamableHTTPHandler(
-		func(*http.Request) *mcp.Server { return b.mcpServer },
+		func(r *http.Request) *mcp.Server {
+			return b.mcpServerFor(r.PathValue("name"))
+		},
 		&mcp.StreamableHTTPOptions{JSONResponse: true},
 	)
 	b.handler = b.buildHandler()
@@ -326,8 +311,10 @@ func (b *A2AServeBackend) BaseURL() string {
 	return b.baseURL
 }
 
-// ToolsURL returns the MCP tools endpoint URL (/mcp).
-func (b *A2AServeBackend) ToolsURL() string { return b.BaseURL() + "/mcp" }
+// ToolsURL returns the MCP tools endpoint URL (/a/<name>/mcp) for agentName.
+func (b *A2AServeBackend) ToolsURL(agentName string) string {
+	return b.BaseURL() + "/a/" + url.PathEscape(agentName) + "/mcp"
+}
 
 // WorkspaceURL returns the HTTP workspace endpoint URL (/workspace).
 func (b *A2AServeBackend) WorkspaceURL() string { return b.BaseURL() + "/workspace" }
@@ -352,20 +339,74 @@ func (b *A2AServeBackend) HookEvents() []HookEvent {
 	return slices.Clone(b.hookEvents)
 }
 
-// RegisterTools registers ADK tools on the MCP server using mcp.AddTool.
-func (b *A2AServeBackend) RegisterTools(tools ...tool.Tool) {
+func (b *A2AServeBackend) mcpServerFor(agentName string) *mcp.Server {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if entry := b.agents[agentName]; entry != nil {
+		return entry.server
+	}
+	return nil
+}
+
+func (b *A2AServeBackend) newAgentMCPLocked(agentName string) (*agentMCP, error) {
+	srv := mcp.NewServer(
+		&mcp.Implementation{Name: "adk-a2a-serve-backend", Version: "0.1.0"},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+				Experimental: map[string]any{
+					HooksCapability: map[string]any{
+						"beforeTool": true,
+						"afterTool":  true,
+					},
+				},
+			},
+		},
+	)
+	if err := mcp.AddReceivingCustomMethod(srv, MethodBeforeTool, func(ctx context.Context, ss *mcp.ServerSession, params *BeforeToolParams) (*BeforeToolResult, error) {
+		return b.handleBeforeTool(ctx, ss, agentName, params)
+	}); err != nil {
+		return nil, fmt.Errorf("registering %s for %q: %w", MethodBeforeTool, agentName, err)
+	}
+	if err := mcp.AddReceivingCustomMethod(srv, MethodAfterTool, func(ctx context.Context, ss *mcp.ServerSession, params *AfterToolParams) (*AfterToolResult, error) {
+		return b.handleAfterTool(ctx, ss, agentName, params)
+	}); err != nil {
+		return nil, fmt.Errorf("registering %s for %q: %w", MethodAfterTool, agentName, err)
+	}
+	entry := &agentMCP{
+		server: srv,
+		tools:  make(map[string]tool.Tool),
+	}
+	b.agents[agentName] = entry
+	return entry, nil
+}
+
+// RegisterTools registers ADK tools on agentName's MCP server using mcp.AddTool.
+func (b *A2AServeBackend) RegisterTools(agentName string, tools ...tool.Tool) error {
+	if agentName == "" || agentName == "." || agentName == ".." || strings.Contains(agentName, "/") {
+		return fmt.Errorf("invalid agent name %q", agentName)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry := b.agents[agentName]
+	if entry == nil {
+		var err error
+		entry, err = b.newAgentMCPLocked(agentName)
+		if err != nil {
+			return err
+		}
+	}
 	for _, t := range tools {
 		if t == nil {
 			continue
 		}
-		b.tools[t.Name()] = t
-		b.addMCPToolLocked(t)
+		entry.tools[t.Name()] = t
+		b.addMCPToolLocked(agentName, entry.server, t)
 	}
+	return nil
 }
 
-func (b *A2AServeBackend) addMCPToolLocked(t tool.Tool) {
+func (b *A2AServeBackend) addMCPToolLocked(agentName string, srv *mcp.Server, t tool.Tool) {
 	name := t.Name()
 	mcpTool := &mcp.Tool{
 		Name:        name,
@@ -377,8 +418,8 @@ func (b *A2AServeBackend) addMCPToolLocked(t tool.Tool) {
 			mcpTool.Description = decl.Description
 		}
 	}
-	mcp.AddTool[map[string]any, any](b.mcpServer, mcpTool, func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
-		return b.callADKTool(ctx, req, name, args)
+	mcp.AddTool[map[string]any, any](srv, mcpTool, func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+		return b.callADKTool(ctx, req, agentName, name, args)
 	})
 }
 
@@ -400,9 +441,6 @@ func toolInputSchema(t tool.Tool) any {
 
 // RegisterInvocation binds an active ADK invocation and SandboxAgent to contextID.
 func (b *A2AServeBackend) RegisterInvocation(contextID string, invCtx agent.InvocationContext, sa *SandboxAgent) {
-	if sa != nil {
-		b.RegisterTools(sa.Tools()...)
-	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.invocations[contextID] = &activeInvocation{
@@ -503,7 +541,10 @@ func (b *A2AServeBackend) Close() error {
 }
 
 // BuildSidecarCommand returns the CLI arguments for launching a2a-serve-sidecar.
-func (b *A2AServeBackend) BuildSidecarCommand(agentProfile, command, modelID string) []string {
+func (b *A2AServeBackend) BuildSidecarCommand(agentName, agentProfile, command, modelID string) []string {
+	if agentName == "" {
+		agentName = DefaultAgentName
+	}
 	if agentProfile == "" {
 		agentProfile = DefaultAgentProfile
 	}
@@ -516,7 +557,7 @@ func (b *A2AServeBackend) BuildSidecarCommand(agentProfile, command, modelID str
 	cmd = append(cmd,
 		"--sandbox", b.sandbox,
 		"--workspace", b.WorkspaceURL(),
-		"--tools", b.ToolsURL(),
+		"--tools", b.ToolsURL(agentName),
 	)
 	contactNames := make([]string, 0, len(b.contacts))
 	for name := range b.contacts {
@@ -543,11 +584,14 @@ func (b *A2AServeBackend) ensureSidecar(sa *SandboxAgent) (*managedSidecar, erro
 	if err := b.Start(""); err != nil {
 		return nil, err
 	}
-	b.RegisterTools(sa.Tools()...)
+	agentName := sa.Name()
+	if err := b.RegisterTools(agentName, sa.Tools()...); err != nil {
+		return nil, err
+	}
 
 	agentProfile := sa.AgentProfile()
 	sidecarModel := sa.SidecarModelID()
-	key := sidecarKey{agent: agentProfile, command: sa.Command(), model: sidecarModel}
+	key := sidecarKey{name: agentName, profile: agentProfile, command: sa.Command(), model: sidecarModel}
 	b.mu.Lock()
 	if existing, ok := b.sidecars[key]; ok && existing.alive() {
 		b.mu.Unlock()
@@ -565,7 +609,7 @@ func (b *A2AServeBackend) ensureSidecar(sa *SandboxAgent) (*managedSidecar, erro
 	}
 	b.mu.Unlock()
 
-	args := b.BuildSidecarCommand(agentProfile, sa.Command(), sidecarModel)
+	args := b.BuildSidecarCommand(agentName, agentProfile, sa.Command(), sidecarModel)
 	slog.Info("starting a2a-serve-sidecar", "cmd", strings.Join(args, " "))
 	cmd := exec.Command(args[0], args[1:]...)
 	stdin, err := cmd.StdinPipe()
@@ -675,7 +719,7 @@ func (b *A2AServeBackend) stopSidecar(m *managedSidecar) {
 
 func (b *A2AServeBackend) buildHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/mcp", b.serveMCP)
+	mux.HandleFunc("/a/{name}/mcp", b.serveMCP)
 	mux.Handle("/workspace/", http.StripPrefix("/workspace", b.workspace.Handler()))
 	mux.HandleFunc("/gemini/", b.serveGemini)
 	mux.HandleFunc("/anthropic/", b.serveAnthropic)
@@ -692,6 +736,10 @@ func (b *A2AServeBackend) buildHandler() http.Handler {
 }
 
 func (b *A2AServeBackend) serveMCP(w http.ResponseWriter, r *http.Request) {
+	if b.mcpServerFor(r.PathValue("name")) == nil {
+		http.Error(w, "unknown agent", http.StatusNotFound)
+		return
+	}
 	if r.Method != http.MethodPost {
 		b.mcpHandler.ServeHTTP(w, r)
 		return
@@ -768,7 +816,7 @@ func (b *A2AServeBackend) serveMCP(w http.ResponseWriter, r *http.Request) {
 	b.mcpHandler.ServeHTTP(w, r)
 }
 
-func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolRequest, toolName string, args map[string]any) (*mcp.CallToolResult, any, error) {
+func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolRequest, agentName, toolName string, args map[string]any) (*mcp.CallToolResult, any, error) {
 	contextID := ""
 	if req != nil && req.Extra != nil && req.Extra.Header != nil {
 		contextID = req.Extra.Header.Get(HeaderContext)
@@ -777,8 +825,11 @@ func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolReques
 	if inv == nil {
 		return nil, nil, fmt.Errorf("no active ADK invocation for context %q", contextID)
 	}
+	if inv.agent != nil && inv.agent.Name() != agentName {
+		return nil, nil, fmt.Errorf("context %q belongs to agent %q, not %q", contextID, inv.agent.Name(), agentName)
+	}
 
-	t := b.findTool(toolName, inv.agent)
+	t := b.findTool(agentName, toolName, inv.agent)
 	if t == nil {
 		return nil, nil, fmt.Errorf("unknown tool: %s", toolName)
 	}
@@ -820,7 +871,7 @@ func formatToolResult(res map[string]any) (string, error) {
 	return string(data), nil
 }
 
-func (b *A2AServeBackend) findTool(name string, sa *SandboxAgent) tool.Tool {
+func (b *A2AServeBackend) findTool(agentName, name string, sa *SandboxAgent) tool.Tool {
 	if sa != nil {
 		for _, t := range sa.Tools() {
 			if t.Name() == name {
@@ -830,7 +881,10 @@ func (b *A2AServeBackend) findTool(name string, sa *SandboxAgent) tool.Tool {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.tools[name]
+	if entry := b.agents[agentName]; entry != nil {
+		return entry.tools[name]
+	}
+	return nil
 }
 
 type sandboxToolProxy struct {
@@ -842,14 +896,16 @@ func (p sandboxToolProxy) Name() string        { return p.name }
 func (p sandboxToolProxy) Description() string { return p.description }
 func (p sandboxToolProxy) IsLongRunning() bool { return false }
 
-func (b *A2AServeBackend) resolveToolForHook(mcpTool, title, kind string, sa *SandboxAgent) tool.Tool {
+func (b *A2AServeBackend) resolveToolForHook(agentName, mcpTool, title, kind string, sa *SandboxAgent) tool.Tool {
 	var candidates []tool.Tool
 	if sa != nil {
 		candidates = append(candidates, sa.Tools()...)
 	}
 	b.mu.Lock()
-	for _, t := range b.tools {
-		candidates = append(candidates, t)
+	if entry := b.agents[agentName]; entry != nil {
+		for _, t := range entry.tools {
+			candidates = append(candidates, t)
+		}
 	}
 	b.mu.Unlock()
 
@@ -866,17 +922,20 @@ func (b *A2AServeBackend) resolveToolForHook(mcpTool, title, kind string, sa *Sa
 	return sandboxToolProxy{name: proxyName, description: title}
 }
 
-func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSession, params *BeforeToolParams) (*BeforeToolResult, error) {
+func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSession, agentName string, params *BeforeToolParams) (*BeforeToolResult, error) {
 	if params == nil || params.Call.ID == "" {
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "hooks/beforeTool needs a call with an id"}
 	}
 	call := params.Call
 	inv := b.lookupInvocation(params.Context)
+	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
+		inv = nil
+	}
 	var sa *SandboxAgent
 	if inv != nil {
 		sa = inv.agent
 	}
-	resolved := b.resolveToolForHook(call.MCP, call.Title, call.Kind, sa)
+	resolved := b.resolveToolForHook(agentName, call.MCP, call.Title, call.Kind, sa)
 	toolArgs := map[string]any{
 		"id":      call.ID,
 		"kind":    call.Kind,
@@ -923,14 +982,17 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 	return &BeforeToolResult{Decision: decision, Message: message}, nil
 }
 
-func (b *A2AServeBackend) handleAfterTool(_ context.Context, _ *mcp.ServerSession, params *AfterToolParams) (*AfterToolResult, error) {
+func (b *A2AServeBackend) handleAfterTool(_ context.Context, _ *mcp.ServerSession, agentName string, params *AfterToolParams) (*AfterToolResult, error) {
 	if params == nil {
 		return &AfterToolResult{}, nil
 	}
 	call := params.Call
 	inv := b.lookupInvocation(params.Context)
+	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
+		inv = nil
+	}
 	if inv != nil {
-		resolved := b.resolveToolForHook("", call.Title, call.Kind, inv.agent)
+		resolved := b.resolveToolForHook(agentName, "", call.Title, call.Kind, inv.agent)
 		toolCtx := agent.NewToolContext(inv.invCtx, call.ID, nil, nil)
 		toolArgs := map[string]any{
 			"id":    call.ID,

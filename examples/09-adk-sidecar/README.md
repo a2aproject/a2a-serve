@@ -4,11 +4,11 @@ This example embeds opencode in a Go ADK host using `a2a-serve-sidecar`, bridgin
 
 ## What is included
 
-- **`A2AServeBackend` (`backend.go`):** starts and reuses `a2a-serve-sidecar` subprocesses and serves their shared control endpoints (`/mcp`, `/gemini/...`, `/anthropic/...`, `/workspace/...`), routing every control request back to the active ADK `InvocationContext` registered under the A2A `context_id`.
+- **`A2AServeBackend` (`backend.go`):** starts and reuses `a2a-serve-sidecar` subprocesses and serves their shared control endpoints (`/a/<name>/mcp`, `/gemini/...`, `/anthropic/...`, `/workspace/...`), routing every control request back to the active ADK `InvocationContext` registered under the A2A `context_id`.
 - **`SandboxAgent` (`sandbox_agent.go`):** configures the agent profile (`opencode` or `claude`) and ADK `model.LLM` (or model name string), reuses ADK's `remoteagent/v2` (`remoteagent.NewA2A` with session ID forwarded as `ContextID`, Bearer token auth, and `input-required` task resumption) to talk to `a2a-serve-sidecar` over A2A, and registers each run's invocation with `A2AServeBackend`.
 - **`SessionWorkspace` (`workspace.go`):** wraps `github.com/a2aproject/a2a-serve/core/fsys` (`fsys.Memory` and `fsys.Handler`) to serve one seeded workspace tree per ADK session and sync workspace files to ADK's `ArtifactService`.
 - **ADK `plugin.Plugin` and `GuardrailPlugin` (`guardrail.go`):** wires `BeforeModelCallback`, `AfterModelCallback`, `BeforeToolCallback`, and `AfterToolCallback` on the sandboxed agent's model and tool calls.
-- **Official Go MCP SDK (`backend.go`, `tools.go`):** serves `/mcp` via `github.com/modelcontextprotocol/go-sdk/mcp` (`mcp.NewServer` and `mcp.NewStreamableHTTPHandler`), registering ADK tools with `mcp.AddTool` and registering `hooks/beforeTool` and `hooks/afterTool` with `mcp.AddReceivingCustomMethod`.
+- **Official Go MCP SDK (`backend.go`, `tools.go`):** serves one MCP server per agent at `/a/<name>/mcp` via `github.com/modelcontextprotocol/go-sdk/mcp` (`mcp.NewServer` and `mcp.NewStreamableHTTPHandler`), registering ADK tools with `mcp.AddTool` and registering `hooks/beforeTool` and `hooks/afterTool` with `mcp.AddReceivingCustomMethod`.
 
 ### Model callbacks
 
