@@ -836,7 +836,7 @@ func (a *agent) prompt(m message, canceled chan struct{}) {
 		a.flood(sid)
 	case "orphan":
 		child := exec.Command("sleep", "60")
-		child.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		detach(child)
 		if err := child.Start(); err != nil {
 			a.chunk(sid, "orphan error: "+err.Error())
 			end("end_turn")
