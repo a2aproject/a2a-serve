@@ -93,7 +93,11 @@ func pidOf(t *testing.T, task *a2a.Task) int {
 }
 
 func processRuns(pid int) bool {
-	return !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
 }
 
 func harnessSocketDirs(t *testing.T, ts *testServer) []string {

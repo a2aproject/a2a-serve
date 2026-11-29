@@ -20,12 +20,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"gopkg.in/yaml.v3"
+
+	"github.com/a2aproject/a2a-serve/internal/testutil"
 )
 
 func TestOpencodeContinuesAfterDeniedTool(t *testing.T) {
@@ -217,8 +218,8 @@ func TestBootstrapSkipsFilesItCannotRead(t *testing.T) {
 		{
 			name: "FIFO",
 			setup: func(t *testing.T, path string) {
-				if err := syscall.Mkfifo(path, 0o600); err != nil {
-					t.Fatal(err)
+				if err := testutil.Mkfifo(path, 0o600); err != nil {
+					t.Skipf("mkfifo: %v", err)
 				}
 			},
 		},
