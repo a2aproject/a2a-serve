@@ -53,6 +53,16 @@ const (
 	// HeaderCall carries the approved tool call ID on a tools/call request
 	// forwarded from the sandbox when hooks/beforeTool is enabled.
 	HeaderCall = "A2A-Sidecar-Call"
+	// HeaderApproval carries the approval scope (ApprovalOnce or
+	// ApprovalAlways) on a tools/call request forwarded from the sandbox
+	// when hooks/beforeTool is enabled.
+	HeaderApproval = "A2A-Sidecar-Approval"
+	// ApprovalOnce marks a single-use tools/call approval (from
+	// hooks/beforeTool "allow" or caller "once").
+	ApprovalOnce = "once"
+	// ApprovalAlways marks a session-wide tools/call approval (from caller
+	// "always").
+	ApprovalAlways = "always"
 	// OriginSidecar is the origin of a2a-serve-sidecar's own session.
 	OriginSidecar = "a2a-serve-sidecar"
 	// OriginSandbox is the origin of the agent's requests, which a2a-serve-sidecar
