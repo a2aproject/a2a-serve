@@ -392,6 +392,20 @@ func TestRouterGeminiTranslation(t *testing.T) {
 	if gzipResp.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("gzip request status = %d, want 415", gzipResp.StatusCode)
 	}
+
+	multiCEReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+geminiHost+"/v1beta/models/gemini-2.5-flash:generateContent", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("http.NewRequest(multi Content-Encoding) error = %v", err)
+	}
+	multiCEReq.Header.Add("Content-Encoding", "")
+	multiCEReq.Header.Add("Content-Encoding", "gzip")
+	multiCEResp := doRoutedRequest(t, client, multiCEReq)
+	if err := multiCEResp.Body.Close(); err != nil {
+		t.Fatalf("multiCEResp.Body.Close() error = %v", err)
+	}
+	if multiCEResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("multi Content-Encoding request status = %d, want 415", multiCEResp.StatusCode)
+	}
 }
 
 func TestRouterAnthropicTranslation(t *testing.T) {
