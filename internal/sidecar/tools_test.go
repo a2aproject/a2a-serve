@@ -108,7 +108,7 @@ func TestToolsGivesTheAgentTheHostAndItsHooks(t *testing.T) {
 		t.Fatalf("Client.SendMessage(mcpcall) = %v with %q, want completed with %q", task.Status.State, got, "mcp result: echo: hi")
 	}
 	mcp := "host.echo"
-	wantBefore := []hosttools.BeforeToolParams{{Context: "context-a", Task: string(task.ID), Call: hosttools.BeforeCall{ID: "m1", Kind: "other", Title: "host_echo", MCP: &mcp}}}
+	wantBefore := []hosttools.BeforeToolParams{{Context: "context-a", Task: string(task.ID), Call: hosttools.BeforeCall{ID: "m1", Kind: "other", Title: "host_echo", MCP: &mcp, Input: map[string]any{"text": "hi"}}}}
 	if diff := cmp.Diff(wantBefore, params[hosttools.BeforeToolParams](t, host, hosttools.MethodBeforeTool)); diff != "" {
 		t.Fatalf("hooks/beforeTool wrong result (-want +got) diff = %s", diff)
 	}

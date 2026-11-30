@@ -40,6 +40,8 @@ type ToolCall struct {
 	MCP bool
 	// Command is the shell command of a call of kind execute.
 	Command string
+	// Input is the call's raw input as the agent sent it, or nil.
+	Input any
 	// ContextID and TaskID identify the conversation and the task that make
 	// the call.
 	ContextID string
@@ -121,7 +123,7 @@ func decideTools(ds []ToolDecider) agentrun.DecideTool {
 		return nil
 	}
 	return func(ctx context.Context, c agentrun.Call) (agentrun.Decision, bool, error) {
-		call := ToolCall{ID: c.ID, Title: c.Title, Kind: c.Kind, Tool: c.Tool, MCP: c.MCP, Command: c.Command, ContextID: c.ContextID, TaskID: c.TaskID}
+		call := ToolCall{ID: c.ID, Title: c.Title, Kind: c.Kind, Tool: c.Tool, MCP: c.MCP, Command: c.Command, Input: c.Input, ContextID: c.ContextID, TaskID: c.TaskID}
 		for _, d := range ds {
 			dec, ok, err := d.Decide(ctx, call)
 			if err != nil {

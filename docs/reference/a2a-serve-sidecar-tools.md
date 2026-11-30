@@ -64,7 +64,7 @@ Answers can be `application/json` or a `text/event-stream` that carries the answ
 {"jsonrpc": "2.0", "id": 7, "method": "hooks/beforeTool", "params": {
   "context": "7f3c...",
   "task": "91ad...",
-  "call": {"id": "toolu_01", "kind": "execute", "title": "go test ./...", "command": "go test ./...", "mcp": null}
+  "call": {"id": "toolu_01", "kind": "execute", "title": "go test ./...", "command": "go test ./...", "mcp": null, "input": {"command": "go test ./..."}}
 }}
 ```
 
@@ -75,6 +75,7 @@ Answers can be `application/json` or a `text/event-stream` that carries the answ
 | `call.kind` | The ACP tool kind: `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch` or `other` |
 | `call.command` | The shell command of an `execute` call, or `null` |
 | `call.mcp` | `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, or `null` |
+| `call.input` | The call's raw input as the agent sent it, omitted when absent or past the [limit](limits.md#a2a-serve-sidecar) |
 
 The result decides the call:
 

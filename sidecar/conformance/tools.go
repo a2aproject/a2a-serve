@@ -144,9 +144,9 @@ func testUnknownMethod(t *testing.T, c *hosttools.Client) {
 func testBeforeTool(t *testing.T, c *hosttools.Client) {
 	command, tool := "go test ./...", "host.echo"
 	calls := []hosttools.BeforeToolParams{
-		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-1", Kind: "execute", Title: "go test ./...", Command: &command}},
-		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-2", Kind: "other", Title: "host_echo", MCP: &tool}},
-		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-3", Kind: "edit", Title: "Edit main.go"}},
+		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-1", Kind: "execute", Title: "go test ./...", Command: &command, Input: map[string]any{"command": command}}},
+		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-2", Kind: "other", Title: "host_echo", MCP: &tool, Input: map[string]any{"text": "hi"}}},
+		{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "call-3", Kind: "edit", Title: "Edit main.go", Input: map[string]any{"path": "main.go"}}},
 	}
 	for _, p := range calls {
 		ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.BeforeTool)

@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/toolrules"
 )
@@ -85,5 +86,27 @@ func decideBy(rules toolrules.Rules) DecideTool {
 	return func(_ context.Context, c Call) (Decision, bool, error) {
 		d, ok := rules.Decide(c.Call)
 		return Decision{Allow: d.Allow, Rule: d.Entry}, ok, nil
+	}
+}
+
+func TestToolDeciderPassesInput(t *testing.T) {
+	t.Parallel()
+	var got Call
+	decider := &toolDecider{
+		tools: func(_ context.Context, c Call) (Decision, bool, error) {
+			got = c
+			return Decision{Allow: true}, true, nil
+		},
+	}
+	wantInput := map[string]any{"command": "go test ./..."}
+	q := a2aacp.Question{
+		Options: []string{a2aacp.OptionOnce},
+		Tool:    &a2aacp.ToolCall{ID: "t1", Kind: "execute", Title: "go test", Input: wantInput},
+	}
+	if _, ok := decider.AutoAnswer(context.Background(), nil, q); !ok {
+		t.Fatalf("AutoAnswer() ok = false, want true")
+	}
+	if diff := cmp.Diff(wantInput, got.Input); diff != "" {
+		t.Fatalf("Call.Input wrong result (-want +got) diff = %s", diff)
 	}
 }
