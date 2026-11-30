@@ -937,6 +937,18 @@ func TestAgentChecks(t *testing.T) {
 			want: []check{{"harness-command", StatusOK}, {"config", StatusOK}, {"mcp", StatusWarn}, {"running", StatusWarn}},
 		},
 		{
+			name: "project MCP servers turned off for Copilot without a sandbox",
+			cfg:  agentdir.Config{Name: "coder", Harness: "copilot", Sandbox: agentdir.SandboxLocal, MCP: agentdir.MCPConfig{Disabled: []string{"github"}}},
+			setup: func(t *testing.T, m *fakeMachine, d agentdir.Dir) {
+				m.paths["copilot"] = "/usr/bin/copilot"
+				mcp := `{"mcpServers": {"github": {"command": "gh-mcp"}}}`
+				if err := os.WriteFile(filepath.Join(d.Root, projectfiles.MCPFile), []byte(mcp), 0o644); err != nil {
+					t.Fatalf("os.WriteFile() error = %v", err)
+				}
+			},
+			want: []check{{"harness-command", StatusOK}, {"config", StatusOK}, {"mcp", StatusWarn}, {"running", StatusWarn}},
+		},
+		{
 			name: "turned off MCP server missing from the project",
 			cfg:  agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: agentdir.SandboxLocal, MCP: agentdir.MCPConfig{Disabled: []string{"gone"}}},
 			setup: func(_ *testing.T, m *fakeMachine, _ agentdir.Dir) {
@@ -1162,6 +1174,24 @@ func TestLeftoverRestoreFix(t *testing.T) {
 	for _, r := range Run(t.Context(), m.Env(), opts) {
 		if r.ID == "restore-leftover" {
 			t.Fatalf("Run() after the fix = %+v, want no restore-leftover", r)
+		}
+	}
+}
+
+func TestCheckImageOfUnpublishedProfile(t *testing.T) {
+	t.Parallel()
+	for _, online := range []bool{false, true} {
+		m := newFakeMachine(t)
+		d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "claude"})
+		var got *Result
+		for _, r := range Run(t.Context(), m.Env(), Options{Dir: &d, Online: online}) {
+			if r.ID == "harness-image" {
+				got = &r
+			}
+		}
+		want := &Result{ID: "harness-image", Status: StatusWarn, Message: "image " + agentprofile.LocalImage("claude") + " not built yet; the first start builds it", Group: got.Group}
+		if diff := cmp.Diff(want, got, cmpopts.IgnoreUnexported(Result{})); diff != "" {
+			t.Fatalf("Run(online=%v) harness-image wrong result (-want +got) diff = %s", online, diff)
 		}
 	}
 }

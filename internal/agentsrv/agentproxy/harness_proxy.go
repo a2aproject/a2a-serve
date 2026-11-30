@@ -44,6 +44,7 @@ type HarnessProxy struct {
 	clients   *ContactClients
 	watches   *Watches
 	schedules SchedulesAgent
+	onEvent   func(Claims, string, a2a.Event)
 	// calls cancels the calls of turns; it serves no requests.
 	calls *contact.Proxy
 }
@@ -71,11 +72,14 @@ type HarnessProxyDeps struct {
 	Clients   *ContactClients
 	Watches   *Watches
 	Schedules SchedulesAgent
+	// OnEvent receives each event streamed from a contact during a turn's
+	// call, if set. It must not block.
+	OnEvent func(c Claims, contact string, ev a2a.Event)
 }
 
 // NewHarnessProxy returns the proxy of deps.
 func NewHarnessProxy(deps HarnessProxyDeps) *HarnessProxy {
-	hp := &HarnessProxy{store: deps.Store, claims: deps.Claims, clients: deps.Clients, watches: deps.Watches, schedules: deps.Schedules}
+	hp := &HarnessProxy{store: deps.Store, claims: deps.Claims, clients: deps.Clients, watches: deps.Watches, schedules: deps.Schedules, onEvent: deps.OnEvent}
 	hp.calls = hp.proxy(func(*http.Request) (string, bool) { return "", false })
 	return hp
 }
@@ -133,11 +137,21 @@ func (hp *HarnessProxy) Routes(caller Caller) http.Handler {
 }
 
 func (hp *HarnessProxy) proxy(caller Caller) *contact.Proxy {
+	var onEvent func(contact.Turn, string, a2a.Event)
+	if hp.onEvent != nil {
+		onEvent = func(t contact.Turn, name string, ev a2a.Event) {
+			if name == pairings.SchedulesAgent {
+				return
+			}
+			hp.onEvent(claimsOf(t), name, ev)
+		}
+	}
 	p, err := contact.New(contact.Config{
 		Turns:     harnessTurns{claims: hp.claims, caller: caller},
 		Directory: hp,
 		Calls:     storeCalls{store: hp.store},
 		Followup:  harnessFollowup{watches: hp.watches},
+		OnEvent:   onEvent,
 		Scoped:    true,
 	})
 	if err != nil {

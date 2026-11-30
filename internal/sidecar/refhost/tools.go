@@ -60,9 +60,9 @@ type ToolsConfig struct {
 type Record struct {
 	Method string
 	Params json.RawMessage
-	// Context and Task are the request's [hosttools.HeaderContext] and
-	// [hosttools.HeaderTask].
-	Context, Task string
+	// Context, Task and Call are the request's [hosttools.HeaderContext],
+	// [hosttools.HeaderTask] and [hosttools.HeaderCall].
+	Context, Task, Call string
 }
 
 // Tools is the reference host's tools endpoint: an MCP server over
@@ -158,7 +158,7 @@ func (h *Tools) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	h.record(Record{Method: m.Method, Params: m.Params, Context: r.Header.Get(hosttools.HeaderContext), Task: r.Header.Get(hosttools.HeaderTask)})
+	h.record(Record{Method: m.Method, Params: m.Params, Context: r.Header.Get(hosttools.HeaderContext), Task: r.Header.Get(hosttools.HeaderTask), Call: r.Header.Get(hosttools.HeaderCall)})
 	if len(m.ID) == 0 {
 		w.WriteHeader(http.StatusAccepted)
 		return

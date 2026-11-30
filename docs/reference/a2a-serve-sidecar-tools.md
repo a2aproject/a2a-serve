@@ -14,7 +14,7 @@ The tools endpoint is an [MCP](https://modelcontextprotocol.io/specification/202
 | `http://host:port/path`, `https://...` | The URL, with its path and query |
 | `unix:///path/to.sock` | HTTP on the Unix socket, with the MCP endpoint at `/` |
 
-Every new agent session gets the endpoint as the MCP server `host`. The agent names its tools as it names other MCP tools: `host_echo` in opencode, `mcp__host__echo` in Claude Code.
+Every new agent session gets the endpoint as the MCP server `host`. The agent names its tools as it names other MCP tools: `host_echo` in opencode, `mcp__host__echo` in Claude Code, `host-echo` in Copilot, `mcp_host_echo` in Antigravity CLI.
 
 In a Docker sandbox, the agent reaches the server at `http://tools.sidecar.internal` with the path of the URL. `a2a-serve-sidecar` sends these requests to the endpoint with the endpoint's own host in `Host` and the query of the URL, so the sandbox needs no port of the host machine and never sees the query. It answers requests to other paths with 403, and methods other than `POST`, `GET` and `DELETE` with 405, without sending them. With `--egress-proxy`, these requests don't reach the egress proxy. With `--sandbox local`, the agent connects to the URL itself, so `--tools` must be an `http://` or `https://` URL there. The agent then gets the host's token in the headers of the MCP server `host`.
 
@@ -33,7 +33,9 @@ Accept `hooks/*` only with `A2A-Sidecar-Origin: a2a-serve-sidecar`, and answer t
 
 Requests from the agent carry the A2A context of its process in `A2A-Sidecar-Context`, and the task of the turn in progress in `A2A-Sidecar-Task`. Use them to run a tool call for the right caller, such as the session that sent the task. `A2A-Sidecar-Task` is missing between turns. Both are missing for the process that `a2a-serve-sidecar` starts to check that the agent starts.
 
-With `--sandbox local`, the agent sends `A2A-Sidecar-Context` itself, from the headers of the MCP server `host`, and sends no `A2A-Sidecar-Task`. Since the agent can send any header there, trust it only as much as the agent.
+When the host advertises `beforeTool`, `a2a-serve-sidecar` allows a sandboxed `tools/call` through only for a call approved by `hooks/beforeTool` or by the caller, answers unapproved calls with 403, and sends the approved call's ID in `A2A-Sidecar-Call`. A one-time approval (`allow` or `once`) covers one `tools/call`; a session approval (`always`) reuses the first approved call's ID for later calls to that tool in the same context.
+
+With `--sandbox local`, the agent connects to the endpoint itself, sends `A2A-Sidecar-Context` from the headers of the MCP server `host`, and sends no `A2A-Sidecar-Task` or `A2A-Sidecar-Call`. Since the agent can send any header there, trust it only as much as the agent.
 
 ## a2a-serve-sidecar's session
 
@@ -64,7 +66,7 @@ Answers can be `application/json` or a `text/event-stream` that carries the answ
 {"jsonrpc": "2.0", "id": 7, "method": "hooks/beforeTool", "params": {
   "context": "7f3c...",
   "task": "91ad...",
-  "call": {"id": "toolu_01", "kind": "execute", "title": "go test ./...", "command": "go test ./...", "mcp": null}
+  "call": {"id": "toolu_01", "kind": "execute", "title": "go test ./...", "command": "go test ./...", "mcp": null, "input": {"command": "go test ./..."}}
 }}
 ```
 
@@ -75,6 +77,7 @@ Answers can be `application/json` or a `text/event-stream` that carries the answ
 | `call.kind` | The ACP tool kind: `read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch` or `other` |
 | `call.command` | The shell command of an `execute` call, or `null` |
 | `call.mcp` | `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, or `null` |
+| `call.input` | The call's raw input as the agent sent it, omitted when absent or past the [limit](limits.md#a2a-serve-sidecar) |
 
 The result decides the call:
 
@@ -90,7 +93,7 @@ The result decides the call:
 
 A hook that fails denies the call: an error, an answer after the timeout, or a result without a valid `decision`.
 
-The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` configures opencode to ask before every tool but those that only read the workspace, such as `read`, `grep` and `list`, and before every MCP tool. Claude Code asks before edits, web requests, MCP tools and the shell commands that its default mode asks about.
+The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` configures opencode to ask before every tool but those that only read the workspace, such as `read`, `grep` and `list`, and before every MCP tool. Claude Code asks before edits, web requests, MCP tools and the shell commands that its default mode asks about. Copilot asks before edits, web requests, MCP tools and the shell commands that aren't read-only, and names an MCP tool in its permission request by the tool's name alone, such as `echo`. Antigravity CLI asks before file writes, web requests, MCP tools, shell commands and reads outside the workspace.
 
 ## hooks/afterTool
 
@@ -104,7 +107,7 @@ The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` 
 }}
 ```
 
-`output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with `202 Accepted`. `a2a-serve-sidecar` sends the notifications in order, one at a time, and drops them when too many wait.
+`call.mcp` is `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, and is omitted for other calls. `output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with `202 Accepted`. `a2a-serve-sidecar` sends the notifications in order, one at a time, and drops them when too many wait.
 
 ## Check an endpoint
 

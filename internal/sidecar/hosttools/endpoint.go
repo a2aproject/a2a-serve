@@ -17,7 +17,9 @@
 package hosttools
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -119,11 +121,19 @@ func (e Endpoint) Transport() *http.Transport {
 type Proxy struct {
 	ep        Endpoint
 	transport *http.Transport
+	approvals *Approvals
 }
 
 // Proxy returns the proxy of the agent's requests from the sandbox, whose
 // processes share its connections to the endpoint.
-func (e Endpoint) Proxy() *Proxy { return &Proxy{ep: e, transport: e.Transport()} }
+func (e Endpoint) Proxy() *Proxy { return e.ProxyWithApprovals(nil) }
+
+// ProxyWithApprovals returns a [Proxy] that gates tools/call requests against
+// approvals and stamps the approved call ID in [HeaderCall]. When approvals is
+// nil, tools/call requests are forwarded without gating.
+func (e Endpoint) ProxyWithApprovals(approvals *Approvals) *Proxy {
+	return &Proxy{ep: e, transport: e.Transport(), approvals: approvals}
+}
 
 // For returns a transport for the requests of the agent process of the A2A
 // context contextID; task returns the task that the process works on, or
@@ -134,7 +144,9 @@ func (e Endpoint) Proxy() *Proxy { return &Proxy{ep: e, transport: e.Transport()
 // only [Endpoint.Path] never sees the query. It drops the request's
 // A2A-Sidecar- headers, sets HeaderOrigin to OriginSandbox, so that the host
 // can tell the agent from a2a-serve-sidecar, and sets HeaderContext and
-// HeaderTask to the process's context and task when it has them.
+// HeaderTask to the process's context and task when it has them. When the
+// proxy has an [Approvals] tracker, tools/call POSTs are allowed only for
+// approved calls and carry their call ID in [HeaderCall].
 func (p *Proxy) For(contextID string, task func() string) http.RoundTripper {
 	e := p.ep
 	path := e.url.EscapedPath()
@@ -156,6 +168,11 @@ func (p *Proxy) For(contextID string, task func() string) http.RoundTripper {
 				delete(r.Header, name)
 			}
 		}
+		if p.approvals != nil && r.Method == http.MethodPost {
+			if resp := p.gatePost(r, contextID); resp != nil {
+				return resp, nil
+			}
+		}
 		r.Header.Set(HeaderOrigin, OriginSandbox)
 		if contextID != "" && httpguts.ValidHeaderFieldValue(contextID) {
 			r.Header.Set(HeaderContext, contextID)
@@ -171,6 +188,86 @@ func (p *Proxy) For(contextID string, task func() string) http.RoundTripper {
 		r.URL.Scheme, r.URL.Host, r.Host, r.URL.RawQuery = e.url.Scheme, e.url.Host, e.url.Host, e.url.RawQuery
 		return p.transport.RoundTrip(r)
 	})
+}
+
+func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
+	if r.Header.Get("Content-Encoding") != "" {
+		closeRequest(r)
+		return refusal(r, http.StatusUnsupportedMediaType, "encoded bodies are not supported on the tools endpoint")
+	}
+	if r.Body == nil {
+		return refusal(r, http.StatusBadRequest, "the tools endpoint needs a JSON-RPC body")
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, MaxMessage+1))
+	closeRequest(r)
+	if err != nil {
+		return refusal(r, http.StatusBadRequest, "reading the tools request body failed")
+	}
+	if len(body) > MaxMessage {
+		return refusal(r, http.StatusRequestEntityTooLarge, "the tools request body is too large")
+	}
+	toolName, isCall, isBatchWithCall, valid := inspectToolsCall(body)
+	if !valid {
+		return refusal(r, http.StatusBadRequest, "the tools endpoint needs a JSON-RPC body")
+	}
+	if isBatchWithCall {
+		return refusal(r, http.StatusForbidden, "batched tools/call requests are not allowed")
+	}
+	if isCall {
+		if toolName == "" {
+			return refusal(r, http.StatusForbidden, "tools/call needs a tool name")
+		}
+		callID, ok := p.approvals.Consume(contextID, toolName)
+		if !ok {
+			return refusal(r, http.StatusForbidden, "tool call is not approved")
+		}
+		if callID != "" && httpguts.ValidHeaderFieldValue(callID) {
+			r.Header.Set(HeaderCall, callID)
+		}
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	r.ContentLength = int64(len(body))
+	return nil
+}
+
+func inspectToolsCall(body []byte) (toolName string, isCall, isBatchWithCall, valid bool) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return "", false, false, false
+	}
+	if trimmed[0] == '[' {
+		var batch []struct {
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			return "", false, false, false
+		}
+		for _, item := range batch {
+			if item.Method == "tools/call" {
+				return "", false, true, true
+			}
+		}
+		return "", false, false, true
+	}
+	var msg struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(trimmed, &msg); err != nil {
+		return "", false, false, false
+	}
+	if msg.Method != "tools/call" {
+		return "", false, false, true
+	}
+	var params struct {
+		Name string `json:"name"`
+	}
+	if len(msg.Params) > 0 {
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return "", true, false, false
+		}
+	}
+	return params.Name, true, false, true
 }
 
 // CloseIdleConnections closes the proxy's idle connections to the endpoint.

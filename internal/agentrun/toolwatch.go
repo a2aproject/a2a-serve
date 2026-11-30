@@ -27,6 +27,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
+
+	"github.com/a2aproject/a2a-serve/internal/toolrules"
 )
 
 // MaxToolOutput bounds the Output of a [ToolResult].
@@ -35,6 +37,10 @@ const MaxToolOutput = 64 << 10
 // ToolResult is a tool call that the agent reported as ended.
 type ToolResult struct {
 	ID, Kind, Title string
+	// Tool is <server>.<tool> for an MCP tool, and MCP reports whether it
+	// names one, as in [Call].
+	Tool string
+	MCP  bool
 	// Status is completed or failed.
 	Status string
 	// Output is the text the agent reported for the call, cut to
@@ -51,7 +57,8 @@ const maxWatchedTasks = 1024
 // and passes those that end to done. It forgets a task once an execution
 // of it ends without waiting for an answer.
 type toolWatch struct {
-	done func(ctx context.Context, execCtx *a2asrv.ExecutorContext, t ToolResult)
+	done    func(ctx context.Context, execCtx *a2asrv.ExecutorContext, t ToolResult)
+	servers func() []string
 
 	mu sync.Mutex
 	// tasks are the tool calls that haven't ended, by task and ID, and
@@ -60,8 +67,8 @@ type toolWatch struct {
 	order []a2a.TaskID
 }
 
-func newToolWatch(done func(context.Context, *a2asrv.ExecutorContext, ToolResult)) *toolWatch {
-	return &toolWatch{done: done, tasks: map[a2a.TaskID]map[string]*ToolResult{}}
+func newToolWatch(done func(context.Context, *a2asrv.ExecutorContext, ToolResult), servers func() []string) *toolWatch {
+	return &toolWatch{done: done, servers: servers, tasks: map[a2a.TaskID]map[string]*ToolResult{}}
 }
 
 // guard returns inner, whose executions make the watch forget their task
@@ -195,6 +202,13 @@ func (w *toolWatch) observe(ctx context.Context, execCtx *a2asrv.ExecutorContext
 	w.mu.Unlock()
 	if !ended {
 		return
+	}
+	var servers []string
+	if w.servers != nil {
+		servers = w.servers()
+	}
+	if call := toolrules.NewCall(res.Kind, res.Title, nil, servers); call.MCP {
+		res.Tool, res.MCP = call.Tool, true
 	}
 	res.Output, res.Truncated = truncateUTF8(res.Output, MaxToolOutput)
 	w.done(ctx, execCtx, res)

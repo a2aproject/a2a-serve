@@ -45,6 +45,9 @@ type Config struct {
 	// waits until it times out or is canceled, as the agent may not answer
 	// it.
 	Followup Followup
+	// OnEvent receives each event streamed from a contact during a turn's
+	// call, if set. It must not block.
+	OnEvent func(t Turn, contact string, ev a2a.Event)
 	// Scoped serves contacts at /<scope>/<name>, for one agent process
 	// that serves many conversations. Otherwise they are at /<name>.
 	Scoped bool
@@ -58,6 +61,7 @@ type Proxy struct {
 	dir      Directory
 	calls    Calls
 	followup Followup
+	onEvent  func(Turn, string, a2a.Event)
 	scoped   bool
 	log      *slog.Logger
 	mux      http.Handler
@@ -70,7 +74,7 @@ func New(cfg Config) (*Proxy, error) {
 	if cfg.Turns == nil || cfg.Directory == nil {
 		return nil, errors.New("contact: a proxy needs Turns and a Directory")
 	}
-	p := &Proxy{turns: cfg.Turns, dir: cfg.Directory, calls: cfg.Calls, followup: cfg.Followup, scoped: cfg.Scoped, log: cfg.Log}
+	p := &Proxy{turns: cfg.Turns, dir: cfg.Directory, calls: cfg.Calls, followup: cfg.Followup, onEvent: cfg.OnEvent, scoped: cfg.Scoped, log: cfg.Log}
 	if p.calls == nil {
 		p.calls = newMemoryCalls()
 	}

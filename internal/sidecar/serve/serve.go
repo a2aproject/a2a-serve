@@ -181,7 +181,7 @@ func Start(ctx context.Context, cfg Config) (_ *Server, err error) {
 		Hooks:    a2aserve.Hooks{Turn: turns.turn, Prompt: srv.contacts.prompt(), ToolDone: srv.tools.toolDone(), Explain: s.workspace.explain},
 		A2A: a2aserve.A2A{
 			TaskStore:     mem,
-			Middleware:    srv.contacts.middleware(turns, srv.log, changes.middleware),
+			Middleware:    srv.contacts.middleware(turns, srv.log, srv.tools.middleware(changes.middleware)),
 			MaxExecutions: maxExecutions,
 			Capabilities:  &a2a.AgentCapabilities{Streaming: true},
 		},

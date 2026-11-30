@@ -16,6 +16,7 @@ package hosttools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -51,6 +52,8 @@ var DefaultHookTimeouts = HookTimeouts{BeforeTool: 30 * time.Second, AfterTool: 
 const (
 	// maxMessage bounds the message of a decision that a2a-serve-sidecar logs.
 	maxDecisionMessage = 1 << 10
+	// maxBeforeInput bounds the JSON-encoded call.input sent in hooks/beforeTool.
+	maxBeforeInput = 64 << 10
 	// afterToolQueue bounds the afterTool notifications that wait to be
 	// sent; more are dropped.
 	afterToolQueue = 64
@@ -64,13 +67,15 @@ type BeforeToolParams struct {
 }
 
 // BeforeCall is the tool call of hooks/beforeTool. Command is set for a
-// shell command, and MCP for a tool of an MCP server, as <server>.<tool>.
+// shell command, MCP for a tool of an MCP server, as <server>.<tool>, and
+// Input for the call's raw input as the agent sent it.
 type BeforeCall struct {
 	ID      string  `json:"id"`
 	Kind    string  `json:"kind"`
 	Title   string  `json:"title"`
 	Command *string `json:"command"`
 	MCP     *string `json:"mcp"`
+	Input   any     `json:"input,omitempty"`
 }
 
 // BeforeToolResult is the result of hooks/beforeTool.
@@ -86,11 +91,13 @@ type AfterToolParams struct {
 	Call    AfterCall `json:"call"`
 }
 
-// AfterCall is the tool call of hooks/afterTool.
+// AfterCall is the tool call of hooks/afterTool. MCP is set for a tool of
+// an MCP server, as <server>.<tool>.
 type AfterCall struct {
 	ID        string `json:"id"`
 	Kind      string `json:"kind,omitempty"`
 	Title     string `json:"title,omitempty"`
+	MCP       string `json:"mcp,omitempty"`
 	Status    string `json:"status"`
 	Output    string `json:"output"`
 	Truncated bool   `json:"truncated,omitempty"`
@@ -100,10 +107,11 @@ type AfterCall struct {
 // an [a2aserve.ToolDecider], and sends hooks/afterTool for each tool call
 // that ends, in order.
 type Hooks struct {
-	c        *Client
-	support  HookSupport
-	timeouts HookTimeouts
-	log      *slog.Logger
+	c         *Client
+	support   HookSupport
+	timeouts  HookTimeouts
+	log       *slog.Logger
+	approvals *Approvals
 
 	queue   chan AfterToolParams
 	stop    context.CancelFunc
@@ -112,11 +120,12 @@ type Hooks struct {
 	closed  bool
 }
 
-// NewHooks returns the hooks of c that the host advertised. Close stops
-// them.
-func NewHooks(c *Client, timeouts HookTimeouts, log *slog.Logger) *Hooks {
+// NewHooks returns the hooks of c that the host advertised. When approvals is
+// non-nil, Decide records approved and pending host tool calls in it so
+// [Proxy] can gate tools/call requests. Close stops the hooks.
+func NewHooks(c *Client, timeouts HookTimeouts, log *slog.Logger, approvals *Approvals) *Hooks {
 	ctx, stop := context.WithCancel(context.Background())
-	h := &Hooks{c: c, support: c.Hooks(), timeouts: timeouts, log: log, queue: make(chan AfterToolParams, afterToolQueue), stop: stop, stopped: make(chan struct{})}
+	h := &Hooks{c: c, support: c.Hooks(), timeouts: timeouts, log: log, approvals: approvals, queue: make(chan AfterToolParams, afterToolQueue), stop: stop, stopped: make(chan struct{})}
 	go h.sendAfterTool(ctx)
 	return h
 }
@@ -140,6 +149,16 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	if call.MCP {
 		params.Call.MCP = &call.Tool
 	}
+	if call.Input != nil {
+		raw, err := json.Marshal(call.Input)
+		if err != nil {
+			h.log.Warn("omitting unencodable tool input from beforeTool hook", "context", call.ContextID, "call", call.ID, "error", err)
+		} else if len(raw) > maxBeforeInput {
+			h.log.Warn("omitting oversized tool input from beforeTool hook", "context", call.ContextID, "call", call.ID, "bytes", len(raw))
+		} else {
+			params.Call.Input = call.Input
+		}
+	}
 	var res BeforeToolResult
 	err := h.c.Call(ctx, MethodBeforeTool, params, &res)
 	if err == nil && res.Decision != DecisionAllow && res.Decision != DecisionDeny && res.Decision != DecisionAsk {
@@ -153,9 +172,20 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	h.log.Info("the host's beforeTool hook decided", "context", call.ContextID, "task", call.TaskID, "call", call.ID, "kind", call.Kind, "decision", res.Decision, "message", msg)
 	switch res.Decision {
 	case DecisionAllow:
+		if call.MCP {
+			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
+				h.approvals.AllowOnce(call.ContextID, toolName, call.ID)
+			}
+		}
 		return a2aserve.ToolDecision{Allow: true, Rule: MethodBeforeTool}, true, nil
 	case DecisionDeny:
 		return a2aserve.ToolDecision{Allow: false, Rule: MethodBeforeTool}, true, nil
+	case DecisionAsk:
+		if call.MCP {
+			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
+				h.approvals.Ask(call.ContextID, toolName, call.ID)
+			}
+		}
 	}
 	return a2aserve.ToolDecision{}, false, nil
 }
@@ -166,7 +196,11 @@ func (h *Hooks) ToolDone(_ context.Context, r a2aserve.ToolResult) {
 	if !h.support.AfterTool {
 		return
 	}
-	p := AfterToolParams{Context: r.ContextID, Task: r.TaskID, Call: AfterCall{ID: r.ID, Kind: r.Kind, Title: r.Title, Status: r.Status, Output: r.Output, Truncated: r.Truncated}}
+	call := AfterCall{ID: r.ID, Kind: r.Kind, Title: r.Title, Status: r.Status, Output: r.Output, Truncated: r.Truncated}
+	if r.MCP {
+		call.MCP = r.Tool
+	}
+	p := AfterToolParams{Context: r.ContextID, Task: r.TaskID, Call: call}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {

@@ -187,6 +187,7 @@ type Server struct {
 	cardRefreshChanged chan struct{}
 	watches            *agentproxy.Watches
 	proxy              *agentproxy.HarnessProxy
+	relayed            *relayEvents
 	schedules          *schedules.Runner
 	nodes              *nodes.Host
 	pairings           *pairings.Service
@@ -556,7 +557,8 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 			Now:        opts.Now,
 			MinWait:    s.timings.ScheduleMinWait,
 		})
-		s.proxy = agentproxy.NewHarnessProxy(agentproxy.HarnessProxyDeps{Store: s.store, Claims: s.claims, Clients: s.clients, Watches: s.watches, Schedules: s.schedules})
+		s.relayed = newRelayEvents()
+		s.proxy = agentproxy.NewHarnessProxy(agentproxy.HarnessProxyDeps{Store: s.store, Claims: s.claims, Clients: s.clients, Watches: s.watches, Schedules: s.schedules, OnEvent: s.relayed.publish})
 		s.callers = &callerInterceptor{approvals: s.approvals, tasks: s.tasks, waiting: waiting, budget: s.budget, engine: func() *agentrun.Runner { return s.engine }, dir: s.dir, removeHome: s.forgetHome}
 		return a2alimit.NewHandler(withFinishedSubscribeRefused(s.agent.Handler()), a2alimit.Default())
 	})
@@ -622,7 +624,7 @@ func (s *Server) interceptors() []a2asrv.CallInterceptor {
 // observe wraps the executor of the agent with what the server does around
 // each execution.
 func (s *Server) observe(ctx context.Context, inner a2asrv.AgentExecutor) a2asrv.AgentExecutor {
-	return &observedExecutor{inner: inner, bus: s.bus, claims: s.claims, approvals: s.approvals, ends: s.ends, watches: s.watches, proxy: s.proxy, store: s.store, notes: s.notes, call: s.call, moved: &movedConversations{sessions: s.sessions, tasks: s.tasks}, turns: &s.turns, stopping: ctx, answers: &ruleAnswers{store: s.store, tasks: s.tasks, granted: s.answerAllowed}, voice: s.voice, queued: s.queued}
+	return &observedExecutor{inner: inner, bus: s.bus, claims: s.claims, approvals: s.approvals, ends: s.ends, watches: s.watches, proxy: s.proxy, relayed: s.relayed, store: s.store, notes: s.notes, call: s.call, moved: &movedConversations{sessions: s.sessions, tasks: s.tasks}, turns: &s.turns, stopping: ctx, answers: &ruleAnswers{store: s.store, tasks: s.tasks, granted: s.answerAllowed}, voice: s.voice, queued: s.queued, harness: func() string { return s.rt.Config().Harness }}
 }
 
 // boundCallers checks the requests of callers with the interceptor that

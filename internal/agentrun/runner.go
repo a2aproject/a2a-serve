@@ -410,8 +410,8 @@ func New(cfg Config) (*Runner, error) {
 	r.egress = newEgressState()
 	r.boundaries = sandboxrt.NewBoundaries(r.egressDir(), sandboxrt.SocketIDLen, idAlphabet, nil)
 	r.rt.init(r)
-	r.toolsDone = newToolWatch(cfg.Hooks.ToolDone)
 	r.callerMCP = &nameSet{}
+	r.toolsDone = newToolWatch(cfg.Hooks.ToolDone, r.toolServerNames)
 	r.decider = &toolDecider{tools: cfg.Tools, servers: r.toolServerNames, denied: cfg.Hooks.Denied, log: r.log}
 	l, err := r.listen(cfg.Options.Executor == nil)
 	if err != nil {
