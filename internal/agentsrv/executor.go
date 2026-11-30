@@ -173,6 +173,8 @@ type observedExecutor struct {
 	watches *agentproxy.Watches
 	// proxy cancels the calls of a canceled turn to other agents.
 	proxy *agentproxy.HarnessProxy
+	// relayed forwards downstream contact progress events into the turn's stream.
+	relayed *relayEvents
 	// store has the records of those questions.
 	store *store.Store
 	// notes are put in the results of tasks.
@@ -467,7 +469,7 @@ func (e *observedExecutor) observe(ctx context.Context, execCtx *a2asrv.Executor
 		defer stopNotes()
 		closed := false
 		numbering := question.NewNumbering(execCtx.StoredTask)
-		for ev, err := range events {
+		for ev, err := range e.mergeRelayed(execCtx, events) {
 			if err != nil {
 				slog.Info("task failed", "task", execCtx.TaskID, "duration", time.Since(start).Round(time.Millisecond), "error", err)
 			}

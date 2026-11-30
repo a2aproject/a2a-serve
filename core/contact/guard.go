@@ -114,6 +114,9 @@ func (g *guard) stream(ctx context.Context, req *a2a.SendMessageRequest) iter.Se
 		var last *a2a.Task
 		recorded := false
 		for ev, err := range g.RequestHandler.SendStreamingMessage(ctx, req) {
+			if err == nil && ev != nil && g.proxy.onEvent != nil {
+				g.proxy.onEvent(g.turn, g.contact, ev)
+			}
 			switch e := ev.(type) {
 			case *a2a.Task:
 				last = &a2a.Task{ID: e.ID, ContextID: e.ContextID, Status: e.Status}
