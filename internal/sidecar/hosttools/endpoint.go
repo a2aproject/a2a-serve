@@ -208,7 +208,7 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 	if len(body) > MaxMessage {
 		return refusal(r, http.StatusRequestEntityTooLarge, "the tools request body is too large")
 	}
-	toolName, isCall, isBatchWithCall, valid := inspectToolsCall(body)
+	toolName, args, isCall, isBatchWithCall, valid := inspectToolsCall(body)
 	if !valid {
 		return refusal(r, http.StatusBadRequest, "the tools endpoint needs a JSON-RPC body")
 	}
@@ -219,7 +219,7 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 		if toolName == "" {
 			return refusal(r, http.StatusForbidden, "tools/call needs a tool name")
 		}
-		callID, approval, ok := p.approvals.Consume(contextID, toolName)
+		callID, approval, ok := p.approvals.Consume(contextID, toolName, args)
 		if !ok {
 			return refusal(r, http.StatusForbidden, "tool call is not approved")
 		}
@@ -244,27 +244,27 @@ func hasContentEncoding(h http.Header) bool {
 	return false
 }
 
-func inspectToolsCall(body []byte) (toolName string, isCall, isBatchWithCall, valid bool) {
+func inspectToolsCall(body []byte) (toolName string, args json.RawMessage, isCall, isBatchWithCall, valid bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return "", false, false, false
+		return "", nil, false, false, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	switch trimmed[0] {
 	case '[':
 		tok, err := dec.Token()
 		if err != nil || tok != json.Delim('[') {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		hasCall := false
 		for dec.More() {
 			fields, err := decodeStrictJSONObject(dec, "method", "params")
 			if err != nil {
-				return "", false, false, false
+				return "", nil, false, false, false
 			}
 			method, ok := decodeOptionalString(fields, "method")
 			if !ok {
-				return "", false, false, false
+				return "", nil, false, false, false
 			}
 			if method == "tools/call" {
 				hasCall = true
@@ -272,46 +272,59 @@ func inspectToolsCall(body []byte) (toolName string, isCall, isBatchWithCall, va
 		}
 		endTok, err := dec.Token()
 		if err != nil || endTok != json.Delim(']') {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
-		return "", false, hasCall, true
+		return "", nil, false, hasCall, true
 	case '{':
 		fields, err := decodeStrictJSONObject(dec, "method", "params")
 		if err != nil {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		method, ok := decodeOptionalString(fields, "method")
 		if !ok {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		if method != "tools/call" {
-			return "", false, false, true
+			return "", nil, false, false, true
 		}
 		rawParams, hasParams := fields["params"]
 		if !hasParams || len(bytes.TrimSpace(rawParams)) == 0 || string(bytes.TrimSpace(rawParams)) == "null" {
-			return "", true, false, true
+			return "", nil, true, false, true
 		}
 		pdec := json.NewDecoder(bytes.NewReader(rawParams))
-		pfields, err := decodeStrictJSONObject(pdec, "name")
+		pfields, err := decodeStrictJSONObject(pdec, "name", "arguments")
 		if err != nil {
-			return "", true, false, false
+			return "", nil, true, false, false
 		}
 		if _, err := pdec.Token(); !errors.Is(err, io.EOF) {
-			return "", true, false, false
+			return "", nil, true, false, false
 		}
 		name, ok := decodeOptionalString(pfields, "name")
 		if !ok {
-			return "", true, false, false
+			return "", nil, true, false, false
 		}
-		return name, true, false, true
+		if rawArgs, hasArgs := pfields["arguments"]; hasArgs {
+			trimmedArgs := bytes.TrimSpace(rawArgs)
+			if len(trimmedArgs) > 0 && !bytes.Equal(trimmedArgs, []byte("null")) {
+				if trimmedArgs[0] != '{' {
+					return "", nil, true, false, false
+				}
+				dup, err := hasDuplicateKeys(trimmedArgs)
+				if err != nil || dup {
+					return "", nil, true, false, false
+				}
+				args = trimmedArgs
+			}
+		}
+		return name, args, true, false, true
 	default:
-		return "", false, false, false
+		return "", nil, false, false, false
 	}
 }
 
