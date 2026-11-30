@@ -217,7 +217,7 @@ func (m *Router) handle(contextID, provider string) func(http.RoundTripper) http
 				}
 			}
 
-			if hasContentEncoding(r.Header) {
+			if r.Header.Get("Content-Encoding") != "" {
 				return providerErrorResponse(r, provider, http.StatusUnsupportedMediaType, "encoded request bodies are not supported by --model-endpoint"), nil
 			}
 			if r.Body == nil {
@@ -297,15 +297,6 @@ func (m *Router) handle(contextID, provider string) func(http.RoundTripper) http
 }
 
 var errBodyTooLarge = errors.New("model request or response body exceeds maximum size")
-
-func hasContentEncoding(h http.Header) bool {
-	for _, v := range h.Values("Content-Encoding") {
-		if strings.TrimSpace(v) != "" {
-			return true
-		}
-	}
-	return false
-}
 
 func readBounded(r io.Reader, limit int) ([]byte, error) {
 	if r == nil {
