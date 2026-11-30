@@ -16,9 +16,14 @@ package serve
 
 import (
 	"context"
+	"iter"
 	"testing"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2aext/structuredinput"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/a2aproject/a2a-serve/core/egress"
 	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
@@ -64,4 +69,148 @@ func TestToolsRouterKeepsTheToolsHostFromTheRouterItWraps(t *testing.T) {
 	if diff := cmp.Diff(policy.(egress.InterceptHosts).Hosts(), ih.Hosts()); diff != "" {
 		t.Fatalf("Hosts() wrong result (-want +got) diff = %s", diff)
 	}
+}
+
+type fakeApprovalExecutor struct {
+	onExecute func(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error]
+}
+
+func (f fakeApprovalExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return f.onExecute(ctx, execCtx)
+}
+
+func (fakeApprovalExecutor) Cancel(context.Context, *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(func(a2a.Event, error) bool) {}
+}
+
+func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
+	t.Parallel()
+
+	permissionTask := func(callID string) *a2a.Task {
+		t.Helper()
+		optSchema := &jsonschema.Schema{
+			Type: "string",
+			OneOf: []*jsonschema.Schema{
+				{Const: jsonschema.Ptr[any]("once"), Title: "Allow once"},
+				{Const: jsonschema.Ptr[any]("always"), Title: "Always allow"},
+				{Const: jsonschema.Ptr[any]("reject"), Title: "Reject"},
+			},
+		}
+		schemaPart, err := structuredinput.NewSchemaPart(callID, &jsonschema.Schema{
+			Type:       "object",
+			Title:      "host_deploy_service",
+			Properties: map[string]*jsonschema.Schema{"option": optSchema},
+			Required:   []string{"option"},
+		})
+		if err != nil {
+			t.Fatalf("structuredinput.NewSchemaPart() error = %v", err)
+		}
+		return &a2a.Task{
+			ID:        "task-1",
+			ContextID: "ctx-1",
+			Status: a2a.TaskStatus{
+				State:   a2a.TaskStateInputRequired,
+				Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Permission required"), schemaPart),
+			},
+		}
+	}
+
+	t.Run("plain text once", func(t *testing.T) {
+		t.Parallel()
+		approvals := hosttools.NewApprovals(ToolsServer)
+		approvals.Ask("ctx-1", "deploy_service", "call-once")
+		ht := &hostTools{approvals: approvals}
+		var consumedID string
+		var consumedOK bool
+		exec := ht.middleware(nil)(fakeApprovalExecutor{
+			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					consumedID, consumedOK = approvals.Consume("ctx-1", "deploy_service")
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			},
+		})
+		execCtx := &a2asrv.ExecutorContext{
+			TaskID:     "task-1",
+			ContextID:  "ctx-1",
+			StoredTask: permissionTask("call-once"),
+			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("once")),
+		}
+		for _, err := range exec.Execute(t.Context(), execCtx) {
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+		}
+		if !consumedOK || consumedID != "call-once" {
+			t.Fatalf("Approvals.Consume() = (%q, %v), want (%q, true)", consumedID, consumedOK, "call-once")
+		}
+		if id, ok := approvals.Consume("ctx-1", "deploy_service"); ok {
+			t.Fatalf("Approvals.Consume() after turn = (%q, true), want false", id)
+		}
+	})
+
+	t.Run("structured always persists first call ID across turns", func(t *testing.T) {
+		t.Parallel()
+		approvals := hosttools.NewApprovals(ToolsServer)
+		approvals.Ask("ctx-1", "deploy_service", "call-first")
+		ht := &hostTools{approvals: approvals}
+		exec := ht.middleware(nil)(fakeApprovalExecutor{
+			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			},
+		})
+		respPart, err := structuredinput.NewResponsePart("call-first", map[string]any{"option": "always"})
+		if err != nil {
+			t.Fatalf("structuredinput.NewResponsePart() error = %v", err)
+		}
+		execCtx := &a2asrv.ExecutorContext{
+			TaskID:     "task-1",
+			ContextID:  "ctx-1",
+			StoredTask: permissionTask("call-first"),
+			Message:    a2a.NewMessage(a2a.MessageRoleUser, respPart),
+		}
+		for _, err := range exec.Execute(t.Context(), execCtx) {
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+		}
+		for i := range 2 {
+			id, ok := approvals.Consume("ctx-1", "deploy_service")
+			if !ok || id != "call-first" {
+				t.Fatalf("Approvals.Consume() #%d = (%q, %v), want (%q, true)", i+1, id, ok, "call-first")
+			}
+		}
+	})
+
+	t.Run("reject grants nothing", func(t *testing.T) {
+		t.Parallel()
+		approvals := hosttools.NewApprovals(ToolsServer)
+		approvals.Ask("ctx-1", "deploy_service", "call-reject")
+		ht := &hostTools{approvals: approvals}
+		var consumedOK bool
+		exec := ht.middleware(nil)(fakeApprovalExecutor{
+			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					_, consumedOK = approvals.Consume("ctx-1", "deploy_service")
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			},
+		})
+		execCtx := &a2asrv.ExecutorContext{
+			TaskID:     "task-1",
+			ContextID:  "ctx-1",
+			StoredTask: permissionTask("call-reject"),
+			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("reject")),
+		}
+		for _, err := range exec.Execute(t.Context(), execCtx) {
+			if err != nil {
+				t.Fatalf("Execute() error = %v", err)
+			}
+		}
+		if consumedOK {
+			t.Fatalf("Approvals.Consume() after reject = true, want false")
+		}
+	})
 }

@@ -17,12 +17,18 @@ package serve
 import (
 	"context"
 	"fmt"
+	"iter"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
+
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
 	"github.com/a2aproject/a2a-serve/core/egress"
+	"github.com/a2aproject/a2a-serve/internal/question"
 	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
 )
 
@@ -57,9 +63,10 @@ func parseTools(v, sandbox string) (*hosttools.Endpoint, error) {
 
 // hostTools is the session of a2a-serve-sidecar with the host's tools endpoint.
 type hostTools struct {
-	ep     hosttools.Endpoint
-	client *hosttools.Client
-	hooks  *hosttools.Hooks
+	ep        hosttools.Endpoint
+	client    *hosttools.Client
+	hooks     *hosttools.Hooks
+	approvals *hosttools.Approvals
 	// proxy forwards the agent's requests from the sandbox.
 	proxy *hosttools.Proxy
 }
@@ -73,10 +80,14 @@ func startTools(ctx context.Context, ep hosttools.Endpoint, version string, log 
 	if err != nil {
 		return nil, fmt.Errorf("connecting to --tools: %w", err)
 	}
-	hooks := hosttools.NewHooks(c, hosttools.DefaultHookTimeouts, log)
+	var approvals *hosttools.Approvals
+	if c.Hooks().BeforeTool {
+		approvals = hosttools.NewApprovals(ToolsServer)
+	}
+	hooks := hosttools.NewHooks(c, hosttools.DefaultHookTimeouts, log, approvals)
 	s := hooks.Support()
 	log.Info("connected to the tools endpoint", "endpoint", ep.String(), "beforeTool", s.BeforeTool, "afterTool", s.AfterTool)
-	return &hostTools{ep: ep, client: c, hooks: hooks, proxy: ep.Proxy()}, nil
+	return &hostTools{ep: ep, client: c, hooks: hooks, approvals: approvals, proxy: ep.ProxyWithApprovals(approvals)}, nil
 }
 
 // server returns the MCP server of the tools endpoint as the agent
@@ -128,6 +139,83 @@ func (t *hostTools) toolDone() func(context.Context, a2aserve.ToolResult) {
 		return nil
 	}
 	return t.hooks.ToolDone
+}
+
+// middleware returns inner wrapped so user approval replies to input-required
+// tasks resolve pending host tool asks, and completed turns clear unused
+// single-use grants.
+func (t *hostTools) middleware(inner func(a2asrv.AgentExecutor) a2asrv.AgentExecutor) func(a2asrv.AgentExecutor) a2asrv.AgentExecutor {
+	if t == nil || t.approvals == nil {
+		return inner
+	}
+	return func(next a2asrv.AgentExecutor) a2asrv.AgentExecutor {
+		if inner != nil {
+			next = inner(next)
+		}
+		return &toolApprovalMiddleware{next: next, approvals: t.approvals}
+	}
+}
+
+type toolApprovalMiddleware struct {
+	next      a2asrv.AgentExecutor
+	approvals *hosttools.Approvals
+}
+
+var (
+	_ a2asrv.AgentExecutor         = (*toolApprovalMiddleware)(nil)
+	_ a2asrv.AgentExecutionCleaner = (*toolApprovalMiddleware)(nil)
+)
+
+func (m *toolApprovalMiddleware) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	if execCtx.StoredTask != nil && execCtx.Message != nil {
+		if _, _, isContact := askedApproval(execCtx.StoredTask); !isContact {
+			if q := question.FromStatus(execCtx.StoredTask.Status); q != nil {
+				if opt, ok := replyOption(execCtx.Message, q); ok {
+					switch opt.ID {
+					case a2aacp.OptionOnce:
+						m.approvals.ResolveAsk(execCtx.ContextID, q.ID, true, false)
+					case a2aacp.OptionAlways:
+						m.approvals.ResolveAsk(execCtx.ContextID, q.ID, true, true)
+					case a2aacp.OptionReject, a2aacp.OptionRejectAlways, a2aacp.OptionCancel:
+						m.approvals.ResolveAsk(execCtx.ContextID, q.ID, false, false)
+					}
+				}
+			}
+		}
+	}
+	return func(yield func(a2a.Event, error) bool) {
+		paused := false
+		defer func() {
+			if !paused {
+				m.approvals.ClearTurn(execCtx.ContextID)
+			}
+		}()
+		for ev, err := range m.next.Execute(ctx, execCtx) {
+			if state, ok := stateOf(ev); ok {
+				paused = state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func (m *toolApprovalMiddleware) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		defer m.approvals.ClearTurn(execCtx.ContextID)
+		for ev, err := range m.next.Cancel(ctx, execCtx) {
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+func (m *toolApprovalMiddleware) Cleanup(ctx context.Context, execCtx *a2asrv.ExecutorContext, result a2a.SendMessageResult, err error) {
+	if c, ok := m.next.(a2asrv.AgentExecutionCleaner); ok {
+		c.Cleanup(ctx, execCtx, result, err)
+	}
 }
 
 // closeTools sends the afterTool hooks that wait until ctx ends, and ends

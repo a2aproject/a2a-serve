@@ -179,6 +179,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | `hooks/afterTool` notification | 10 seconds. Up to 64 wait to be sent; more are dropped. |
 | Output of a tool call in `hooks/afterTool` | 64 KiB |
 | An answer of the tools endpoint to `a2a-serve-sidecar` | 1 MiB |
+| A `POST` body from the sandbox to the tools endpoint when `beforeTool` is enabled | 1 MiB |
 | Requests of `a2a-serve-sidecar` to the tools endpoint at once | 16 |
 | Check at start that the file server of a `--workspace` URL answers | 10 seconds |
 | Workspace with `turn` sync | 1 GiB of files and 200000 entries, also for `--workspace memory` as a whole. A larger `dir:` workspace fails at start. A workspace that grows past them fails the turn until files are removed. |

@@ -108,15 +108,15 @@ func TestBwrapSandboxTellsTheToolsEndpointTheContextOfEachCall(t *testing.T) {
 		if got, want := testutil.AllArtifactText(task), "mcp result: echo: hi"; got != want {
 			t.Fatalf("Client.SendMessage(mcpcall) in %s = %q, want %q", contextID, got, want)
 		}
-		tasks = append(tasks, contextID+" "+string(task.ID))
+		tasks = append(tasks, contextID+" "+string(task.ID)+" m1")
 	}
 
 	var got []string
 	for _, r := range tools.Records("tools/call") {
-		got = append(got, r.Context+" "+r.Task)
+		got = append(got, r.Context+" "+r.Task+" "+r.Call)
 	}
 	if diff := cmp.Diff(tasks, got); diff != "" {
-		t.Fatalf("context and task of the tool calls wrong result (-want +got) diff = %s", diff)
+		t.Fatalf("context, task and call of the tool calls wrong result (-want +got) diff = %s", diff)
 	}
 }
 
