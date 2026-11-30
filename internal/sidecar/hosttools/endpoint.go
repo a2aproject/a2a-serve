@@ -193,7 +193,7 @@ func (p *Proxy) For(contextID string, task func() string) http.RoundTripper {
 }
 
 func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
-	if r.Header.Get("Content-Encoding") != "" {
+	if hasContentEncoding(r.Header) {
 		closeRequest(r)
 		return refusal(r, http.StatusUnsupportedMediaType, "encoded bodies are not supported on the tools endpoint")
 	}
@@ -235,44 +235,148 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 	return nil
 }
 
+func hasContentEncoding(h http.Header) bool {
+	for _, v := range h.Values("Content-Encoding") {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func inspectToolsCall(body []byte) (toolName string, isCall, isBatchWithCall, valid bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return "", false, false, false
 	}
-	if trimmed[0] == '[' {
-		var batch []struct {
-			Method string `json:"method"`
-		}
-		if err := json.Unmarshal(trimmed, &batch); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	switch trimmed[0] {
+	case '[':
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('[') {
 			return "", false, false, false
 		}
-		for _, item := range batch {
-			if item.Method == "tools/call" {
-				return "", false, true, true
+		hasCall := false
+		for dec.More() {
+			fields, err := decodeStrictJSONObject(dec, "method", "params")
+			if err != nil {
+				return "", false, false, false
+			}
+			method, ok := decodeOptionalString(fields, "method")
+			if !ok {
+				return "", false, false, false
+			}
+			if method == "tools/call" {
+				hasCall = true
 			}
 		}
-		return "", false, false, true
-	}
-	var msg struct {
-		Method string          `json:"method"`
-		Params json.RawMessage `json:"params"`
-	}
-	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return "", false, false, false
-	}
-	if msg.Method != "tools/call" {
-		return "", false, false, true
-	}
-	var params struct {
-		Name string `json:"name"`
-	}
-	if len(msg.Params) > 0 {
-		if err := json.Unmarshal(msg.Params, &params); err != nil {
+		endTok, err := dec.Token()
+		if err != nil || endTok != json.Delim(']') {
+			return "", false, false, false
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return "", false, false, false
+		}
+		return "", false, hasCall, true
+	case '{':
+		fields, err := decodeStrictJSONObject(dec, "method", "params")
+		if err != nil {
+			return "", false, false, false
+		}
+		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+			return "", false, false, false
+		}
+		method, ok := decodeOptionalString(fields, "method")
+		if !ok {
+			return "", false, false, false
+		}
+		if method != "tools/call" {
+			return "", false, false, true
+		}
+		rawParams, hasParams := fields["params"]
+		if !hasParams || len(bytes.TrimSpace(rawParams)) == 0 || string(bytes.TrimSpace(rawParams)) == "null" {
+			return "", true, false, true
+		}
+		pdec := json.NewDecoder(bytes.NewReader(rawParams))
+		pfields, err := decodeStrictJSONObject(pdec, "name")
+		if err != nil {
 			return "", true, false, false
 		}
+		if _, err := pdec.Token(); !errors.Is(err, io.EOF) {
+			return "", true, false, false
+		}
+		name, ok := decodeOptionalString(pfields, "name")
+		if !ok {
+			return "", true, false, false
+		}
+		return name, true, false, true
+	default:
+		return "", false, false, false
 	}
-	return params.Name, true, false, true
+}
+
+// decodeStrictJSONObject decodes one JSON object, rejecting duplicate or
+// case-colliding keys and any non-exact case fold of reserved keys so Go's
+// case-insensitive encoding/json cannot diverge from case-sensitive hosts.
+func decodeStrictJSONObject(dec *json.Decoder, reserved ...string) (map[string]json.RawMessage, error) {
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if tok != json.Delim('{') {
+		return nil, errors.New("expected JSON object")
+	}
+	fields := make(map[string]json.RawMessage)
+	seenLower := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("expected string JSON key")
+		}
+		lower := strings.ToLower(key)
+		if _, dup := seenLower[lower]; dup {
+			return nil, fmt.Errorf("duplicate JSON key %q", key)
+		}
+		for _, r := range reserved {
+			if key != r && strings.EqualFold(key, r) {
+				return nil, fmt.Errorf("ambiguous JSON key %q", key)
+			}
+		}
+		seenLower[lower] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil, err
+		}
+		fields[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if endTok != json.Delim('}') {
+		return nil, errors.New("expected end of JSON object")
+	}
+	return fields, nil
+}
+
+func decodeOptionalString(fields map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := fields[key]
+	if !ok {
+		return "", true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
 }
 
 // CloseIdleConnections closes the proxy's idle connections to the endpoint.
