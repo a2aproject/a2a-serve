@@ -15,11 +15,6 @@
 package hosttools
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/json"
-	"errors"
-	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -33,31 +28,19 @@ const (
 	maxApprovalsPerCtx = 256
 )
 
-var emptyArgsDigest = sha256.Sum256([]byte("{}"))
-
-type pendingApproval struct {
-	toolName   string
-	argsDigest [sha256.Size]byte
-}
-
-type onceApproval struct {
-	callID     string
-	argsDigest [sha256.Size]byte
-}
-
 type contextApprovals struct {
-	// pending maps callID -> pendingApproval for calls waiting on user approval (decision "ask").
-	pending map[string]pendingApproval
-	// once maps toolName -> FIFO queue of single-use approved calls bound to their arguments.
-	once map[string][]onceApproval
+	// pending maps callID -> toolName for calls waiting on user approval (decision "ask").
+	pending map[string]string
+	// once maps toolName -> FIFO queue of single-use approved callIDs.
+	once map[string][]string
 	// always maps toolName -> first callID approved with "always" for this context.
 	always map[string]string
 }
 
 func newContextApprovals() *contextApprovals {
 	return &contextApprovals{
-		pending: map[string]pendingApproval{},
-		once:    map[string][]onceApproval{},
+		pending: map[string]string{},
+		once:    map[string][]string{},
 		always:  map[string]string{},
 	}
 }
@@ -108,14 +91,9 @@ func (a *Approvals) entryLocked(contextID string) *contextApprovals {
 	return e
 }
 
-// AllowOnce grants one tools/call for toolName in contextID carrying callID
-// when its arguments match input.
-func (a *Approvals) AllowOnce(contextID, toolName, callID string, input any) {
+// AllowOnce grants one tools/call for toolName in contextID carrying callID.
+func (a *Approvals) AllowOnce(contextID, toolName, callID string) {
 	if a == nil || toolName == "" || callID == "" {
-		return
-	}
-	digest, ok := argsDigest(input)
-	if !ok {
 		return
 	}
 	a.mu.Lock()
@@ -123,9 +101,9 @@ func (a *Approvals) AllowOnce(contextID, toolName, callID string, input any) {
 	e := a.entryLocked(contextID)
 	q := e.once[toolName]
 	if len(q) >= maxApprovalsPerCtx {
-		q = slices.Delete(q, 0, 1)
+		q = q[1:]
 	}
-	e.once[toolName] = append(q, onceApproval{callID: callID, argsDigest: digest})
+	e.once[toolName] = append(q, callID)
 }
 
 // AllowAlways grants tools/call for toolName in contextID for the rest of the
@@ -147,12 +125,8 @@ func (a *Approvals) AllowAlways(contextID, toolName, callID string) {
 
 // Ask records a host tool call that hooks/beforeTool answered with "ask",
 // waiting for the caller's reply.
-func (a *Approvals) Ask(contextID, toolName, callID string, input any) {
+func (a *Approvals) Ask(contextID, toolName, callID string) {
 	if a == nil || toolName == "" || callID == "" {
-		return
-	}
-	digest, ok := argsDigest(input)
-	if !ok {
 		return
 	}
 	a.mu.Lock()
@@ -161,13 +135,12 @@ func (a *Approvals) Ask(contextID, toolName, callID string, input any) {
 	if len(e.pending) >= maxApprovalsPerCtx {
 		clear(e.pending)
 	}
-	e.pending[callID] = pendingApproval{toolName: toolName, argsDigest: digest}
+	e.pending[callID] = toolName
 }
 
 // ResolveAsk records the caller's reply to a pending "ask" call identified by
 // callID. When allow is true, always grants session-wide approval keeping the
-// first callID; otherwise a single-use approval bound to the call's arguments
-// is granted.
+// first callID; otherwise a single-use approval is granted.
 func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 	if a == nil || callID == "" {
 		return
@@ -178,7 +151,7 @@ func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 	if e == nil {
 		return
 	}
-	p, ok := e.pending[callID]
+	toolName, ok := e.pending[callID]
 	if !ok {
 		return
 	}
@@ -187,29 +160,24 @@ func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 		return
 	}
 	if always {
-		if _, exists := e.always[p.toolName]; !exists && len(e.always) < maxApprovalsPerCtx {
-			e.always[p.toolName] = callID
+		if _, exists := e.always[toolName]; !exists && len(e.always) < maxApprovalsPerCtx {
+			e.always[toolName] = callID
 		}
 		return
 	}
-	q := e.once[p.toolName]
+	q := e.once[toolName]
 	if len(q) >= maxApprovalsPerCtx {
-		q = slices.Delete(q, 0, 1)
+		q = q[1:]
 	}
-	e.once[p.toolName] = append(q, onceApproval{callID: callID, argsDigest: p.argsDigest})
+	e.once[toolName] = append(q, callID)
 }
 
-// Consume claims an approval for toolName in contextID with the given
-// arguments and returns its call ID and scope ([ApprovalOnce] or
-// [ApprovalAlways]). Single-use approvals require matching canonical arguments
-// and are removed on consumption; session-wide "always" approvals remain
-// active and return their original approving call ID.
-func (a *Approvals) Consume(contextID, toolName string, arguments any) (callID, scope string, ok bool) {
+// Consume claims an approval for toolName in contextID and returns its call ID
+// and scope ([ApprovalOnce] or [ApprovalAlways]). Single-use approvals are
+// removed on consumption; session-wide "always" approvals remain active and
+// return their original approving call ID.
+func (a *Approvals) Consume(contextID, toolName string) (callID, scope string, ok bool) {
 	if a == nil || toolName == "" {
-		return "", "", false
-	}
-	digest, valid := argsDigest(arguments)
-	if !valid {
 		return "", "", false
 	}
 	a.mu.Lock()
@@ -219,16 +187,13 @@ func (a *Approvals) Consume(contextID, toolName string, arguments any) (callID, 
 		return "", "", false
 	}
 	if q := e.once[toolName]; len(q) > 0 {
-		for i, entry := range q {
-			if entry.argsDigest == digest {
-				if len(q) == 1 {
-					delete(e.once, toolName)
-				} else {
-					e.once[toolName] = slices.Delete(q, i, i+1)
-				}
-				return entry.callID, ApprovalOnce, true
-			}
+		id := q[0]
+		if len(q) == 1 {
+			delete(e.once, toolName)
+		} else {
+			e.once[toolName] = q[1:]
 		}
+		return id, ApprovalOnce, true
 	}
 	if id, ok := e.always[toolName]; ok {
 		return id, ApprovalAlways, true
@@ -269,99 +234,4 @@ func (a *Approvals) Forget(contextID string) {
 	}
 	delete(a.contexts, contextID)
 	a.order = slices.DeleteFunc(a.order, func(id string) bool { return id == contextID })
-}
-
-// argsDigest returns a canonical SHA-256 digest of tool call arguments,
-// normalizing nil, null, empty JSON, and empty objects to "{}".
-func argsDigest(v any) ([sha256.Size]byte, bool) {
-	var raw []byte
-	switch x := v.(type) {
-	case nil:
-		return emptyArgsDigest, true
-	case json.RawMessage:
-		trimmed := bytes.TrimSpace(x)
-		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-			return emptyArgsDigest, true
-		}
-		dup, err := hasDuplicateKeys(trimmed)
-		if err != nil || dup {
-			return [sha256.Size]byte{}, false
-		}
-		raw = trimmed
-	default:
-		var err error
-		raw, err = json.Marshal(v)
-		if err != nil {
-			return [sha256.Size]byte{}, false
-		}
-		if bytes.Equal(raw, []byte("null")) {
-			return emptyArgsDigest, true
-		}
-	}
-	var normalized any
-	if err := json.Unmarshal(raw, &normalized); err != nil {
-		return [sha256.Size]byte{}, false
-	}
-	if normalized == nil {
-		return emptyArgsDigest, true
-	}
-	canonical, err := json.Marshal(normalized)
-	if err != nil {
-		return [sha256.Size]byte{}, false
-	}
-	return sha256.Sum256(canonical), true
-}
-
-// hasDuplicateKeys reports whether any JSON object in data contains a repeated
-// key, preventing parser-differential attacks between the proxy and the host.
-func hasDuplicateKeys(data []byte) (bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	type frame struct {
-		isObj     bool
-		expectKey bool
-		keys      map[string]struct{}
-	}
-	var stack []frame
-	for {
-		tok, err := dec.Token()
-		if err == io.EOF {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if len(stack) > 0 {
-			top := &stack[len(stack)-1]
-			if top.isObj {
-				if delim, ok := tok.(json.Delim); ok && delim == '}' {
-					stack = stack[:len(stack)-1]
-					continue
-				}
-				if top.expectKey {
-					key, ok := tok.(string)
-					if !ok {
-						return false, errors.New("expected JSON object key")
-					}
-					if _, dup := top.keys[key]; dup {
-						return true, nil
-					}
-					top.keys[key] = struct{}{}
-					top.expectKey = false
-					continue
-				}
-				top.expectKey = true
-			} else if delim, ok := tok.(json.Delim); ok && delim == ']' {
-				stack = stack[:len(stack)-1]
-				continue
-			}
-		}
-		if delim, ok := tok.(json.Delim); ok {
-			switch delim {
-			case '{':
-				stack = append(stack, frame{isObj: true, expectKey: true, keys: map[string]struct{}{}})
-			case '[':
-				stack = append(stack, frame{isObj: false})
-			}
-		}
-	}
 }
