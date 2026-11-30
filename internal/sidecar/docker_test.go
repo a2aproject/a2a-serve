@@ -83,8 +83,8 @@ func TestToolsReachTheHostThroughTheBoundary(t *testing.T) {
 			if len(calls) != 1 {
 				t.Fatalf("host got %d tools/call, want 1", len(calls))
 			}
-			if calls[0].Context != "context-a" || calls[0].Task != string(task.ID) || calls[0].Call != "m1" {
-				t.Fatalf("host got tools/call with context %q, task %q and call %q, want %q, %q and %q", calls[0].Context, calls[0].Task, calls[0].Call, "context-a", task.ID, "m1")
+			if calls[0].Context != "context-a" || calls[0].Task != string(task.ID) || calls[0].Call != "m1" || calls[0].Approval != hosttools.ApprovalOnce {
+				t.Fatalf("host got tools/call with context %q, task %q, call %q and approval %q, want %q, %q, %q and %q", calls[0].Context, calls[0].Task, calls[0].Call, calls[0].Approval, "context-a", task.ID, "m1", hosttools.ApprovalOnce)
 			}
 			if got := len(tools.Records(hosttools.MethodBeforeTool)); got != 1 {
 				t.Fatalf("host got %d hooks/beforeTool, want 1", got)

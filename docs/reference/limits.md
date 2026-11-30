@@ -173,6 +173,8 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Egress proxy refusal | `a2a-serve-sidecar` reads 4 KB of the body and shows the agent the first 256 characters on one line |
 | Egress proxy answer to an intercepted request | The head must arrive within 10 minutes and fit in 64 KB. The sandbox's own limits on intercepted requests also apply. |
 | Idle connections to the egress proxy | 32, each closed after 90 seconds unused |
+| Request, non-streaming response or single SSE event of `--model-endpoint` | 16 MiB |
+| Wait for the response head of `--model-endpoint` | 10 minutes (10 seconds to connect) |
 | Start of the session with the tools endpoint | 10 seconds |
 | Answer to `hooks/beforeTool` | 30 seconds; a call without an answer in time is denied |
 | Input of a tool call in `hooks/beforeTool` | 64 KiB; a larger input is omitted |

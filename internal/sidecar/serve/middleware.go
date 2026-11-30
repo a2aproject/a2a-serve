@@ -50,6 +50,7 @@ func resolveEgressMiddleware(cfg Config, targets map[string]string) ([]egress.Mi
 		if owner, exists := targets[targetKey]; exists {
 			return nil, nil, usagef("--egress-middleware and %s both name %s; give each host one", owner, shownTarget)
 		}
+		targets[targetKey] = "--egress-middleware"
 		if port == egressrules.HTTPSPort {
 			for _, name := range egressrules.ProviderNames() {
 				if p, _ := egressrules.LookupProvider(name); p.Host == h {

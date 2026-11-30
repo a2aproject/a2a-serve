@@ -25,6 +25,7 @@ import (
 
 	"github.com/a2aproject/a2a-serve/core/egress"
 	"github.com/a2aproject/a2a-serve/internal/egressrules"
+	"github.com/a2aproject/a2a-serve/internal/sidecar/modelendpoint"
 )
 
 // How the ready line names what decides the Docker sandbox's connections:
@@ -47,6 +48,7 @@ func resolveEgressProxy(cfg Config) (string, error) {
 		"--egress":               cfg.Egress != "",
 		"--egress-allow":         len(cfg.EgressAllow) > 0,
 		"--egress-middleware":    len(cfg.EgressMiddleware) > 0,
+		"--model-endpoint":       cfg.ModelEndpoint != "",
 		"--inject-model-key":     len(cfg.ModelKeys) > 0,
 		"--egress-inject-header": len(cfg.InjectHeaders) > 0,
 	} {
@@ -81,36 +83,48 @@ func placeholderKeys(env []string) []string {
 
 // newBoundary returns the egress boundary of the Docker sandbox: one whose
 // router is the egress proxy, with the proxy router, or one of the policy
-// (wrapped by any --egress-middleware). A non-nil wrap wraps the router,
-// which makes the policy a router too.
-func newBoundary(s settings, log *slog.Logger, turns *turns, wrap func(egress.Router) egress.Router) (*egress.Boundary, *egress.ProxyRouter, *egress.MiddlewareRouter, error) {
-	if s.egressProxy == "" && len(s.egressMiddleware) == 0 && wrap == nil {
+// (wrapped by any --egress-middleware and --model-endpoint). A non-nil wrap
+// wraps the router, which makes the policy a router too.
+func newBoundary(s settings, log *slog.Logger, turns *turns, wrap func(egress.Router) egress.Router) (*egress.Boundary, *egress.ProxyRouter, *egress.MiddlewareRouter, *modelendpoint.Router, error) {
+	if s.egressProxy == "" && len(s.egressMiddleware) == 0 && s.modelEndpoint == "" && wrap == nil {
 		policy := s.policy
 		b, err := egress.New(egress.Config{Policy: func() egress.Policy { return policy }, Log: log})
-		return b, nil, nil, err
+		return b, nil, nil, nil, err
 	}
 	var (
-		r     egress.Router
-		proxy *egress.ProxyRouter
-		mw    *egress.MiddlewareRouter
-		err   error
+		r       egress.Router
+		proxy   *egress.ProxyRouter
+		mw      *egress.MiddlewareRouter
+		modelEP *modelendpoint.Router
+		err     error
 	)
 	if s.egressProxy != "" {
 		if proxy, err = egress.NewProxyRouter(egress.ProxyConfig{URL: s.egressProxy, Task: turns.task, Token: hostTokenIfLoopback(s.egressProxy, s.hostToken)}); err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		r = proxy
 	} else {
 		if r, err = s.policy.Router(s.credentials...); err != nil {
 			// The router allows the hosts of the credentials in every mode; the
 			// endpoints of the processes add the credentials themselves.
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if len(s.egressMiddleware) > 0 {
 			if mw, err = egress.NewMiddlewareRouter(egress.MiddlewareConfig{Entries: s.egressMiddleware, Next: r, Task: turns.task}); err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			r = mw
+		}
+		if s.modelEndpoint != "" {
+			if modelEP, err = modelendpoint.NewRouter(modelendpoint.Config{
+				URL:   s.modelEndpoint,
+				Token: hostTokenIfLoopback(s.modelEndpoint, s.hostToken),
+				Next:  r,
+				Task:  turns.task,
+			}); err != nil {
+				return nil, nil, nil, nil, err
+			}
+			r = modelEP
 		}
 	}
 	if wrap != nil {
@@ -118,9 +132,9 @@ func newBoundary(s settings, log *slog.Logger, turns *turns, wrap func(egress.Ro
 	}
 	b, err := egress.New(egress.Config{Router: r, Log: log})
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return b, proxy, mw, nil
+	return b, proxy, mw, modelEP, nil
 }
 
 // turns knows the task that each context's process works on, for the

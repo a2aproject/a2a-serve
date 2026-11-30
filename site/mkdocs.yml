@@ -139,4 +139,5 @@ nav:
       - The a2a CLI: reference/a2a-cli.md
       - a2a-serve-sidecar: reference/a2a-serve-sidecar.md
       - a2a-serve-sidecar Egress Proxy Protocol: reference/a2a-serve-sidecar-egress-proxy.md
+      - a2a-serve-sidecar Model Endpoint: reference/a2a-serve-sidecar-model.md
       - a2a-serve-sidecar Tools Endpoint: reference/a2a-serve-sidecar-tools.md
