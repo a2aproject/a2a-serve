@@ -76,6 +76,22 @@ func TestToolWatchReportsEndedToolCalls(t *testing.T) {
 			want: []ToolResult{{ID: "t1", Kind: "read", Title: "a", Status: "completed"}, {ID: "t1", Status: "completed"}},
 		},
 		{
+			name: "opencode MCP tool",
+			updates: []string{
+				`{"sessionUpdate":"tool_call","toolCallId":"m1","title":"host_echo","kind":"other","status":"pending"}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"m1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"hi"}}]}`,
+			},
+			want: []ToolResult{{ID: "m1", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Status: "completed", Output: "hi"}},
+		},
+		{
+			name: "claude MCP tool",
+			updates: []string{
+				`{"sessionUpdate":"tool_call","toolCallId":"m2","title":"mcp__host__deploy_service","kind":"other","status":"pending"}`,
+				`{"sessionUpdate":"tool_call_update","toolCallId":"m2","status":"completed","rawOutput":"ok"}`,
+			},
+			want: []ToolResult{{ID: "m2", Kind: "other", Title: "mcp__host__deploy_service", Tool: "host.deploy_service", MCP: true, Status: "completed", Output: "ok"}},
+		},
+		{
 			name:    "pending",
 			updates: []string{`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"a","kind":"read","status":"pending"}`},
 		},
@@ -84,7 +100,7 @@ func TestToolWatchReportsEndedToolCalls(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var got []ToolResult
-			w := newToolWatch(func(_ context.Context, _ *a2asrv.ExecutorContext, r ToolResult) { got = append(got, r) })
+			w := newToolWatch(func(_ context.Context, _ *a2asrv.ExecutorContext, r ToolResult) { got = append(got, r) }, func() []string { return []string{"host"} })
 			execCtx := &a2asrv.ExecutorContext{TaskID: "task", ContextID: "ctx"}
 			conv := w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate))
 			for _, raw := range tc.updates {
@@ -140,7 +156,7 @@ func TestToolWatchForgetsATaskWhoseExecutionEnds(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {})
+			w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {}, nil)
 			exec := w.guard(fakeExecutor{
 				conv:   w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate)),
 				update: `{"sessionUpdate":"tool_call","toolCallId":"t1","title":"git push","kind":"execute","status":"pending"}`,
@@ -162,7 +178,7 @@ func TestToolWatchForgetsATaskWhoseExecutionEnds(t *testing.T) {
 
 func TestToolWatchFollowsBoundedTasks(t *testing.T) {
 	t.Parallel()
-	w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {})
+	w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {}, nil)
 	conv := w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate))
 	for i := range maxWatchedTasks + 10 {
 		execCtx := &a2asrv.ExecutorContext{TaskID: a2a.TaskID(strconv.Itoa(i))}

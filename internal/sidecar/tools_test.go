@@ -113,7 +113,7 @@ func TestToolsGivesTheAgentTheHostAndItsHooks(t *testing.T) {
 		t.Fatalf("hooks/beforeTool wrong result (-want +got) diff = %s", diff)
 	}
 	waitRecords(t, host, hosttools.MethodAfterTool, 1)
-	wantAfter := []hosttools.AfterToolParams{{Context: "context-a", Task: string(task.ID), Call: hosttools.AfterCall{ID: "m1", Kind: "other", Title: "host_echo", Status: "completed", Output: "echo: hi"}}}
+	wantAfter := []hosttools.AfterToolParams{{Context: "context-a", Task: string(task.ID), Call: hosttools.AfterCall{ID: "m1", Kind: "other", Title: "host_echo", MCP: "host.echo", Status: "completed", Output: "echo: hi"}}}
 	if diff := cmp.Diff(wantAfter, params[hosttools.AfterToolParams](t, host, hosttools.MethodAfterTool)); diff != "" {
 		t.Fatalf("hooks/afterTool wrong result (-want +got) diff = %s", diff)
 	}

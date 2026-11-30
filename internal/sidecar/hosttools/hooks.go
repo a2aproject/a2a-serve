@@ -91,11 +91,13 @@ type AfterToolParams struct {
 	Call    AfterCall `json:"call"`
 }
 
-// AfterCall is the tool call of hooks/afterTool.
+// AfterCall is the tool call of hooks/afterTool. MCP is set for a tool of
+// an MCP server, as <server>.<tool>.
 type AfterCall struct {
 	ID        string `json:"id"`
 	Kind      string `json:"kind,omitempty"`
 	Title     string `json:"title,omitempty"`
+	MCP       string `json:"mcp,omitempty"`
 	Status    string `json:"status"`
 	Output    string `json:"output"`
 	Truncated bool   `json:"truncated,omitempty"`
@@ -181,7 +183,11 @@ func (h *Hooks) ToolDone(_ context.Context, r a2aserve.ToolResult) {
 	if !h.support.AfterTool {
 		return
 	}
-	p := AfterToolParams{Context: r.ContextID, Task: r.TaskID, Call: AfterCall{ID: r.ID, Kind: r.Kind, Title: r.Title, Status: r.Status, Output: r.Output, Truncated: r.Truncated}}
+	call := AfterCall{ID: r.ID, Kind: r.Kind, Title: r.Title, Status: r.Status, Output: r.Output, Truncated: r.Truncated}
+	if r.MCP {
+		call.MCP = r.Tool
+	}
+	p := AfterToolParams{Context: r.ContextID, Task: r.TaskID, Call: call}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {

@@ -336,6 +336,7 @@ func TestToolDoneSendsAfterToolInOrder(t *testing.T) {
 	for _, id := range []string{"t1", "t2", "t3"} {
 		h.ToolDone(t.Context(), a2aserve.ToolResult{ID: id, Kind: "execute", Title: "go test", Status: "completed", Output: "ok " + id, ContextID: "c1", TaskID: "k1"})
 	}
+	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "m1", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Status: "completed", Output: "hi", ContextID: "c1", TaskID: "k1"})
 	h.Close(t.Context())
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "late"})
 	var got []hosttools.AfterToolParams
@@ -350,6 +351,7 @@ func TestToolDoneSendsAfterToolInOrder(t *testing.T) {
 	for _, id := range []string{"t1", "t2", "t3"} {
 		want = append(want, hosttools.AfterToolParams{Context: "c1", Task: "k1", Call: hosttools.AfterCall{ID: id, Kind: "execute", Title: "go test", Status: "completed", Output: "ok " + id}})
 	}
+	want = append(want, hosttools.AfterToolParams{Context: "c1", Task: "k1", Call: hosttools.AfterCall{ID: "m1", Kind: "other", Title: "host_echo", MCP: "host.echo", Status: "completed", Output: "hi"}})
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("hooks/afterTool params wrong result (-want +got) diff = %s", diff)
 	}

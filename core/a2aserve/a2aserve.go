@@ -235,6 +235,10 @@ type Hooks struct {
 type ToolResult struct {
 	// ID, Kind and Title are the agent's, as in [ToolCall].
 	ID, Kind, Title string
+	// Tool is <server>.<tool> for an MCP tool, and MCP reports whether it
+	// names one, as in [ToolCall].
+	Tool string
+	MCP  bool
 	// Status is completed or failed.
 	Status string
 	// Output is the text the agent reported for the call, cut to 64 KiB,
@@ -503,7 +507,7 @@ func (h Hooks) engine(frontend agentrun.Hooks, cfg A2A) agentrun.Hooks {
 	out.Turn, out.Explain, out.Prompt, out.Stalled = h.Turn, h.Explain, h.Prompt, h.Stalled
 	if done := h.ToolDone; done != nil {
 		out.ToolDone = func(ctx context.Context, execCtx *a2asrv.ExecutorContext, t agentrun.ToolResult) {
-			done(ctx, ToolResult{ID: t.ID, Kind: t.Kind, Title: t.Title, Status: t.Status, Output: t.Output, Truncated: t.Truncated, ContextID: execCtx.ContextID, TaskID: string(execCtx.TaskID)})
+			done(ctx, ToolResult{ID: t.ID, Kind: t.Kind, Title: t.Title, Tool: t.Tool, MCP: t.MCP, Status: t.Status, Output: t.Output, Truncated: t.Truncated, ContextID: execCtx.ContextID, TaskID: string(execCtx.TaskID)})
 		}
 	}
 	if out.Abandoned == nil {
