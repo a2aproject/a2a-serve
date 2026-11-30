@@ -138,16 +138,24 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 	return sa, nil
 }
 
-func (sa *SandboxAgent) AgentProfile() string                                { return sa.agentProfile }
-func (sa *SandboxAgent) Command() string                                     { return sa.command }
-func (sa *SandboxAgent) Model() model.LLM                                    { return sa.llm }
-func (sa *SandboxAgent) ModelName() string                                   { return sa.modelName }
-func (sa *SandboxAgent) Tools() []tool.Tool                                  { return slices.Clone(sa.tools) }
-func (sa *SandboxAgent) Plugins() []*plugin.Plugin                           { return slices.Clone(sa.plugins) }
-func (sa *SandboxAgent) BeforeModelCallbacks() []llmagent.BeforeModelCallback { return slices.Clone(sa.beforeModelCallbacks) }
-func (sa *SandboxAgent) AfterModelCallbacks() []llmagent.AfterModelCallback   { return slices.Clone(sa.afterModelCallbacks) }
-func (sa *SandboxAgent) BeforeToolCallbacks() []llmagent.BeforeToolCallback   { return slices.Clone(sa.beforeToolCallbacks) }
-func (sa *SandboxAgent) AfterToolCallbacks() []llmagent.AfterToolCallback     { return slices.Clone(sa.afterToolCallbacks) }
+func (sa *SandboxAgent) AgentProfile() string      { return sa.agentProfile }
+func (sa *SandboxAgent) Command() string           { return sa.command }
+func (sa *SandboxAgent) Model() model.LLM          { return sa.llm }
+func (sa *SandboxAgent) ModelName() string         { return sa.modelName }
+func (sa *SandboxAgent) Tools() []tool.Tool        { return slices.Clone(sa.tools) }
+func (sa *SandboxAgent) Plugins() []*plugin.Plugin { return slices.Clone(sa.plugins) }
+func (sa *SandboxAgent) BeforeModelCallbacks() []llmagent.BeforeModelCallback {
+	return slices.Clone(sa.beforeModelCallbacks)
+}
+func (sa *SandboxAgent) AfterModelCallbacks() []llmagent.AfterModelCallback {
+	return slices.Clone(sa.afterModelCallbacks)
+}
+func (sa *SandboxAgent) BeforeToolCallbacks() []llmagent.BeforeToolCallback {
+	return slices.Clone(sa.beforeToolCallbacks)
+}
+func (sa *SandboxAgent) AfterToolCallbacks() []llmagent.AfterToolCallback {
+	return slices.Clone(sa.afterToolCallbacks)
+}
 
 // GeminiModelName returns the bare Gemini model ID (e.g. "gemini-3.5-flash-lite")
 // if configured, or empty string otherwise.
@@ -298,6 +306,9 @@ func (sa *SandboxAgent) run(ic agent.InvocationContext) iter.Seq2[*session.Event
 				if _, err := ws.SyncToArtifacts(ic); err != nil {
 					slog.Warn("syncing workspace files to artifacts", "context", contextID, "error", err)
 				}
+			}
+			if sa.pendingTask(contextID) == "" {
+				sa.backend.ClearPendingHostCalls(contextID)
 			}
 			sa.backend.UnregisterInvocation(contextID)
 		}()

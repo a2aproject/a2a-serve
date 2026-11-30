@@ -22,6 +22,7 @@ This example embeds opencode in a Go ADK host using `a2a-serve-sidecar`, bridgin
 ### Sessions and authentication
 
 - `A2AServeBackend` routes each control request by its `A2A-Sidecar-Context` header, which `SandboxAgent` sets to the ADK session ID. A request for a context with no running invocation gets an error: a tool call returns `isError`, and a model call gets `403`.
+- In sandboxed modes (`docker`, `gvisor`, `bwrap`), `A2AServeBackend` requires each `tools/call` to carry an `A2A-Sidecar-Call` header matching a host tool call recorded by `hooks/beforeTool` for that agent, context, and tool. Single-use approvals (`A2A-Sidecar-Approval: once`) are consumed immediately; session approvals (`always`) keep the first approved call ID for that tool, and unexecuted calls are dropped on `hooks/afterTool` and at turn end. With `SIDECAR_SANDBOX=local`, the agent connects directly to the tools endpoint without `A2A-Sidecar-Call` or `A2A-Sidecar-Approval`.
 - `SessionWorkspace` keeps one tree per ADK session, seeded from `workspace/`. Parallel sessions stay isolated. It keeps the trees of the 256 most recently used sessions (`maxSessions`). Call `SessionWorkspace.Forget(sessionID)` to drop a session that ended.
 - The backend writes a run-scoped token to `a2a-serve-sidecar`'s stdin and answers control requests without it in `A2A-Sidecar-Token` with `401`. `SandboxAgent` sends `a2a-serve-sidecar`'s own token from its ready line as `Authorization: Bearer` on every A2A request via `auth.StaticToken`.
 

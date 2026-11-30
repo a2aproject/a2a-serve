@@ -37,11 +37,16 @@ import (
 )
 
 const (
-	HeaderOrigin  = "A2A-Sidecar-Origin"
-	OriginSidecar = "a2a-serve-sidecar"
-	HeaderContext = "A2A-Sidecar-Context"
-	HeaderTask    = "A2A-Sidecar-Task"
-	HeaderToken   = "A2A-Sidecar-Token"
+	HeaderOrigin   = "A2A-Sidecar-Origin"
+	OriginSidecar  = "a2a-serve-sidecar"
+	HeaderContext  = "A2A-Sidecar-Context"
+	HeaderTask     = "A2A-Sidecar-Task"
+	HeaderCall     = "A2A-Sidecar-Call"
+	HeaderApproval = "A2A-Sidecar-Approval"
+	HeaderToken    = "A2A-Sidecar-Token"
+
+	ApprovalOnce   = "once"
+	ApprovalAlways = "always"
 
 	MethodBeforeTool = "hooks/beforeTool"
 	MethodAfterTool  = "hooks/afterTool"
@@ -73,6 +78,7 @@ type BeforeCall struct {
 	Title   string `json:"title,omitempty"`
 	Command string `json:"command,omitempty"`
 	MCP     string `json:"mcp,omitempty"`
+	Input   any    `json:"input,omitempty"`
 }
 
 // BeforeToolParams are the JSON-RPC params of hooks/beforeTool.
@@ -153,6 +159,16 @@ type agentMCP struct {
 	tools  map[string]tool.Tool
 }
 
+type hostToolKey struct {
+	agent string
+	tool  string
+}
+
+type contextToolCalls struct {
+	pending map[hostToolKey][]string
+	always  map[hostToolKey]string
+}
+
 type readyLine struct {
 	Ready bool   `json:"ready"`
 	A2A   string `json:"a2a"`
@@ -229,6 +245,7 @@ type A2AServeBackend struct {
 	mu               sync.Mutex
 	agents           map[string]*agentMCP
 	invocations      map[string]*activeInvocation
+	hostToolCalls    map[string]*contextToolCalls
 	sidecars         map[sidecarKey]*managedSidecar
 	middlewareEvents []MiddlewareEvent
 	hookEvents       []HookEvent
@@ -287,6 +304,7 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 		httpClient:        &http.Client{Timeout: 10 * time.Minute},
 		agents:            make(map[string]*agentMCP),
 		invocations:       make(map[string]*activeInvocation),
+		hostToolCalls:     make(map[string]*contextToolCalls),
 		sidecars:          make(map[sidecarKey]*managedSidecar),
 	}
 
@@ -505,6 +523,7 @@ func (b *A2AServeBackend) Close() error {
 		sidecars = append(sidecars, m)
 	}
 	clear(b.sidecars)
+	clear(b.hostToolCalls)
 	srv := b.server
 	b.server = nil
 	b.listener = nil
@@ -819,9 +838,11 @@ func (b *A2AServeBackend) serveMCP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolRequest, agentName, toolName string, args map[string]any) (*mcp.CallToolResult, any, error) {
-	contextID := ""
+	var contextID, callID, approval string
 	if req != nil && req.Extra != nil && req.Extra.Header != nil {
 		contextID = req.Extra.Header.Get(HeaderContext)
+		callID = req.Extra.Header.Get(HeaderCall)
+		approval = req.Extra.Header.Get(HeaderApproval)
 	}
 	inv := b.lookupInvocation(contextID)
 	if inv == nil {
@@ -840,11 +861,18 @@ func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolReques
 		return nil, nil, fmt.Errorf("tool %s is not runnable", toolName)
 	}
 
+	if b.sandbox != "local" && !b.claimHostToolCall(agentName, contextID, toolName, callID, approval) {
+		return nil, nil, fmt.Errorf("tool %s requires an approved %s header", toolName, HeaderCall)
+	}
+
 	if args == nil {
 		args = map[string]any{}
 	}
-	// Approval for RequireConfirmation tools already happened in hooks/beforeTool.
-	toolCtx := agent.NewToolContext(inv.invCtx, "", nil, &toolconfirmation.ToolConfirmation{Confirmed: true})
+	var confirmation *toolconfirmation.ToolConfirmation
+	if ct, ok := t.(ConfirmableTool); ok && ct.RequiresConfirmation() {
+		confirmation = &toolconfirmation.ToolConfirmation{Confirmed: true}
+	}
+	toolCtx := agent.NewToolContext(inv.invCtx, callID, nil, confirmation)
 	res, err := b.runBeforeToolCallbacks(inv, toolCtx, t, args)
 	if res == nil && err == nil {
 		res, err = runnable.Run(toolCtx, args)
@@ -941,18 +969,28 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 				decision = "ask"
 				message = fmt.Sprintf("explicit user approval required for %s", firstNonEmpty(call.MCP, hostTool.Name(), call.Title))
 			}
+			if decision != "deny" {
+				b.recordPendingHostCall(agentName, params.Context, hostTool.Name(), call.ID)
+			}
 		}
 	} else if inv != nil {
 		proxy := sandboxToolProxy{
 			name:        logTool,
 			description: call.Title,
 		}
-		toolArgs := map[string]any{
-			"id":      call.ID,
-			"kind":    call.Kind,
-			"title":   call.Title,
-			"command": call.Command,
-			"mcp":     call.MCP,
+		var toolArgs map[string]any
+		switch in := call.Input.(type) {
+		case map[string]any:
+			toolArgs = maps.Clone(in)
+		case nil:
+			toolArgs = map[string]any{}
+		default:
+			toolArgs = map[string]any{"input": in}
+		}
+		if call.Command != "" {
+			if _, ok := toolArgs["command"]; !ok {
+				toolArgs["command"] = call.Command
+			}
 		}
 		toolCtx := agent.NewToolContext(inv.invCtx, call.ID, nil, nil)
 		override, err := b.runBeforeToolCallbacks(inv, toolCtx, proxy, toolArgs)
@@ -986,6 +1024,9 @@ func (b *A2AServeBackend) handleAfterTool(_ context.Context, _ *mcp.ServerSessio
 		return &AfterToolResult{}, nil
 	}
 	call := params.Call
+	if params.Context != "" && call.ID != "" {
+		b.dropPendingHostCall(agentName, params.Context, call.ID)
+	}
 	inv := b.lookupInvocation(params.Context)
 	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
 		inv = nil
@@ -1026,6 +1067,122 @@ func (b *A2AServeBackend) recordHook(ev HookEvent) {
 	b.mu.Lock()
 	b.hookEvents = append(b.hookEvents, ev)
 	b.mu.Unlock()
+}
+
+func (b *A2AServeBackend) recordPendingHostCall(agentName, contextID, toolName, callID string) {
+	if agentName == "" || contextID == "" || toolName == "" || callID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry := b.hostToolCalls[contextID]
+	if entry == nil {
+		entry = &contextToolCalls{
+			pending: make(map[hostToolKey][]string),
+			always:  make(map[hostToolKey]string),
+		}
+		b.hostToolCalls[contextID] = entry
+	}
+	key := hostToolKey{agent: agentName, tool: toolName}
+	if slices.Contains(entry.pending[key], callID) {
+		return
+	}
+	entry.pending[key] = append(entry.pending[key], callID)
+}
+
+func (b *A2AServeBackend) claimHostToolCall(agentName, contextID, toolName, callID, approval string) bool {
+	if agentName == "" || contextID == "" || toolName == "" || callID == "" {
+		return false
+	}
+	if approval != "" && approval != ApprovalOnce && approval != ApprovalAlways {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry := b.hostToolCalls[contextID]
+	if entry == nil {
+		return false
+	}
+	key := hostToolKey{agent: agentName, tool: toolName}
+
+	if approval == ApprovalAlways {
+		if entry.always[key] == callID {
+			return true
+		}
+		if idx := slices.Index(entry.pending[key], callID); idx >= 0 {
+			entry.pending[key] = removeAt(entry.pending[key], idx)
+			if len(entry.pending[key]) == 0 {
+				delete(entry.pending, key)
+			}
+			entry.always[key] = callID
+			return true
+		}
+		return false
+	}
+
+	idx := slices.Index(entry.pending[key], callID)
+	if idx < 0 {
+		return false
+	}
+	entry.pending[key] = removeAt(entry.pending[key], idx)
+	if len(entry.pending[key]) == 0 {
+		delete(entry.pending, key)
+	}
+	b.pruneHostToolCallsLocked(contextID, entry)
+	return true
+}
+
+func (b *A2AServeBackend) dropPendingHostCall(agentName, contextID, callID string) {
+	if agentName == "" || contextID == "" || callID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry := b.hostToolCalls[contextID]
+	if entry == nil {
+		return
+	}
+	for key, ids := range entry.pending {
+		if key.agent != agentName {
+			continue
+		}
+		if idx := slices.Index(ids, callID); idx >= 0 {
+			ids = removeAt(ids, idx)
+			if len(ids) == 0 {
+				delete(entry.pending, key)
+			} else {
+				entry.pending[key] = ids
+			}
+		}
+	}
+	b.pruneHostToolCallsLocked(contextID, entry)
+}
+
+// ClearPendingHostCalls drops unexecuted pending host tool calls for contextID
+// when a turn ends without pausing for input, while keeping session-wide
+// "always" approvals intact.
+func (b *A2AServeBackend) ClearPendingHostCalls(contextID string) {
+	if contextID == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry := b.hostToolCalls[contextID]
+	if entry == nil {
+		return
+	}
+	clear(entry.pending)
+	b.pruneHostToolCallsLocked(contextID, entry)
+}
+
+func (b *A2AServeBackend) pruneHostToolCallsLocked(contextID string, entry *contextToolCalls) {
+	if len(entry.pending) == 0 && len(entry.always) == 0 {
+		delete(b.hostToolCalls, contextID)
+	}
+}
+
+func removeAt(s []string, i int) []string {
+	return append(s[:i], s[i+1:]...)
 }
 
 func (b *A2AServeBackend) effectivePlugins(inv *activeInvocation) []*plugin.Plugin {
