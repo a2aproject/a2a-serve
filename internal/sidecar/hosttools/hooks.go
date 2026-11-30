@@ -16,6 +16,7 @@ package hosttools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -51,6 +52,8 @@ var DefaultHookTimeouts = HookTimeouts{BeforeTool: 30 * time.Second, AfterTool: 
 const (
 	// maxMessage bounds the message of a decision that a2a-serve-sidecar logs.
 	maxDecisionMessage = 1 << 10
+	// maxBeforeInput bounds the JSON-encoded call.input sent in hooks/beforeTool.
+	maxBeforeInput = 64 << 10
 	// afterToolQueue bounds the afterTool notifications that wait to be
 	// sent; more are dropped.
 	afterToolQueue = 64
@@ -64,13 +67,15 @@ type BeforeToolParams struct {
 }
 
 // BeforeCall is the tool call of hooks/beforeTool. Command is set for a
-// shell command, and MCP for a tool of an MCP server, as <server>.<tool>.
+// shell command, MCP for a tool of an MCP server, as <server>.<tool>, and
+// Input for the call's raw input as the agent sent it.
 type BeforeCall struct {
 	ID      string  `json:"id"`
 	Kind    string  `json:"kind"`
 	Title   string  `json:"title"`
 	Command *string `json:"command"`
 	MCP     *string `json:"mcp"`
+	Input   any     `json:"input,omitempty"`
 }
 
 // BeforeToolResult is the result of hooks/beforeTool.
@@ -139,6 +144,16 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	}
 	if call.MCP {
 		params.Call.MCP = &call.Tool
+	}
+	if call.Input != nil {
+		raw, err := json.Marshal(call.Input)
+		if err != nil {
+			h.log.Warn("omitting unencodable tool input from beforeTool hook", "context", call.ContextID, "call", call.ID, "error", err)
+		} else if len(raw) > maxBeforeInput {
+			h.log.Warn("omitting oversized tool input from beforeTool hook", "context", call.ContextID, "call", call.ID, "bytes", len(raw))
+		} else {
+			params.Call.Input = call.Input
+		}
 	}
 	var res BeforeToolResult
 	err := h.c.Call(ctx, MethodBeforeTool, params, &res)

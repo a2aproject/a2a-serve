@@ -200,8 +200,9 @@ func TestDecideSendsTheCall(t *testing.T) {
 	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
 	h := hooks(t, serve(t, host), hosttools.DefaultHookTimeouts)
 	calls := []a2aserve.ToolCall{
-		{ID: "t1", Kind: "execute", Title: "go test", Command: "go test ./...", ContextID: "c1", TaskID: "k1"},
+		{ID: "t1", Kind: "execute", Title: "go test", Command: "go test ./...", Input: map[string]any{"command": "go test ./..."}, ContextID: "c1", TaskID: "k1"},
 		{ID: "t2", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "c1", TaskID: "k1"},
+		{ID: "t3", Kind: "edit", Title: "Edit big.txt", Input: map[string]any{"content": strings.Repeat("a", 65<<10)}, ContextID: "c1", TaskID: "k1"},
 	}
 	for _, c := range calls {
 		if _, _, err := h.Decide(t.Context(), c); err != nil {
@@ -217,8 +218,9 @@ func TestDecideSendsTheCall(t *testing.T) {
 		got = append(got, p)
 	}
 	want := []map[string]any{
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil}},
+		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
 		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
+		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("hooks/beforeTool params wrong result (-want +got) diff = %s", diff)
