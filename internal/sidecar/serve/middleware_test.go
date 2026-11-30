@@ -125,12 +125,12 @@ func TestNewBoundaryComposesMiddlewareAndModelKeys(t *testing.T) {
 	endTurn := tr.turn(context.Background(), &a2asrv.ExecutorContext{ContextID: "ctx-42", TaskID: "task-99"})
 	defer endTurn()
 
-	b, proxy, mw, err := newBoundary(set, slog.New(slog.DiscardHandler), tr, nil)
+	b, proxy, mw, modelEP, err := newBoundary(set, slog.New(slog.DiscardHandler), tr, nil)
 	if err != nil {
 		t.Fatalf("newBoundary() error = %v", err)
 	}
-	if proxy != nil {
-		t.Fatalf("newBoundary() proxy = %v, want nil", proxy)
+	if proxy != nil || modelEP != nil {
+		t.Fatalf("newBoundary() proxy=%v modelEP=%v, want nil", proxy, modelEP)
 	}
 	if mw == nil {
 		t.Fatalf("newBoundary() middleware = nil, want non-nil")

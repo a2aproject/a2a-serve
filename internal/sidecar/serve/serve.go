@@ -37,6 +37,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
 	"github.com/a2aproject/a2a-serve/internal/httpserver"
 	"github.com/a2aproject/a2a-serve/internal/sandboxrt"
+	"github.com/a2aproject/a2a-serve/internal/sidecar/modelendpoint"
 )
 
 const (
@@ -72,15 +73,16 @@ type Ready struct {
 
 // Server serves the agent over A2A until Close.
 type Server struct {
-	log        *slog.Logger
-	agent      *a2aserve.Agent
-	boundary   *egress.Boundary
-	proxy      *egress.ProxyRouter
-	middleware *egress.MiddlewareRouter
-	tools      *hostTools
-	contacts   *contacts
-	ln         net.Listener
-	http       *http.Server
+	log           *slog.Logger
+	agent         *a2aserve.Agent
+	boundary      *egress.Boundary
+	proxy         *egress.ProxyRouter
+	middleware    *egress.MiddlewareRouter
+	modelEndpoint *modelendpoint.Router
+	tools         *hostTools
+	contacts      *contacts
+	ln            net.Listener
+	http          *http.Server
 	// cancelRequests ends the requests that Close didn't see finish.
 	cancelRequests context.CancelFunc
 	served         chan error
@@ -135,7 +137,7 @@ func Start(ctx context.Context, cfg Config) (_ *Server, err error) {
 		return nil, err
 	}
 	if s.sandbox != SandboxLocal {
-		if srv.boundary, srv.proxy, srv.middleware, err = newBoundary(s, srv.log, turns, srv.tools.wrapRouter(turns.task)); err != nil {
+		if srv.boundary, srv.proxy, srv.middleware, srv.modelEndpoint, err = newBoundary(s, srv.log, turns, srv.tools.wrapRouter(turns.task)); err != nil {
 			return nil, err
 		}
 	}
@@ -262,6 +264,9 @@ func (s *Server) release() error {
 	if s.middleware != nil {
 		s.middleware.CloseIdleConnections()
 	}
+	if s.modelEndpoint != nil {
+		s.modelEndpoint.CloseIdleConnections()
+	}
 	errs = append(errs, s.contacts.close())
 	ctx, cancel := context.WithTimeout(context.Background(), toolsCloseTimeout)
 	defer cancel()
@@ -269,7 +274,7 @@ func (s *Server) release() error {
 	for _, dir := range s.temp {
 		errs = append(errs, fsutil.RemoveAll(dir))
 	}
-	s.agent, s.ln, s.boundary, s.proxy, s.middleware, s.contacts, s.temp = nil, nil, nil, nil, nil, nil, nil
+	s.agent, s.ln, s.boundary, s.proxy, s.middleware, s.modelEndpoint, s.contacts, s.temp = nil, nil, nil, nil, nil, nil, nil, nil
 	return errors.Join(errs...)
 }
 
@@ -327,6 +332,9 @@ func (s *Server) runtime(ctx context.Context, set settings, stderr io.Writer) (_
 	}
 	if !caps.Boundary && len(set.egressMiddleware) > 0 {
 		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--egress-middleware needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
+	}
+	if !caps.Boundary && set.modelEndpoint != "" {
+		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--model-endpoint needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
 	}
 	if !caps.Boundary && set.hasInjectHeaders {
 		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--egress-inject-header needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
