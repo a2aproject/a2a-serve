@@ -1128,6 +1128,9 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		if isErr, _ := decodeJSONMap(t, body)["result"].(map[string]any)["isError"].(bool); isErr {
 			t.Fatalf("approved once tools/call isError = true, want false (body=%s)", string(body))
 		}
+		if !strings.Contains(string(body), "deploy-1-payments") || !strings.Contains(string(body), "Deployed payments version v2.0") {
+			t.Fatalf("approved once tools/call body = %s, want deployment_id and message", string(body))
+		}
 		status, _, body = postJSON(t, coderURL, coderHdrs(map[string]string{
 			adksidecar.HeaderOrigin:   "sandbox",
 			adksidecar.HeaderContext:  "ctx-1",

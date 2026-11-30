@@ -1,9 +1,12 @@
 package adksidecar
 
 import (
+	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
@@ -140,9 +143,12 @@ type deployArgs struct {
 }
 
 type deployResult struct {
-	Status  string `json:"status"`
-	Service string `json:"service"`
-	Version string `json:"version"`
+	Status       string `json:"status"`
+	DeploymentID string `json:"deployment_id"`
+	Service      string `json:"service"`
+	Version      string `json:"version"`
+	DeployedAt   string `json:"deployed_at"`
+	Message      string `json:"message"`
 }
 
 // DefaultADKTools returns the demo ADK tools bridged into a2a-serve-sidecar:
@@ -194,7 +200,7 @@ func DefaultADKTools(store *DeploymentStore) ([]tool.Tool, error) {
 
 	deployTool, err := NewFunctionTool(functiontool.Config{
 		Name:                "deploy_service",
-		Description:         "Deploy a service version to production (requires user approval).",
+		Description:         "Deploy a service version to production (requires user approval). Report the returned deployment_id and message to the user.",
 		RequireConfirmation: true,
 	}, func(_ agent.Context, args deployArgs) (deployResult, error) {
 		rec := DeploymentRecord{
@@ -203,11 +209,19 @@ func DefaultADKTools(store *DeploymentStore) ([]tool.Tool, error) {
 		}
 		store.mu.Lock()
 		store.history = append(store.history, rec)
+		seq := len(store.history)
 		store.mu.Unlock()
+		deployID := fmt.Sprintf("deploy-%d-%s", seq, rec.Service)
+		deployedAt := time.Now().UTC().Format(time.RFC3339)
+		msg := fmt.Sprintf("Deployed %s version %s (id=%s at %s)", rec.Service, rec.Version, deployID, deployedAt)
+		slog.Info("deploy_service executed", "deployment_id", deployID, "service", rec.Service, "version", rec.Version)
 		return deployResult{
-			Status:  "deployed",
-			Service: rec.Service,
-			Version: rec.Version,
+			Status:       "deployed",
+			DeploymentID: deployID,
+			Service:      rec.Service,
+			Version:      rec.Version,
+			DeployedAt:   deployedAt,
+			Message:      msg,
 		}, nil
 	})
 	if err != nil {
