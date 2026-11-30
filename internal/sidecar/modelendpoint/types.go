@@ -35,16 +35,25 @@ const (
 	// HeaderProvider names the intercepted provider ("gemini" or "anthropic").
 	HeaderProvider = "A2A-Sidecar-Provider"
 
-	ProviderGemini    = "gemini"
-	ProviderAnthropic = "anthropic"
-
 	// MaxBody bounds a model request body, non-streaming response body, or
 	// single SSE event.
 	MaxBody = 16 << 20
+)
 
+// Provider identifiers sent in HeaderProvider.
+const (
+	ProviderGemini    = "gemini"
+	ProviderAnthropic = "anthropic"
+)
+
+// Content role values in canonical genai messages.
+const (
 	RoleUser  = "user"
 	RoleModel = "model"
+)
 
+// Candidate finish reasons in canonical genai responses.
+const (
 	FinishReasonStop      = "STOP"
 	FinishReasonMaxTokens = "MAX_TOKENS"
 )
