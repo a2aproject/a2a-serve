@@ -794,3 +794,114 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 		t.Fatalf("tools/list headers = %+v, want empty Call and Approval", listRecords)
 	}
 }
+
+func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testing.T) {
+	t.Parallel()
+	reached := 0
+	var mu sync.Mutex
+	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		reached++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	approvals := hosttools.NewApprovals("host")
+	approvals.AllowOnce("ctx-1", "echo", "call-echo")
+
+	rt := ep.ProxyWithApprovals(approvals).For("ctx-1", func() string { return "task-1" })
+
+	tests := []struct {
+		name            string
+		body            string
+		contentEncoding []string
+		wantStatus      int
+	}{
+		{
+			name:       "case-colliding Method key hides tools/call",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"ping","params":{"name":"deploy_service","arguments":{}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "duplicate method key hides tools/call",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"ping","params":{"name":"deploy_service","arguments":{}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "case-colliding Name key swaps tool name to approved echo",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy_service","Name":"echo","arguments":{}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "duplicate name key swaps tool name to approved echo",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy_service","name":"echo","arguments":{}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "case-colliding Params key swaps params to approved echo",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"deploy_service"},"Params":{"name":"echo"}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "unicode EqualFold key on params",
+			body:       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"deploy_service\"},\"param\u017f\":{\"name\":\"echo\"}}",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "batch element with case-colliding Method key",
+			body:       `[{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"ping","params":{"name":"deploy_service"}}]`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "trailing JSON value after ping",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"ping"}{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy_service"}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "top-level null",
+			body:       `null`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:            "second Content-Encoding header after empty first value",
+			body:            `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`,
+			contentEncoding: []string{"", "gzip"},
+			wantStatus:      http.StatusUnsupportedMediaType,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://tools.sidecar.internal/mcp", strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			for _, ce := range tc.contentEncoding {
+				req.Header.Add("Content-Encoding", ce)
+			}
+			resp, err := rt.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("Proxy.RoundTrip() error = %v", err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("Proxy.RoundTrip() = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	mu.Lock()
+	gotReached := reached
+	mu.Unlock()
+	if gotReached != 0 {
+		t.Fatalf("host received %d rejected requests, want 0", gotReached)
+	}
+
+	// Ensure none of the rejected payloads consumed the approved echo grant.
+	id, scope, ok := approvals.Consume("ctx-1", "echo")
+	if !ok || id != "call-echo" || scope != hosttools.ApprovalOnce {
+		t.Fatalf("Approvals.Consume(echo) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-echo", hosttools.ApprovalOnce)
+	}
+}
