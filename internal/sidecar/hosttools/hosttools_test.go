@@ -71,7 +71,7 @@ func dial(t *testing.T, ep hosttools.Endpoint) *hosttools.Client {
 // test, with timeouts.
 func hooks(t *testing.T, ep hosttools.Endpoint, timeouts hosttools.HookTimeouts) *hosttools.Hooks {
 	t.Helper()
-	h := hosttools.NewHooks(dial(t, ep), timeouts, slog.New(slog.DiscardHandler))
+	h := hosttools.NewHooks(dial(t, ep), timeouts, slog.New(slog.DiscardHandler), nil)
 	t.Cleanup(func() { h.Close(context.Background()) })
 	return h
 }
@@ -330,7 +330,7 @@ func TestCallStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 func TestToolDoneSendsAfterToolInOrder(t *testing.T) {
 	t.Parallel()
 	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, Stream: true})
-	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler))
+	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	for _, id := range []string{"t1", "t2", "t3"} {
 		h.ToolDone(t.Context(), a2aserve.ToolResult{ID: id, Kind: "execute", Title: "go test", Status: "completed", Output: "ok " + id, ContextID: "c1", TaskID: "k1"})
 	}
@@ -358,7 +358,7 @@ func TestToolDoneSendsAfterToolInOrder(t *testing.T) {
 func TestToolDoneWithoutTheHookSendsNothing(t *testing.T) {
 	t.Parallel()
 	host := refhost.NewTools(refhost.ToolsConfig{Hooks: hosttools.HookSupport{BeforeTool: true}})
-	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler))
+	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Status: "completed"})
 	h.Close(t.Context())
 	if got := host.Records(hosttools.MethodAfterTool); len(got) != 0 {
@@ -554,7 +554,7 @@ func TestClientSendsTheSidecarOrigin(t *testing.T) {
 func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
 	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
-	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler))
+	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	host.ForgetSessions()
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Status: "completed"})
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t2", Status: "completed"})
@@ -646,5 +646,130 @@ func TestEndpointWithTokenAuthenticatesClientAndProxy(t *testing.T) {
 
 	if _, err := base.WithToken("bad\r\ntoken"); err == nil {
 		t.Fatalf("Endpoint.WithToken(invalid) error = nil, want an error")
+	}
+}
+
+func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
+	t.Parallel()
+	var decision string
+	host := refhost.NewTools(refhost.ToolsConfig{
+		Hooks: allHooks,
+		Decide: func(hosttools.BeforeToolParams) hosttools.BeforeToolResult {
+			return hosttools.BeforeToolResult{Decision: decision}
+		},
+	})
+	ep := serve(t, host)
+	approvals := hosttools.NewApprovals("host")
+	h := hosttools.NewHooks(dial(t, ep), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), approvals)
+	t.Cleanup(func() { h.Close(context.Background()) })
+
+	proxy := ep.ProxyWithApprovals(approvals)
+	rt := proxy.For("ctx-1", func() string { return "task-1" })
+
+	post := func(body string, extra map[string]string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://tools.sidecar.internal/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range extra {
+			req.Header.Set(k, v)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("Proxy.RoundTrip() error = %v", err)
+		}
+		t.Cleanup(func() {
+			if err := resp.Body.Close(); err != nil {
+				t.Errorf("resp.Body.Close() error = %v", err)
+			}
+		})
+		return resp
+	}
+
+	initResp := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent","version":"1"}}}`, nil)
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200", initResp.StatusCode)
+	}
+	sid := map[string]string{"Mcp-Session-Id": initResp.Header.Get("Mcp-Session-Id")}
+
+	listResp := post(`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, sid)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("tools/list status = %d, want 200", listResp.StatusCode)
+	}
+
+	callBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}`
+
+	if resp := post(callBody, map[string]string{"Mcp-Session-Id": sid["Mcp-Session-Id"], hosttools.HeaderCall: "forged"}); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unapproved tools/call status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(`[`+callBody+`]`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("batched tools/call status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(callBody, map[string]string{"Mcp-Session-Id": sid["Mcp-Session-Id"], "Content-Encoding": "gzip"}); resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("gzip tools/call status = %d, want 415", resp.StatusCode)
+	}
+	big := `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"text":"` + strings.Repeat("a", hosttools.MaxMessage) + `"}}}`
+	if resp := post(big, sid); resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized tools/call status = %d, want 413", resp.StatusCode)
+	}
+	if got := len(host.Records("tools/call")); got != 0 {
+		t.Fatalf("host got %d unapproved tools/call, want 0", got)
+	}
+
+	decision = hosttools.DecisionAllow
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-allow", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow) = %v, %v, want ok and no error", ok, err)
+	}
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("approved tools/call status = %d, want 200", resp.StatusCode)
+	}
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed once tools/call status = %d, want 403", resp.StatusCode)
+	}
+
+	decision = hosttools.DecisionAsk
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-once", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+		t.Fatalf("Hooks.Decide(ask) = %v, %v, want false and no error", ok, err)
+	}
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unresolved ask tools/call status = %d, want 403", resp.StatusCode)
+	}
+	approvals.ResolveAsk("ctx-1", "call-ask-once", true, false)
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("resolved ask once tools/call status = %d, want 200", resp.StatusCode)
+	}
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("replayed resolved ask once tools/call status = %d, want 403", resp.StatusCode)
+	}
+
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-reject", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+		t.Fatalf("Hooks.Decide(ask reject) = %v, %v, want false and no error", ok, err)
+	}
+	approvals.ResolveAsk("ctx-1", "call-ask-reject", false, false)
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("rejected ask tools/call status = %d, want 403", resp.StatusCode)
+	}
+
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-always", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+		t.Fatalf("Hooks.Decide(ask always) = %v, %v, want false and no error", ok, err)
+	}
+	approvals.ResolveAsk("ctx-1", "call-ask-always", true, true)
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("first always tools/call status = %d, want 200", resp.StatusCode)
+	}
+	approvals.ClearTurn("ctx-1")
+	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("second always tools/call after ClearTurn status = %d, want 200", resp.StatusCode)
+	}
+
+	var gotCallIDs []string
+	for _, r := range host.Records("tools/call") {
+		gotCallIDs = append(gotCallIDs, r.Call)
+	}
+	wantCallIDs := []string{"call-allow", "call-ask-once", "call-ask-always", "call-ask-always"}
+	if diff := cmp.Diff(wantCallIDs, gotCallIDs); diff != "" {
+		t.Fatalf("%s on forwarded tools/call wrong result (-want +got) diff = %s", hosttools.HeaderCall, diff)
 	}
 }

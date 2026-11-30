@@ -33,7 +33,9 @@ Accept `hooks/*` only with `A2A-Sidecar-Origin: a2a-serve-sidecar`, and answer t
 
 Requests from the agent carry the A2A context of its process in `A2A-Sidecar-Context`, and the task of the turn in progress in `A2A-Sidecar-Task`. Use them to run a tool call for the right caller, such as the session that sent the task. `A2A-Sidecar-Task` is missing between turns. Both are missing for the process that `a2a-serve-sidecar` starts to check that the agent starts.
 
-With `--sandbox local`, the agent sends `A2A-Sidecar-Context` itself, from the headers of the MCP server `host`, and sends no `A2A-Sidecar-Task`. Since the agent can send any header there, trust it only as much as the agent.
+When the host advertises `beforeTool`, `a2a-serve-sidecar` allows a sandboxed `tools/call` through only for a call approved by `hooks/beforeTool` or by the caller, answers unapproved calls with 403, and sends the approved call's ID in `A2A-Sidecar-Call`. A one-time approval (`allow` or `once`) covers one `tools/call`; a session approval (`always`) reuses the first approved call's ID for later calls to that tool in the same context.
+
+With `--sandbox local`, the agent connects to the endpoint itself, sends `A2A-Sidecar-Context` from the headers of the MCP server `host`, and sends no `A2A-Sidecar-Task` or `A2A-Sidecar-Call`. Since the agent can send any header there, trust it only as much as the agent.
 
 ## a2a-serve-sidecar's session
 

@@ -102,10 +102,11 @@ type AfterCall struct {
 // an [a2aserve.ToolDecider], and sends hooks/afterTool for each tool call
 // that ends, in order.
 type Hooks struct {
-	c        *Client
-	support  HookSupport
-	timeouts HookTimeouts
-	log      *slog.Logger
+	c         *Client
+	support   HookSupport
+	timeouts  HookTimeouts
+	log       *slog.Logger
+	approvals *Approvals
 
 	queue   chan AfterToolParams
 	stop    context.CancelFunc
@@ -114,11 +115,12 @@ type Hooks struct {
 	closed  bool
 }
 
-// NewHooks returns the hooks of c that the host advertised. Close stops
-// them.
-func NewHooks(c *Client, timeouts HookTimeouts, log *slog.Logger) *Hooks {
+// NewHooks returns the hooks of c that the host advertised. When approvals is
+// non-nil, Decide records approved and pending host tool calls in it so
+// [Proxy] can gate tools/call requests. Close stops the hooks.
+func NewHooks(c *Client, timeouts HookTimeouts, log *slog.Logger, approvals *Approvals) *Hooks {
 	ctx, stop := context.WithCancel(context.Background())
-	h := &Hooks{c: c, support: c.Hooks(), timeouts: timeouts, log: log, queue: make(chan AfterToolParams, afterToolQueue), stop: stop, stopped: make(chan struct{})}
+	h := &Hooks{c: c, support: c.Hooks(), timeouts: timeouts, log: log, approvals: approvals, queue: make(chan AfterToolParams, afterToolQueue), stop: stop, stopped: make(chan struct{})}
 	go h.sendAfterTool(ctx)
 	return h
 }
@@ -155,9 +157,20 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	h.log.Info("the host's beforeTool hook decided", "context", call.ContextID, "task", call.TaskID, "call", call.ID, "kind", call.Kind, "decision", res.Decision, "message", msg)
 	switch res.Decision {
 	case DecisionAllow:
+		if call.MCP {
+			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
+				h.approvals.AllowOnce(call.ContextID, toolName, call.ID)
+			}
+		}
 		return a2aserve.ToolDecision{Allow: true, Rule: MethodBeforeTool}, true, nil
 	case DecisionDeny:
 		return a2aserve.ToolDecision{Allow: false, Rule: MethodBeforeTool}, true, nil
+	case DecisionAsk:
+		if call.MCP {
+			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
+				h.approvals.Ask(call.ContextID, toolName, call.ID)
+			}
+		}
 	}
 	return a2aserve.ToolDecision{}, false, nil
 }
