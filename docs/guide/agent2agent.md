@@ -15,6 +15,7 @@ To let the agent call every agent on the private network without adding each one
 
 - Each prompt tells the agent which agents it can call, with the description and skills from each agent's card. See [Cards of other agents](#cards-of-other-agents).
 - With `a2a send --async`, the agent moves on, and the result arrives later in the same conversation. If the result doesn't come, the agent gets a message that says so. See [limits](../reference/limits.md#agent-calls).
+- While the agent waits for a called agent, the progress messages of that agent show in your task's progress, prefixed with its name, such as `[coder] Running the tests`.
 - When you cancel a task, the server cancels the tasks that the agent started on other agents for it.
 - When the called agent asks for approval, the question comes to you in your chat, and your answer goes back to it. If no chat can take the question, it arrives in your conversation as a new task in `input-required`. Answer it with `a2a send --task-id`.
 - A chain of calls has a hop limit, so agents can't call each other in a loop. See [limits](../reference/limits.md#agent-calls).
