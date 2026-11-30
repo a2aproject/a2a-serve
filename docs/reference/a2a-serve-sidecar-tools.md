@@ -104,7 +104,7 @@ The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` 
 }}
 ```
 
-`output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with `202 Accepted`. `a2a-serve-sidecar` sends the notifications in order, one at a time, and drops them when too many wait.
+`call.mcp` is `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, and is omitted for other calls. `output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with `202 Accepted`. `a2a-serve-sidecar` sends the notifications in order, one at a time, and drops them when too many wait.
 
 ## Check an endpoint
 

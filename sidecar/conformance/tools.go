@@ -171,11 +171,17 @@ func testBeforeToolInvalid(t *testing.T, c *hosttools.Client) {
 }
 
 func testAfterTool(t *testing.T, c *hosttools.Client) {
-	p := hosttools.AfterToolParams{Context: "conformance", Task: "task-1", Call: hosttools.AfterCall{ID: "call-1", Kind: "execute", Title: "go test ./...", Status: "completed", Output: "ok"}}
-	ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.AfterTool)
-	defer cancel()
-	if err := c.Notify(ctx, hosttools.MethodAfterTool, p); err != nil {
-		t.Fatalf("hooks/afterTool within %s: %v", hosttools.DefaultHookTimeouts.AfterTool, err)
+	calls := []hosttools.AfterToolParams{
+		{Context: "conformance", Task: "task-1", Call: hosttools.AfterCall{ID: "call-1", Kind: "execute", Title: "go test ./...", Status: "completed", Output: "ok"}},
+		{Context: "conformance", Task: "task-1", Call: hosttools.AfterCall{ID: "call-2", Kind: "other", Title: "host_echo", MCP: "host.echo", Status: "completed", Output: "hi"}},
+	}
+	for _, p := range calls {
+		ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.AfterTool)
+		err := c.Notify(ctx, hosttools.MethodAfterTool, p)
+		cancel()
+		if err != nil {
+			t.Fatalf("hooks/afterTool for %s within %s: %v", p.Call.Title, hosttools.DefaultHookTimeouts.AfterTool, err)
+		}
 	}
 }
 
