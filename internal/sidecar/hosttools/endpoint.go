@@ -129,8 +129,9 @@ type Proxy struct {
 func (e Endpoint) Proxy() *Proxy { return e.ProxyWithApprovals(nil) }
 
 // ProxyWithApprovals returns a [Proxy] that gates tools/call requests against
-// approvals and stamps the approved call ID in [HeaderCall]. When approvals is
-// nil, tools/call requests are forwarded without gating.
+// approvals and stamps the approved call ID in [HeaderCall] and its scope in
+// [HeaderApproval]. When approvals is nil, tools/call requests are forwarded
+// without gating.
 func (e Endpoint) ProxyWithApprovals(approvals *Approvals) *Proxy {
 	return &Proxy{ep: e, transport: e.Transport(), approvals: approvals}
 }
@@ -146,7 +147,8 @@ func (e Endpoint) ProxyWithApprovals(approvals *Approvals) *Proxy {
 // can tell the agent from a2a-serve-sidecar, and sets HeaderContext and
 // HeaderTask to the process's context and task when it has them. When the
 // proxy has an [Approvals] tracker, tools/call POSTs are allowed only for
-// approved calls and carry their call ID in [HeaderCall].
+// approved calls and carry their call ID in [HeaderCall] and scope in
+// [HeaderApproval].
 func (p *Proxy) For(contextID string, task func() string) http.RoundTripper {
 	e := p.ep
 	path := e.url.EscapedPath()
@@ -217,12 +219,15 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 		if toolName == "" {
 			return refusal(r, http.StatusForbidden, "tools/call needs a tool name")
 		}
-		callID, ok := p.approvals.Consume(contextID, toolName)
+		callID, approval, ok := p.approvals.Consume(contextID, toolName)
 		if !ok {
 			return refusal(r, http.StatusForbidden, "tool call is not approved")
 		}
 		if callID != "" && httpguts.ValidHeaderFieldValue(callID) {
 			r.Header.Set(HeaderCall, callID)
+		}
+		if approval != "" && httpguts.ValidHeaderFieldValue(approval) {
+			r.Header.Set(HeaderApproval, approval)
 		}
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))

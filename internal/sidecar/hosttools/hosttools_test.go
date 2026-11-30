@@ -703,7 +703,11 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 
 	callBody := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}`
 
-	if resp := post(callBody, map[string]string{"Mcp-Session-Id": sid["Mcp-Session-Id"], hosttools.HeaderCall: "forged"}); resp.StatusCode != http.StatusForbidden {
+	if resp := post(callBody, map[string]string{
+		"Mcp-Session-Id":         sid["Mcp-Session-Id"],
+		hosttools.HeaderCall:     "forged",
+		hosttools.HeaderApproval: hosttools.ApprovalAlways,
+	}); resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("unapproved tools/call status = %d, want 403", resp.StatusCode)
 	}
 	if resp := post(`[`+callBody+`]`, sid); resp.StatusCode != http.StatusForbidden {
@@ -724,7 +728,10 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-allow", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || !ok {
 		t.Fatalf("Hooks.Decide(allow) = %v, %v, want ok and no error", ok, err)
 	}
-	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
+	if resp := post(callBody, map[string]string{
+		"Mcp-Session-Id":         sid["Mcp-Session-Id"],
+		hosttools.HeaderApproval: hosttools.ApprovalAlways,
+	}); resp.StatusCode != http.StatusOK {
 		t.Fatalf("approved tools/call status = %d, want 200", resp.StatusCode)
 	}
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
@@ -766,12 +773,24 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 		t.Fatalf("second always tools/call after ClearTurn status = %d, want 200", resp.StatusCode)
 	}
 
-	var gotCallIDs []string
-	for _, r := range host.Records("tools/call") {
-		gotCallIDs = append(gotCallIDs, r.Call)
+	type callApproval struct {
+		Call     string
+		Approval string
 	}
-	wantCallIDs := []string{"call-allow", "call-ask-once", "call-ask-always", "call-ask-always"}
-	if diff := cmp.Diff(wantCallIDs, gotCallIDs); diff != "" {
-		t.Fatalf("%s on forwarded tools/call wrong result (-want +got) diff = %s", hosttools.HeaderCall, diff)
+	var gotCalls []callApproval
+	for _, r := range host.Records("tools/call") {
+		gotCalls = append(gotCalls, callApproval{Call: r.Call, Approval: r.Approval})
+	}
+	wantCalls := []callApproval{
+		{Call: "call-allow", Approval: hosttools.ApprovalOnce},
+		{Call: "call-ask-once", Approval: hosttools.ApprovalOnce},
+		{Call: "call-ask-always", Approval: hosttools.ApprovalAlways},
+		{Call: "call-ask-always", Approval: hosttools.ApprovalAlways},
+	}
+	if diff := cmp.Diff(wantCalls, gotCalls); diff != "" {
+		t.Fatalf("%s/%s on forwarded tools/call wrong result (-want +got) diff = %s", hosttools.HeaderCall, hosttools.HeaderApproval, diff)
+	}
+	if listRecords := host.Records("tools/list"); len(listRecords) != 1 || listRecords[0].Call != "" || listRecords[0].Approval != "" {
+		t.Fatalf("tools/list headers = %+v, want empty Call and Approval", listRecords)
 	}
 }

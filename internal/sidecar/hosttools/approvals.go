@@ -47,7 +47,8 @@ func newContextApprovals() *contextApprovals {
 
 // Approvals tracks approved host MCP tool calls per A2A context so that
 // [Proxy] lets tools/call through only for calls approved by hooks/beforeTool
-// or by the caller, and attaches their call ID in [HeaderCall].
+// or by the caller, and attaches their call ID in [HeaderCall] and scope in
+// [HeaderApproval].
 type Approvals struct {
 	prefix string
 
@@ -171,18 +172,19 @@ func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 	e.once[toolName] = append(q, callID)
 }
 
-// Consume claims an approval for toolName in contextID and returns its call ID.
-// Single-use approvals are removed on consumption; session-wide "always"
-// approvals remain active and return their original approving call ID.
-func (a *Approvals) Consume(contextID, toolName string) (string, bool) {
+// Consume claims an approval for toolName in contextID and returns its call ID
+// and scope ([ApprovalOnce] or [ApprovalAlways]). Single-use approvals are
+// removed on consumption; session-wide "always" approvals remain active and
+// return their original approving call ID.
+func (a *Approvals) Consume(contextID, toolName string) (callID, scope string, ok bool) {
 	if a == nil || toolName == "" {
-		return "", false
+		return "", "", false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e := a.contexts[contextID]
 	if e == nil {
-		return "", false
+		return "", "", false
 	}
 	if q := e.once[toolName]; len(q) > 0 {
 		id := q[0]
@@ -191,12 +193,12 @@ func (a *Approvals) Consume(contextID, toolName string) (string, bool) {
 		} else {
 			e.once[toolName] = q[1:]
 		}
-		return id, true
+		return id, ApprovalOnce, true
 	}
 	if id, ok := e.always[toolName]; ok {
-		return id, true
+		return id, ApprovalAlways, true
 	}
-	return "", false
+	return "", "", false
 }
 
 // ClearTurn forgets unused single-use and pending approvals for contextID once
