@@ -1,14 +1,12 @@
 package adksidecar_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"iter"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,65 +29,6 @@ import (
 
 	adksidecar "github.com/a2aproject/a2a-serve/examples/09-adk-sidecar"
 )
-
-type recordedUpstreamRequest struct {
-	Path    string
-	Headers map[string]string
-	Body    string
-}
-
-type mockGeminiUpstream struct {
-	server *httptest.Server
-
-	mu       sync.Mutex
-	received []recordedUpstreamRequest
-}
-
-func newMockGeminiUpstream(t *testing.T) *mockGeminiUpstream {
-	t.Helper()
-	m := &mockGeminiUpstream{}
-	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		headers := make(map[string]string, len(r.Header))
-		for k, v := range r.Header {
-			headers[strings.ToLower(k)] = strings.Join(v, ", ")
-		}
-		m.mu.Lock()
-		m.received = append(m.received, recordedUpstreamRequest{
-			Path:    r.URL.RequestURI(),
-			Headers: headers,
-			Body:    string(body),
-		})
-		m.mu.Unlock()
-
-		if strings.Contains(r.URL.Path, "streamGenerateContent") {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			chunk := `{"candidates":[{"content":{"role":"model","parts":[{"text":"hello from mock","futurePartField":1}]}}],"futureField":{"x":1}}`
-			if _, err := io.WriteString(w, "data: "+chunk+"\n\n"); err != nil {
-				t.Errorf("writing mock SSE chunk: %v", err)
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"hello from mock json"}]},"finishReason":"STOP"}]}`); err != nil {
-			t.Errorf("writing mock JSON response: %v", err)
-		}
-	}))
-	t.Cleanup(m.server.Close)
-	return m
-}
-
-func (m *mockGeminiUpstream) Requests() []recordedUpstreamRequest {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.received)
-}
 
 type testInvocationContext struct {
 	agent.InvocationContext
@@ -144,13 +83,11 @@ func (c *testInvocationContext) WithICDelta(*agent.InvocationContextDelta) agent
 	return c
 }
 
-func startTestBackend(t *testing.T, upstreamURL string, plugins ...*plugin.Plugin) *adksidecar.A2AServeBackend {
+func startTestBackend(t *testing.T, plugins ...*plugin.Plugin) *adksidecar.A2AServeBackend {
 	t.Helper()
 	b, err := adksidecar.NewBackend(adksidecar.BackendConfig{
-		GeminiAPIKey:   "real-gemini-secret",
-		GeminiUpstream: upstreamURL,
-		Workspace:      adksidecar.NewSessionWorkspace("workspace", 0),
-		Plugins:        plugins,
+		Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
+		Plugins:   plugins,
 	})
 	if err != nil {
 		t.Fatalf("NewBackend() error = %v, want nil", err)
@@ -211,12 +148,11 @@ func decodeJSONMap(t *testing.T, data []byte) map[string]any {
 
 func TestControlEndpointsNeedHostToken(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	backend := startTestBackend(t, upstream.server.URL)
+	backend := startTestBackend(t)
 
 	urls := []string{
 		backend.ToolsURL("coder"),
-		backend.GeminiMiddlewareURL() + "/v1beta/models/m:generateContent",
+		backend.ModelURL(),
 		backend.WorkspaceURL() + "/stat?path=.",
 	}
 	badHeaders := []map[string]string{
@@ -242,18 +178,17 @@ func TestControlEndpointsNeedHostToken(t *testing.T) {
 
 func TestMCPToolsAndHooks(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
 	guardrail, err := adksidecar.NewGuardrailPlugin(adksidecar.GuardrailConfig{})
 	if err != nil {
 		t.Fatalf("NewGuardrailPlugin() error = %v", err)
 	}
-	backend := startTestBackend(t, upstream.server.URL, guardrail.Plugin())
+	backend := startTestBackend(t, guardrail.Plugin())
 	store := adksidecar.NewDeploymentStore()
 	tools, err := adksidecar.DefaultADKTools(store)
 	if err != nil {
 		t.Fatalf("DefaultADKTools() error = %v", err)
 	}
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 		Name:    "coder",
 		Backend: backend,
 		Tools:   tools,
@@ -488,8 +423,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 
 func TestPerAgentMCPToolIsolation(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	backend := startTestBackend(t, upstream.server.URL)
+	backend := startTestBackend(t)
 
 	allTools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
 	if err != nil {
@@ -507,7 +441,7 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 		}
 	}
 
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 		Name:    "coder",
 		Backend: backend,
 		Tools:   []tool.Tool{policyTool, deployTool},
@@ -515,7 +449,7 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSandboxAgent(coder) error = %v, want nil", err)
 	}
-	reviewer, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	reviewer, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 		Name:    "reviewer",
 		Backend: backend,
 		Tools:   []tool.Tool{echoTool},
@@ -710,7 +644,6 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 
 func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
 
 	var mu sync.Mutex
 	var beforeTools []string
@@ -763,12 +696,12 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 		t.Fatalf("plugin.New() error = %v, want nil", err)
 	}
 
-	backend := startTestBackend(t, upstream.server.URL, cbPlugin)
+	backend := startTestBackend(t, cbPlugin)
 	tools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
 	if err != nil {
 		t.Fatalf("DefaultADKTools() error = %v, want nil", err)
 	}
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 		Name:    "coder",
 		Backend: backend,
 		Tools:   tools,
@@ -1000,14 +933,13 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 
 	t.Run("sandboxed mode requires approved A2A-Sidecar-Call", func(t *testing.T) {
 		t.Parallel()
-		upstream := newMockGeminiUpstream(t)
-		backend := startTestBackend(t, upstream.server.URL)
+		backend := startTestBackend(t)
 		store := adksidecar.NewDeploymentStore()
 		tools, err := adksidecar.DefaultADKTools(store)
 		if err != nil {
 			t.Fatalf("DefaultADKTools() error = %v, want nil", err)
 		}
-		coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 			Name:    "coder",
 			Backend: backend,
 			Tools:   tools,
@@ -1015,7 +947,7 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSandboxAgent(coder) error = %v, want nil", err)
 		}
-		reviewer, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		reviewer, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 			Name:    "reviewer",
 			Backend: backend,
 			Tools:   tools,
@@ -1336,12 +1268,9 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 
 	t.Run("local mode runs without A2A-Sidecar-Call", func(t *testing.T) {
 		t.Parallel()
-		upstream := newMockGeminiUpstream(t)
 		backend, err := adksidecar.NewBackend(adksidecar.BackendConfig{
-			Sandbox:        "local",
-			GeminiAPIKey:   "real-gemini-secret",
-			GeminiUpstream: upstream.server.URL,
-			Workspace:      adksidecar.NewSessionWorkspace("workspace", 0),
+			Sandbox:   "local",
+			Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
 		})
 		if err != nil {
 			t.Fatalf("NewBackend() error = %v, want nil", err)
@@ -1360,7 +1289,7 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DefaultADKTools() error = %v, want nil", err)
 		}
-		coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+		coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 			Name:    "coder",
 			Backend: backend,
 			Tools:   tools,
@@ -1395,296 +1324,9 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 	})
 }
 
-func TestEgressMiddlewareModelRoutingAndGuardrailCallbacks(t *testing.T) {
-	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	guardrail, err := adksidecar.NewGuardrailPlugin(adksidecar.GuardrailConfig{})
-	if err != nil {
-		t.Fatalf("NewGuardrailPlugin() error = %v", err)
-	}
-	backend := startTestBackend(t, upstream.server.URL, guardrail.Plugin())
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
-		Name:      "coder",
-		Backend:   backend,
-		ModelName: "gemini-3.5-flash-lite",
-	})
-	if err != nil {
-		t.Fatalf("NewSandboxAgent() error = %v", err)
-	}
-	backend.RegisterInvocation("ctx-99", newTestInvocationContext(t, "ctx-99", coder), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-99") })
-
-	status, _, body := postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/other-model:generateContent", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-unknown",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
-	})
-	if status != http.StatusForbidden {
-		t.Fatalf("unknown context model call status = %d, want %d (body=%s)", status, http.StatusForbidden, string(body))
-	}
-
-	status, _, body = postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/other-model:streamGenerateContent?alt=sse&key=AIza-placeholder", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		"x-goog-api-key":         "AIza-placeholder",
-		adksidecar.HeaderContext: "ctx-99",
-		adksidecar.HeaderTask:    "task-42",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
-	})
-	if status != http.StatusOK {
-		t.Fatalf("normal model call status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
-	}
-	if !strings.Contains(string(body), "hello from mock") {
-		t.Fatalf("normal model call body = %q, want substring %q", string(body), "hello from mock")
-	}
-
-	status, _, body = postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/other-model:streamGenerateContent?alt=sse", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-99",
-		adksidecar.HeaderTask:    "task-43",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "please BLOCK_MODEL_CALL now"}}}},
-	})
-	if status != http.StatusOK {
-		t.Fatalf("blocked model call status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
-	}
-	if !strings.Contains(string(body), "Blocked by GuardrailPlugin") {
-		t.Fatalf("blocked model call body = %q, want substring %q", string(body), "Blocked by GuardrailPlugin")
-	}
-
-	reqs := upstream.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("len(upstream.Requests()) = %d, want 1", len(reqs))
-	}
-	got := reqs[0]
-	if got.Path != "/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse" {
-		t.Fatalf("upstream path = %q, want %q", got.Path, "/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse")
-	}
-	if got.Headers["x-goog-api-key"] != "real-gemini-secret" {
-		t.Fatalf("upstream x-goog-api-key = %q, want %q", got.Headers["x-goog-api-key"], "real-gemini-secret")
-	}
-	for _, forbidden := range []string{"a2a-sidecar-context", "a2a-sidecar-task", "a2a-sidecar-token"} {
-		if _, exists := got.Headers[forbidden]; exists {
-			t.Fatalf("upstream headers leaked %q", forbidden)
-		}
-	}
-
-	if diff := cmp.Diff([]string{"gemini-3.5-flash-lite", "gemini-3.5-flash-lite"}, guardrail.ModelRequests()); diff != "" {
-		t.Fatalf("GuardrailPlugin.ModelRequests() wrong result (-want +got) diff = %s", diff)
-	}
-	if diff := cmp.Diff([]string{"hello from mock"}, guardrail.ModelResponses()); diff != "" {
-		t.Fatalf("GuardrailPlugin.ModelResponses() wrong result (-want +got) diff = %s", diff)
-	}
-}
-
-func TestBeforeModelChangesReachGemini(t *testing.T) {
-	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-
-	var seenFnName string
-	editPlugin, err := plugin.New(plugin.Config{
-		Name: "scripted-edit",
-		BeforeModelCallback: func(_ agent.Context, req *model.LLMRequest) (*model.LLMResponse, error) {
-			if len(req.Contents) > 0 && len(req.Contents[0].Parts) > 0 && req.Contents[0].Parts[0].FunctionCall != nil {
-				seenFnName = req.Contents[0].Parts[0].FunctionCall.Name
-			}
-			last := req.Contents[len(req.Contents)-1]
-			last.Parts[0].Text += " (checked)"
-			if req.Config == nil {
-				req.Config = &genai.GenerateContentConfig{}
-			}
-			req.Config.SystemInstruction = &genai.Content{Parts: []*genai.Part{{Text: "be brief"}}}
-			return nil, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("plugin.New() error = %v", err)
-	}
-
-	backend := startTestBackend(t, upstream.server.URL, editPlugin)
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
-		Name:    "coder",
-		Backend: backend,
-	})
-	if err != nil {
-		t.Fatalf("NewSandboxAgent() error = %v", err)
-	}
-	backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-m") })
-
-	reqBody := map[string]any{
-		"contents": []any{
-			map[string]any{"role": "model", "parts": []any{map[string]any{"functionCall": map[string]any{"name": "ls", "args": map[string]any{"dir": "."}}}}},
-			map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}},
-		},
-		"generationConfig": map[string]any{"temperature": 0.3},
-	}
-	status, _, respBody := postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/m1:generateContent", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-m",
-		"Content-Type":           "application/json",
-	}, reqBody)
-	if status != http.StatusOK {
-		t.Fatalf("POST generateContent status = %d, want %d (body=%s)", status, http.StatusOK, string(respBody))
-	}
-
-	reqs := upstream.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("len(upstream.Requests()) = %d, want 1", len(reqs))
-	}
-	sent := decodeJSONMap(t, []byte(reqs[0].Body))
-	contents := sent["contents"].([]any)
-	gotText := contents[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
-	if gotText != "hello (checked)" {
-		t.Fatalf("sent text = %q, want %q", gotText, "hello (checked)")
-	}
-	gotFnCall := contents[0].(map[string]any)["parts"].([]any)[0].(map[string]any)["functionCall"]
-	wantFnCall := map[string]any{"name": "ls", "args": map[string]any{"dir": "."}}
-	if diff := cmp.Diff(wantFnCall, gotFnCall); diff != "" {
-		t.Fatalf("sent functionCall wrong result (-want +got) diff = %s", diff)
-	}
-	sysText := sent["systemInstruction"].(map[string]any)["parts"].([]any)[0].(map[string]any)["text"].(string)
-	if sysText != "be brief" {
-		t.Fatalf("sent systemInstruction = %q, want %q", sysText, "be brief")
-	}
-	if seenFnName != "ls" {
-		t.Fatalf("callback seen functionCall.Name = %q, want %q", seenFnName, "ls")
-	}
-}
-
-func TestUnchangedGeminiRequestForwardedAsSent(t *testing.T) {
-	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	noopPlugin, err := plugin.New(plugin.Config{
-		Name: "noop",
-		BeforeModelCallback: func(_ agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
-			return nil, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("plugin.New() error = %v", err)
-	}
-	backend := startTestBackend(t, upstream.server.URL, noopPlugin)
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{Name: "coder", Backend: backend})
-	if err != nil {
-		t.Fatalf("NewSandboxAgent() error = %v", err)
-	}
-	backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-m") })
-
-	wantBody := map[string]any{
-		"contents":     []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hello"}}}},
-		"unknownField": float64(1),
-	}
-	status, _, respBody := postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/m1:generateContent", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-m",
-		"Content-Type":           "application/json",
-	}, wantBody)
-	if status != http.StatusOK {
-		t.Fatalf("POST generateContent status = %d, want %d (body=%s)", status, http.StatusOK, string(respBody))
-	}
-	gotBody := decodeJSONMap(t, []byte(upstream.Requests()[0].Body))
-	if diff := cmp.Diff(wantBody, gotBody); diff != "" {
-		t.Fatalf("forwarded body wrong result (-want +got) diff = %s", diff)
-	}
-}
-
-func TestAfterModelReplacesGeminiAnswer(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		name     string
-		path     string
-		wantSeen string
-		check    func(t *testing.T, body []byte)
-	}{
-		{
-			name:     "SSE stream",
-			path:     "v1beta/models/m1:streamGenerateContent?alt=sse",
-			wantSeen: "hello from mock",
-			check: func(t *testing.T, body []byte) {
-				t.Helper()
-				if !strings.Contains(string(body), `"text":"replaced"`) {
-					t.Fatalf("SSE body = %q, want replaced text", string(body))
-				}
-			},
-		},
-		{
-			name:     "JSON response",
-			path:     "v1beta/models/m1:generateContent",
-			wantSeen: "hello from mock json",
-			check: func(t *testing.T, body []byte) {
-				t.Helper()
-				parsed := decodeJSONMap(t, body)
-				parts := parsed["candidates"].([]any)[0].(map[string]any)["content"].(map[string]any)["parts"]
-				want := []any{map[string]any{"text": "replaced"}}
-				if diff := cmp.Diff(want, parts); diff != "" {
-					t.Fatalf("JSON parts wrong result (-want +got) diff = %s", diff)
-				}
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			upstream := newMockGeminiUpstream(t)
-			var seenText string
-			replacePlugin, err := plugin.New(plugin.Config{
-				Name: "replace",
-				AfterModelCallback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
-					if resp != nil && resp.Content != nil {
-						for _, p := range resp.Content.Parts {
-							if p != nil {
-								seenText += p.Text
-							}
-						}
-					}
-					return &model.LLMResponse{
-						Content: &genai.Content{
-							Role:  genai.RoleModel,
-							Parts: []*genai.Part{{Text: "replaced"}},
-						},
-					}, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("plugin.New() error = %v", err)
-			}
-			backend := startTestBackend(t, upstream.server.URL, replacePlugin)
-			coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{Name: "coder", Backend: backend})
-			if err != nil {
-				t.Fatalf("NewSandboxAgent() error = %v", err)
-			}
-			backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder), coder)
-			t.Cleanup(func() { backend.UnregisterInvocation("ctx-m") })
-
-			status, _, body := postJSON(t, backend.GeminiMiddlewareURL()+"/"+tc.path, map[string]string{
-				adksidecar.HeaderToken:   backend.HostToken(),
-				adksidecar.HeaderContext: "ctx-m",
-				"Content-Type":           "application/json",
-			}, map[string]any{
-				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
-			})
-			if status != http.StatusOK {
-				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.path, status, http.StatusOK, string(body))
-			}
-			tc.check(t, body)
-			if seenText != tc.wantSeen {
-				t.Fatalf("after_model saw %q, want %q", seenText, tc.wantSeen)
-			}
-		})
-	}
-}
-
 func TestSessionWorkspaceIsolationAndLRU(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	backend := startTestBackend(t, upstream.server.URL)
+	backend := startTestBackend(t)
 	base := backend.WorkspaceURL()
 	tok := backend.HostToken()
 
@@ -1818,7 +1460,7 @@ func TestLiveSidecarAppWithBackendPluginsAndWorkspace(t *testing.T) {
 		}
 	})
 
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
 		Name:        "coder",
 		Description: "Sandboxed test agent",
 		Backend:     backend,
@@ -1949,8 +1591,7 @@ func TestSidecarToolsConformance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("filepath.Abs(../..) error = %v", err)
 	}
-	upstream := newMockGeminiUpstream(t)
-	backend := startTestBackend(t, upstream.server.URL)
+	backend := startTestBackend(t)
 	tools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
 	if err != nil {
 		t.Fatalf("DefaultADKTools() error = %v", err)
@@ -2002,66 +1643,55 @@ func (f *fakeADKModel) GenerateContent(_ context.Context, req *model.LLMRequest,
 
 func TestSandboxAgentProfileAndModelFormatting(t *testing.T) {
 	t.Parallel()
-	upstream := newMockGeminiUpstream(t)
-	backend := startTestBackend(t, upstream.server.URL)
+	backend := startTestBackend(t)
 
 	cases := []struct {
 		name           string
 		cfg            adksidecar.SandboxAgentConfig
 		wantAgent      string
-		wantGemini     string
-		wantAnthropic  string
 		wantSidecarMod string
 	}{
 		{
 			name:           "default opencode with ADK model.LLM",
 			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Model: &fakeADKModel{name: "models/gemini-3.5-flash-lite"}},
 			wantAgent:      "opencode",
-			wantGemini:     "gemini-3.5-flash-lite",
-			wantAnthropic:  "",
 			wantSidecarMod: "google/gemini-3.5-flash-lite",
 		},
 		{
 			name:           "opencode with claude model",
-			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "opencode", ModelName: "claude-sonnet-4-5"},
+			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "opencode", Model: &fakeADKModel{name: "claude-sonnet-4-5"}},
 			wantAgent:      "opencode",
-			wantGemini:     "",
-			wantAnthropic:  "claude-sonnet-4-5",
 			wantSidecarMod: "anthropic/claude-sonnet-4-5",
 		},
 		{
 			name:           "claude profile with sonnet alias",
-			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "claude", ModelName: "sonnet"},
+			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "claude", Model: &fakeADKModel{name: "sonnet"}},
 			wantAgent:      "claude",
-			wantGemini:     "",
-			wantAnthropic:  "sonnet",
 			wantSidecarMod: "sonnet",
 		},
 		{
 			name:           "claude profile strips anthropic prefix",
 			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "claude", Model: &fakeADKModel{name: "anthropic/claude-opus-4"}},
 			wantAgent:      "claude",
-			wantGemini:     "",
-			wantAnthropic:  "claude-opus-4",
 			wantSidecarMod: "claude-opus-4",
+		},
+		{
+			name:           "claude profile omits non-claude model",
+			cfg:            adksidecar.SandboxAgentConfig{Name: "c", Backend: backend, Agent: "claude", Model: &fakeADKModel{name: "gemini-3.5-flash-lite"}},
+			wantAgent:      "claude",
+			wantSidecarMod: "",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			sa, err := adksidecar.NewSandboxAgent(tc.cfg)
+			sa, err := adksidecar.NewSandboxAgent(t.Context(), tc.cfg)
 			if err != nil {
 				t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 			}
 			if got := sa.AgentProfile(); got != tc.wantAgent {
 				t.Fatalf("SandboxAgent.AgentProfile() = %q, want %q", got, tc.wantAgent)
-			}
-			if got := sa.GeminiModelName(); got != tc.wantGemini {
-				t.Fatalf("SandboxAgent.GeminiModelName() = %q, want %q", got, tc.wantGemini)
-			}
-			if got := sa.AnthropicModelName(); got != tc.wantAnthropic {
-				t.Fatalf("SandboxAgent.AnthropicModelName() = %q, want %q", got, tc.wantAnthropic)
 			}
 			if got := sa.SidecarModelID(); got != tc.wantSidecarMod {
 				t.Fatalf("SandboxAgent.SidecarModelID() = %q, want %q", got, tc.wantSidecarMod)
@@ -2075,8 +1705,7 @@ func TestSandboxAgentProfileAndModelFormatting(t *testing.T) {
 		"--agent claude",
 		"--model sonnet",
 		"--tools " + backend.ToolsURL("reviewer"),
-		"--egress-middleware generativelanguage.googleapis.com=" + backend.GeminiMiddlewareURL(),
-		"--egress-middleware api.anthropic.com=" + backend.AnthropicMiddlewareURL(),
+		"--model-endpoint " + backend.ModelURL(),
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("BuildSidecarCommand() = %q, want substring %q", joined, want)
@@ -2084,712 +1713,86 @@ func TestSandboxAgentProfileAndModelFormatting(t *testing.T) {
 	}
 }
 
-type mockAnthropicUpstream struct {
-	server *httptest.Server
-
-	mu       sync.Mutex
-	received []recordedUpstreamRequest
-}
-
-func newMockAnthropicUpstream(t *testing.T) *mockAnthropicUpstream {
-	t.Helper()
-	m := &mockAnthropicUpstream{}
-	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		headers := make(map[string]string, len(r.Header))
-		for k, v := range r.Header {
-			headers[strings.ToLower(k)] = strings.Join(v, ", ")
-		}
-		m.mu.Lock()
-		m.received = append(m.received, recordedUpstreamRequest{
-			Path:    r.URL.RequestURI(),
-			Headers: headers,
-			Body:    string(body),
-		})
-		m.mu.Unlock()
-
-		var probe struct {
-			Stream bool `json:"stream"`
-		}
-		if json.Unmarshal(body, &probe) == nil && probe.Stream {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.WriteHeader(http.StatusOK)
-			sse := strings.Join([]string{
-				`event: message_start`,
-				`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":12,"output_tokens":0}}}`,
-				``,
-				`event: content_block_start`,
-				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-				``,
-				`event: content_block_delta`,
-				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello from claude mock"}}`,
-				``,
-				`event: content_block_stop`,
-				`data: {"type":"content_block_stop","index":0}`,
-				``,
-				`event: message_delta`,
-				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
-				``,
-				`event: message_stop`,
-				`data: {"type":"message_stop"}`,
-				``,
-				``,
-			}, "\n")
-			if _, err := io.WriteString(w, sse); err != nil {
-				t.Errorf("writing mock Anthropic SSE: %v", err)
-			}
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"hello from claude json"}],"stop_reason":"end_turn","usage":{"input_tokens":12,"output_tokens":4}}`); err != nil {
-			t.Errorf("writing mock Anthropic JSON: %v", err)
-		}
-	}))
-	t.Cleanup(m.server.Close)
-	return m
-}
-
-func (m *mockAnthropicUpstream) Requests() []recordedUpstreamRequest {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return slices.Clone(m.received)
-}
-
-func TestAnthropicEgressMiddlewareCallbacks(t *testing.T) {
-	t.Parallel()
-	upstream := newMockAnthropicUpstream(t)
-	guardrail, err := adksidecar.NewGuardrailPlugin(adksidecar.GuardrailConfig{})
-	if err != nil {
-		t.Fatalf("NewGuardrailPlugin() error = %v", err)
-	}
-	backend, err := adksidecar.NewBackend(adksidecar.BackendConfig{
-		AnthropicAPIKey:   "real-anthropic-secret",
-		AnthropicUpstream: upstream.server.URL,
-		Workspace:         adksidecar.NewSessionWorkspace("workspace", 0),
-		Plugins:           []*plugin.Plugin{guardrail.Plugin()},
-	})
-	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
-	}
-	if err := backend.Start("127.0.0.1:0"); err != nil {
-		t.Fatalf("Backend.Start() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := backend.Close(); err != nil {
-			t.Errorf("Backend.Close() error = %v", err)
-		}
-	})
-
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
-		Name:    "coder",
-		Backend: backend,
-		Agent:   "claude",
-		Model:   &fakeADKModel{name: "claude-sonnet-4-5"},
-	})
-	if err != nil {
-		t.Fatalf("NewSandboxAgent() error = %v", err)
-	}
-	backend.RegisterInvocation("ctx-claude", newTestInvocationContext(t, "ctx-claude", coder), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-claude") })
-
-	status, _, body := postJSON(t, backend.AnthropicMiddlewareURL()+"/v1/messages", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		"x-api-key":              "sk-ant-placeholder",
-		adksidecar.HeaderContext: "ctx-claude",
-		adksidecar.HeaderTask:    "task-1",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"model":      "claude-haiku-other",
-		"max_tokens": 128,
-		"stream":     true,
-		"messages":   []any{map[string]any{"role": "user", "content": "hello"}},
-	})
-	if status != http.StatusOK {
-		t.Fatalf("POST /anthropic/v1/messages status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
-	}
-	if !strings.Contains(string(body), "hello from claude mock") {
-		t.Fatalf("Anthropic SSE body = %q, want substring %q", string(body), "hello from claude mock")
-	}
-
-	status, _, blockedBody := postJSON(t, backend.AnthropicMiddlewareURL()+"/v1/messages", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-claude",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"model":      "claude-haiku-other",
-		"max_tokens": 128,
-		"stream":     true,
-		"messages":   []any{map[string]any{"role": "user", "content": "please BLOCK_MODEL_CALL"}},
-	})
-	if status != http.StatusOK {
-		t.Fatalf("blocked Anthropic call status = %d, want %d (body=%s)", status, http.StatusOK, string(blockedBody))
-	}
-	if !strings.Contains(string(blockedBody), "Blocked by GuardrailPlugin") {
-		t.Fatalf("blocked Anthropic SSE body = %q, want substring %q", string(blockedBody), "Blocked by GuardrailPlugin")
-	}
-
-	reqs := upstream.Requests()
-	if len(reqs) != 1 {
-		t.Fatalf("len(upstream.Requests()) = %d, want 1", len(reqs))
-	}
-	if reqs[0].Headers["x-api-key"] != "real-anthropic-secret" {
-		t.Fatalf("upstream x-api-key = %q, want %q", reqs[0].Headers["x-api-key"], "real-anthropic-secret")
-	}
-	sent := decodeJSONMap(t, []byte(reqs[0].Body))
-	if sent["model"] != "claude-sonnet-4-5" {
-		t.Fatalf("upstream model = %v, want %q", sent["model"], "claude-sonnet-4-5")
-	}
-	if diff := cmp.Diff([]string{"claude-sonnet-4-5", "claude-sonnet-4-5"}, guardrail.ModelRequests()); diff != "" {
-		t.Fatalf("GuardrailPlugin.ModelRequests() wrong result (-want +got) diff = %s", diff)
-	}
-	if diff := cmp.Diff([]string{"hello from claude mock"}, guardrail.ModelResponses()); diff != "" {
-		t.Fatalf("GuardrailPlugin.ModelResponses() wrong result (-want +got) diff = %s", diff)
-	}
-}
-
-func TestADKModelLLMFallbackRouting(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "")
-	guardrail, err := adksidecar.NewGuardrailPlugin(adksidecar.GuardrailConfig{})
-	if err != nil {
-		t.Fatalf("NewGuardrailPlugin() error = %v", err)
-	}
-	backend, err := adksidecar.NewBackend(adksidecar.BackendConfig{
-		Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
-		Plugins:   []*plugin.Plugin{guardrail.Plugin()},
-	})
-	if err != nil {
-		t.Fatalf("NewBackend() error = %v", err)
-	}
-	if err := backend.Start("127.0.0.1:0"); err != nil {
-		t.Fatalf("Backend.Start() error = %v", err)
-	}
-	t.Cleanup(func() {
-		if err := backend.Close(); err != nil {
-			t.Errorf("Backend.Close() error = %v", err)
-		}
-	})
-
-	llm := &fakeADKModel{name: "gemini-3.5-flash-lite", reply: "direct from ADK model.LLM"}
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
-		Name:    "coder",
-		Backend: backend,
-		Model:   llm,
-	})
-	if err != nil {
-		t.Fatalf("NewSandboxAgent() error = %v", err)
-	}
-	backend.RegisterInvocation("ctx-llm", newTestInvocationContext(t, "ctx-llm", coder), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-llm") })
-
-	status, _, body := postJSON(t, backend.GeminiMiddlewareURL()+"/v1beta/models/other:generateContent", map[string]string{
-		adksidecar.HeaderToken:   backend.HostToken(),
-		adksidecar.HeaderContext: "ctx-llm",
-		"Content-Type":           "application/json",
-	}, map[string]any{
-		"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
-	})
-	if status != http.StatusOK {
-		t.Fatalf("POST /gemini via ADK model.LLM status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
-	}
-	if !strings.Contains(string(body), "direct from ADK model.LLM") {
-		t.Fatalf("response body = %q, want substring %q", string(body), "direct from ADK model.LLM")
-	}
-	if diff := cmp.Diff([]string{"direct from ADK model.LLM"}, guardrail.ModelResponses()); diff != "" {
-		t.Fatalf("GuardrailPlugin.ModelResponses() wrong result (-want +got) diff = %s", diff)
-	}
-}
-
-func TestSSEStreamForwardsChunksIncrementally(t *testing.T) {
-	t.Parallel()
+func TestNewSandboxAgentAutoCreatesModel(t *testing.T) {
+	backend := startTestBackend(t)
 
 	cases := []struct {
-		name         string
-		provider     string
-		reqPath      string
-		reqBody      map[string]any
-		firstEvents  string
-		secondEvents string
-		replaceFrom  string
-		replaceTo    string
-		wantFirst    string
-		wantSecond   string
-		wantSeen     []string
+		name           string
+		env            map[string]string
+		agent          string
+		modelName      string
+		wantModelName  string
+		wantSidecarMod string
+		wantErr        bool
 	}{
 		{
-			name:     "Gemini SSE",
-			provider: "gemini",
-			reqPath:  "/v1beta/models/m1:streamGenerateContent?alt=sse",
-			reqBody: map[string]any{
-				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
-			},
-			firstEvents:  `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"first "}]}}]}` + "\n\n",
-			secondEvents: `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"second"}]},"finishReason":"STOP"}],"futureField":1}` + "\n\n",
-			replaceFrom:  "first ",
-			replaceTo:    "FIRST ",
-			wantFirst:    `"text":"FIRST "`,
-			wantSecond:   `"futureField":1`,
-			wantSeen:     []string{"first ", "second"},
+			name:           "gemini bare model name",
+			env:            map[string]string{"GEMINI_API_KEY": "test-gemini-key"},
+			agent:          "opencode",
+			modelName:      "gemini-3.5-flash-lite",
+			wantModelName:  "gemini-3.5-flash-lite",
+			wantSidecarMod: "google/gemini-3.5-flash-lite",
 		},
 		{
-			name:     "Anthropic SSE",
-			provider: "anthropic",
-			reqPath:  "/v1/messages",
-			reqBody: map[string]any{
-				"model":      "claude-sonnet-4-5",
-				"max_tokens": 128,
-				"stream":     true,
-				"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
-			},
-			firstEvents: strings.Join([]string{
-				`event: message_start`,
-				`data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":5,"output_tokens":0}}}`,
-				``,
-				`event: content_block_start`,
-				`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-				``,
-				`event: content_block_delta`,
-				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"secret "}}`,
-				``,
-				``,
-			}, "\n"),
-			secondEvents: strings.Join([]string{
-				`event: content_block_delta`,
-				`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}`,
-				``,
-				`event: content_block_stop`,
-				`data: {"type":"content_block_stop","index":0}`,
-				``,
-				`event: message_delta`,
-				`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`,
-				``,
-				`event: message_stop`,
-				`data: {"type":"message_stop"}`,
-				``,
-				``,
-			}, "\n"),
-			replaceFrom: "secret ",
-			replaceTo:   "REDACTED ",
-			wantFirst:   `"text":"REDACTED "`,
-			wantSecond:  `"text":"world"`,
-			wantSeen:    []string{"secret ", "world"},
+			name:           "gemini with google prefix",
+			env:            map[string]string{"GEMINI_API_KEY": "test-gemini-key"},
+			agent:          "opencode",
+			modelName:      "google/gemini-3.5-flash-lite",
+			wantModelName:  "gemini-3.5-flash-lite",
+			wantSidecarMod: "google/gemini-3.5-flash-lite",
 		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			releaseSecond := make(chan struct{})
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				flusher, ok := w.(http.Flusher)
-				if !ok {
-					http.Error(w, "no flusher", http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.WriteHeader(http.StatusOK)
-				if _, err := io.WriteString(w, tc.firstEvents); err != nil {
-					t.Errorf("writing first SSE chunk: %v", err)
-					return
-				}
-				flusher.Flush()
-				select {
-				case <-releaseSecond:
-				case <-r.Context().Done():
-					return
-				}
-				if _, err := io.WriteString(w, tc.secondEvents); err != nil {
-					t.Errorf("writing second SSE chunk: %v", err)
-					return
-				}
-				flusher.Flush()
-			}))
-			t.Cleanup(func() {
-				select {
-				case <-releaseSecond:
-				default:
-					close(releaseSecond)
-				}
-				upstream.Close()
-			})
-
-			var mu sync.Mutex
-			var seen []string
-			scrubPlugin, err := plugin.New(plugin.Config{
-				Name: "chunk-scrub",
-				AfterModelCallback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
-					var text string
-					if resp != nil && resp.Content != nil {
-						for _, p := range resp.Content.Parts {
-							if p != nil {
-								text += p.Text
-							}
-						}
-					}
-					mu.Lock()
-					seen = append(seen, text)
-					mu.Unlock()
-					if text == tc.replaceFrom {
-						return &model.LLMResponse{
-							Content: &genai.Content{
-								Role:  genai.RoleModel,
-								Parts: []*genai.Part{{Text: tc.replaceTo}},
-							},
-						}, nil
-					}
-					return nil, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("plugin.New() error = %v, want nil", err)
-			}
-
-			cfg := adksidecar.BackendConfig{
-				Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
-				Plugins:   []*plugin.Plugin{scrubPlugin},
-			}
-			if tc.provider == "gemini" {
-				cfg.GeminiAPIKey = "real-gemini-key"
-				cfg.GeminiUpstream = upstream.URL
-			} else {
-				cfg.AnthropicAPIKey = "real-anthropic-key"
-				cfg.AnthropicUpstream = upstream.URL
-			}
-			backend, err := adksidecar.NewBackend(cfg)
-			if err != nil {
-				t.Fatalf("NewBackend() error = %v, want nil", err)
-			}
-			if err := backend.Start("127.0.0.1:0"); err != nil {
-				t.Fatalf("Backend.Start() error = %v, want nil", err)
-			}
-			t.Cleanup(func() {
-				if err := backend.Close(); err != nil {
-					t.Errorf("Backend.Close() error = %v", err)
-				}
-			})
-
-			coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{Name: "coder", Backend: backend})
-			if err != nil {
-				t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
-			}
-			backend.RegisterInvocation("ctx-stream", newTestInvocationContext(t, "ctx-stream", coder), coder)
-			t.Cleanup(func() { backend.UnregisterInvocation("ctx-stream") })
-
-			bodyBytes, err := json.Marshal(tc.reqBody)
-			if err != nil {
-				t.Fatalf("json.Marshal() error = %v, want nil", err)
-			}
-			targetURL := backend.GeminiMiddlewareURL() + tc.reqPath
-			if tc.provider == "anthropic" {
-				targetURL = backend.AnthropicMiddlewareURL() + tc.reqPath
-			}
-			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-			if err != nil {
-				t.Fatalf("http.NewRequestWithContext() error = %v, want nil", err)
-			}
-			req.Header.Set(adksidecar.HeaderToken, backend.HostToken())
-			req.Header.Set(adksidecar.HeaderContext, "ctx-stream")
-			req.Header.Set("Content-Type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("http.Do() error = %v, want nil", err)
-			}
-			defer func() {
-				if err := resp.Body.Close(); err != nil {
-					t.Errorf("resp.Body.Close() error = %v", err)
-				}
-			}()
-			if resp.StatusCode != http.StatusOK {
-				data, _ := io.ReadAll(resp.Body)
-				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.reqPath, resp.StatusCode, http.StatusOK, string(data))
-			}
-
-			reader := bufio.NewReader(resp.Body)
-			var firstBuf strings.Builder
-			for !strings.Contains(firstBuf.String(), tc.wantFirst) {
-				line, err := reader.ReadString('\n')
-				if err != nil {
-					t.Fatalf("reading first streamed chunk before gate release error = %v (got %q)", err, firstBuf.String())
-				}
-				firstBuf.WriteString(line)
-			}
-
-			mu.Lock()
-			seenBeforeGate := slices.Clone(seen)
-			mu.Unlock()
-			if diff := cmp.Diff([]string{tc.replaceFrom}, seenBeforeGate); diff != "" {
-				t.Fatalf("AfterModelCallback before gate wrong result (-want +got) diff = %s", diff)
-			}
-
-			close(releaseSecond)
-			rest, err := io.ReadAll(reader)
-			if err != nil {
-				t.Fatalf("io.ReadAll(rest) error = %v, want nil", err)
-			}
-			if !strings.Contains(string(rest), tc.wantSecond) {
-				t.Fatalf("second streamed chunk = %q, want substring %q", string(rest), tc.wantSecond)
-			}
-
-			mu.Lock()
-			gotSeen := slices.Clone(seen)
-			mu.Unlock()
-			if diff := cmp.Diff(tc.wantSeen, gotSeen); diff != "" {
-				t.Fatalf("AfterModelCallback all chunks wrong result (-want +got) diff = %s", diff)
-			}
-		})
-	}
-}
-
-type streamingFakeADKModel struct {
-	name          string
-	releaseSecond <-chan struct{}
-
-	mu        sync.Mutex
-	sawStream []bool
-}
-
-func (f *streamingFakeADKModel) Name() string { return f.name }
-
-func (f *streamingFakeADKModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
-	f.mu.Lock()
-	f.sawStream = append(f.sawStream, stream)
-	f.mu.Unlock()
-	return func(yield func(*model.LLMResponse, error) bool) {
-		if !yield(&model.LLMResponse{
-			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "hello "}}},
-			ModelVersion: f.name,
-			Partial:      true,
-		}, nil) {
-			return
-		}
-		select {
-		case <-f.releaseSecond:
-		case <-ctx.Done():
-			yield(nil, ctx.Err())
-			return
-		}
-		if !yield(&model.LLMResponse{
-			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "world"}}},
-			FinishReason: genai.FinishReasonStop,
-			ModelVersion: f.name,
-			UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
-				PromptTokenCount:     10,
-				CandidatesTokenCount: 5,
-				TotalTokenCount:      15,
-			},
-			Partial:      true,
-			TurnComplete: true,
-		}, nil) {
-			return
-		}
-		// Mimic ADK StreamingResponseAggregator.Close() emitting the combined non-partial summary.
-		yield(&model.LLMResponse{
-			Content:      &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{{Text: "hello world"}}},
-			FinishReason: genai.FinishReasonStop,
-			ModelVersion: f.name,
-			Partial:      false,
-			TurnComplete: true,
-		}, nil)
-	}
-}
-
-func TestADKModelLLMFallbackStreamingSSE(t *testing.T) {
-	t.Setenv("GEMINI_API_KEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "")
-
-	cases := []struct {
-		name       string
-		provider   string
-		modelName  string
-		reqPath    string
-		reqBody    map[string]any
-		wantFirst  string
-		wantSecond string
-		wantEnd    string
-	}{
 		{
-			name:      "Gemini SSE via ADK model.LLM",
-			provider:  "gemini",
+			name:           "claude with gemini model omits sidecar model",
+			env:            map[string]string{"GEMINI_API_KEY": "test-gemini-key"},
+			agent:          "claude",
+			modelName:      "gemini-3.5-flash-lite",
+			wantModelName:  "gemini-3.5-flash-lite",
+			wantSidecarMod: "",
+		},
+		{
+			name:      "missing gemini credentials fails",
 			modelName: "gemini-3.5-flash-lite",
-			reqPath:   "/v1beta/models/other:streamGenerateContent?alt=sse",
-			reqBody: map[string]any{
-				"contents": []any{map[string]any{"role": "user", "parts": []any{map[string]any{"text": "hi"}}}},
-			},
-			wantFirst:  `"text":"HELLO "`,
-			wantSecond: `"text":"world"`,
-			wantEnd:    `"finishReason":"STOP"`,
+			wantErr:   true,
 		},
 		{
-			name:      "Anthropic SSE via ADK model.LLM",
-			provider:  "anthropic",
+			name:      "non-gemini model name fails without Model",
 			modelName: "claude-sonnet-4-5",
-			reqPath:   "/v1/messages",
-			reqBody: map[string]any{
-				"model":      "claude-sonnet-4-5",
-				"max_tokens": 128,
-				"stream":     true,
-				"messages":   []any{map[string]any{"role": "user", "content": "hi"}},
-			},
-			wantFirst:  `"text":"HELLO "`,
-			wantSecond: `"text":"world"`,
-			wantEnd:    `"type":"message_stop"`,
+			wantErr:   true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var mu sync.Mutex
-			var seen []string
-			scrubPlugin, err := plugin.New(plugin.Config{
-				Name: "adk-stream-scrub",
-				AfterModelCallback: func(_ agent.Context, resp *model.LLMResponse, _ error) (*model.LLMResponse, error) {
-					var text string
-					if resp != nil && resp.Content != nil {
-						for _, p := range resp.Content.Parts {
-							if p != nil {
-								text += p.Text
-							}
-						}
-					}
-					mu.Lock()
-					seen = append(seen, text)
-					mu.Unlock()
-					if text == "hello " {
-						return &model.LLMResponse{
-							Content: &genai.Content{
-								Role:  genai.RoleModel,
-								Parts: []*genai.Part{{Text: "HELLO "}},
-							},
-						}, nil
-					}
-					return nil, nil
-				},
-			})
-			if err != nil {
-				t.Fatalf("plugin.New() error = %v, want nil", err)
+			for _, k := range []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
 			}
 
-			backend, err := adksidecar.NewBackend(adksidecar.BackendConfig{
-				Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
-				Plugins:   []*plugin.Plugin{scrubPlugin},
+			sa, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
+				Name:      "coder",
+				Backend:   backend,
+				Agent:     tc.agent,
+				ModelName: tc.modelName,
 			})
-			if err != nil {
-				t.Fatalf("NewBackend() error = %v, want nil", err)
-			}
-			if err := backend.Start("127.0.0.1:0"); err != nil {
-				t.Fatalf("Backend.Start() error = %v, want nil", err)
-			}
-			t.Cleanup(func() {
-				if err := backend.Close(); err != nil {
-					t.Errorf("Backend.Close() error = %v", err)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NewSandboxAgent() error = nil, want non-nil")
 				}
-			})
-
-			releaseSecond := make(chan struct{})
-			t.Cleanup(func() {
-				select {
-				case <-releaseSecond:
-				default:
-					close(releaseSecond)
-				}
-			})
-			llm := &streamingFakeADKModel{name: tc.modelName, releaseSecond: releaseSecond}
-			coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
-				Name:    "coder",
-				Backend: backend,
-				Model:   llm,
-			})
+				return
+			}
 			if err != nil {
 				t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 			}
-			backend.RegisterInvocation("ctx-llm-sse", newTestInvocationContext(t, "ctx-llm-sse", coder), coder)
-			t.Cleanup(func() { backend.UnregisterInvocation("ctx-llm-sse") })
-
-			bodyBytes, err := json.Marshal(tc.reqBody)
-			if err != nil {
-				t.Fatalf("json.Marshal() error = %v, want nil", err)
+			if sa.Model() == nil {
+				t.Fatalf("SandboxAgent.Model() = nil, want non-nil")
 			}
-			targetURL := backend.GeminiMiddlewareURL() + tc.reqPath
-			if tc.provider == "anthropic" {
-				targetURL = backend.AnthropicMiddlewareURL() + tc.reqPath
+			if got := sa.Model().Name(); got != tc.wantModelName {
+				t.Fatalf("SandboxAgent.Model().Name() = %q, want %q", got, tc.wantModelName)
 			}
-			reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-			if err != nil {
-				t.Fatalf("http.NewRequestWithContext() error = %v, want nil", err)
-			}
-			req.Header.Set(adksidecar.HeaderToken, backend.HostToken())
-			req.Header.Set(adksidecar.HeaderContext, "ctx-llm-sse")
-			req.Header.Set("Content-Type", "application/json")
-
-			resp, err := http.DefaultClient.Do(req)
-			if err != nil {
-				t.Fatalf("http.Do() error = %v, want nil", err)
-			}
-			defer func() {
-				if err := resp.Body.Close(); err != nil {
-					t.Errorf("resp.Body.Close() error = %v", err)
-				}
-			}()
-			if resp.StatusCode != http.StatusOK {
-				data, _ := io.ReadAll(resp.Body)
-				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.reqPath, resp.StatusCode, http.StatusOK, string(data))
-			}
-
-			reader := bufio.NewReader(resp.Body)
-			var firstBuf strings.Builder
-			for !strings.Contains(firstBuf.String(), tc.wantFirst) {
-				line, err := reader.ReadString('\n')
-				if err != nil {
-					t.Fatalf("reading first streamed ADK chunk before gate release error = %v (got %q)", err, firstBuf.String())
-				}
-				firstBuf.WriteString(line)
-			}
-
-			mu.Lock()
-			seenBeforeGate := slices.Clone(seen)
-			mu.Unlock()
-			if diff := cmp.Diff([]string{"hello "}, seenBeforeGate); diff != "" {
-				t.Fatalf("AfterModelCallback before gate wrong result (-want +got) diff = %s", diff)
-			}
-
-			close(releaseSecond)
-			rest, err := io.ReadAll(reader)
-			if err != nil {
-				t.Fatalf("io.ReadAll(rest) error = %v, want nil", err)
-			}
-			fullRest := string(rest)
-			if !strings.Contains(fullRest, tc.wantSecond) {
-				t.Fatalf("second streamed ADK chunk = %q, want substring %q", fullRest, tc.wantSecond)
-			}
-			if !strings.Contains(fullRest, tc.wantEnd) {
-				t.Fatalf("stream tail = %q, want substring %q", fullRest, tc.wantEnd)
-			}
-			if strings.Contains(fullRest, "hello world") {
-				t.Fatalf("stream tail duplicated aggregated summary: %q", fullRest)
-			}
-
-			llm.mu.Lock()
-			gotStreamFlags := slices.Clone(llm.sawStream)
-			llm.mu.Unlock()
-			if diff := cmp.Diff([]bool{true}, gotStreamFlags); diff != "" {
-				t.Fatalf("GenerateContent stream flag wrong result (-want +got) diff = %s", diff)
-			}
-
-			mu.Lock()
-			gotSeen := slices.Clone(seen)
-			mu.Unlock()
-			if diff := cmp.Diff([]string{"hello ", "world"}, gotSeen); diff != "" {
-				t.Fatalf("AfterModelCallback all chunks wrong result (-want +got) diff = %s", diff)
+			if got := sa.SidecarModelID(); got != tc.wantSidecarMod {
+				t.Fatalf("SandboxAgent.SidecarModelID() = %q, want %q", got, tc.wantSidecarMod)
 			}
 		})
 	}

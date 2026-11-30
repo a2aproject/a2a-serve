@@ -17,7 +17,7 @@
 #
 # Usage:
 #   GEMINI_API_KEY=... ./examples/09-adk-sidecar/demo.sh [--port 8080]
-#   SIDECAR_AGENT=claude ADK_MODEL=sonnet ANTHROPIC_API_KEY=... ./examples/09-adk-sidecar/demo.sh
+#   SIDECAR_AGENT=claude GEMINI_API_KEY=... ./examples/09-adk-sidecar/demo.sh
 
 set -euo pipefail
 
@@ -38,8 +38,7 @@ Usage: ./demo.sh [--port 8080]
 Builds a2a-serve-sidecar with CGO_ENABLED=0 and starts the Go ADK Web UI.
 
 Environment variables:
-  GEMINI_API_KEY        Gemini API key (default agent: opencode)
-  ANTHROPIC_API_KEY     Anthropic API key (for SIDECAR_AGENT=claude or Claude models)
+  GEMINI_API_KEY        Gemini API key used by the host's ADK model.LLM
   SIDECAR_AGENT         opencode (default) or claude
   SIDECAR_SANDBOX       docker (default), gvisor, bwrap, or local
   ADK_MODEL             gemini-3.5-flash-lite (default)
@@ -56,13 +55,8 @@ EOF
 done
 
 AGENT="${SIDECAR_AGENT:-opencode}"
-if [[ "$AGENT" == "claude" ]]; then
-  if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
-    echo "error: ANTHROPIC_API_KEY must be set when SIDECAR_AGENT=claude" >&2
-    exit 1
-  fi
-elif [[ -z "${GEMINI_API_KEY:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
-  echo "error: set GEMINI_API_KEY (or ANTHROPIC_API_KEY for Claude models) before running ./demo.sh" >&2
+if [[ -z "${GEMINI_API_KEY:-}" && -z "${GOOGLE_API_KEY:-}" && -z "${GOOGLE_GENAI_USE_VERTEXAI:-}" ]]; then
+  echo "error: set GEMINI_API_KEY before running ./demo.sh" >&2
   exit 1
 fi
 

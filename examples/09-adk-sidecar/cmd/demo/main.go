@@ -13,8 +13,6 @@ import (
 	"google.golang.org/adk/v2/artifact"
 	"google.golang.org/adk/v2/cmd/launcher"
 	"google.golang.org/adk/v2/cmd/launcher/full"
-	"google.golang.org/adk/v2/model"
-	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	"google.golang.org/adk/v2/session"
@@ -77,27 +75,13 @@ func main() {
 		log.Fatalf("creating ADK tools: %v", err)
 	}
 
-	agentProfile := adksidecar.DefaultAgent()
-	modelName := adksidecar.DefaultModel()
-	var llm model.LLM
-	if agentProfile != "claude" && os.Getenv("GEMINI_API_KEY") != "" && isGeminiModel(modelName) {
-		m, err := gemini.NewModel(ctx, strings.TrimPrefix(strings.TrimPrefix(modelName, "google/"), "models/"), &genai.ClientConfig{
-			APIKey: os.Getenv("GEMINI_API_KEY"),
-		})
-		if err != nil {
-			log.Fatalf("creating Gemini model: %v", err)
-		}
-		llm = m
-	}
-
-	coder, err := adksidecar.NewSandboxAgent(adksidecar.SandboxAgentConfig{
+	coder, err := adksidecar.NewSandboxAgent(ctx, adksidecar.SandboxAgentConfig{
 		Name: "coder",
 		Description: "Sandboxed coding agent managed by A2AServeBackend / a2a-serve-sidecar. " +
 			"Handles workspace inspection, edits, shell commands, and ADK host tools.",
 		Backend:   backend,
-		Agent:     agentProfile,
-		Model:     llm,
-		ModelName: modelName,
+		Agent:     adksidecar.DefaultAgent(),
+		ModelName: adksidecar.DefaultModel(),
 		Tools:     tools,
 	})
 	if err != nil {
@@ -173,10 +157,10 @@ func runOneShot(ctx context.Context, backend *adksidecar.A2AServeBackend, coder 
 	}
 
 	fmt.Println("\n--- Backend & GuardrailPlugin Audit Summary ---")
-	mwEvents := backend.MiddlewareEvents()
-	fmt.Printf("Egress middleware calls: %d\n", len(mwEvents))
-	for _, ev := range mwEvents {
-		fmt.Printf("  %s %s context=%s task=%s status=%d\n", ev.Method, ev.Path, ev.ContextID, ev.TaskID, ev.Status)
+	modelEvents := backend.ModelEvents()
+	fmt.Printf("Model endpoint calls: %d\n", len(modelEvents))
+	for _, ev := range modelEvents {
+		fmt.Printf("  provider=%s model=%s stream=%v context=%s task=%s status=%d blocked=%v\n", ev.Provider, ev.Model, ev.Stream, ev.ContextID, ev.TaskID, ev.Status, ev.BlockedByCallback)
 	}
 	hookEvents := backend.HookEvents()
 	fmt.Printf("Tool hook events: %d\n", len(hookEvents))
@@ -190,11 +174,6 @@ func runOneShot(ctx context.Context, backend *adksidecar.A2AServeBackend, coder 
 		len(guardrail.ToolResults()),
 	)
 	return nil
-}
-
-func isGeminiModel(name string) bool {
-	trimmed := strings.TrimPrefix(strings.TrimSpace(name), "models/")
-	return strings.HasPrefix(trimmed, "google/") || strings.HasPrefix(trimmed, "gemini")
 }
 
 func envOr(key, fallback string) string {

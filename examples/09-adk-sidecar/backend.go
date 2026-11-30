@@ -43,6 +43,7 @@ const (
 	HeaderTask     = "A2A-Sidecar-Task"
 	HeaderCall     = "A2A-Sidecar-Call"
 	HeaderApproval = "A2A-Sidecar-Approval"
+	HeaderProvider = "A2A-Sidecar-Provider"
 	HeaderToken    = "A2A-Sidecar-Token"
 
 	ApprovalOnce   = "once"
@@ -52,24 +53,10 @@ const (
 	MethodAfterTool  = "hooks/afterTool"
 	HooksCapability  = "a2a-sidecar/hooks"
 
-	// MaxModelResponse bounds a non-streaming model answer or single SSE event
-	// buffered for callbacks.
-	MaxModelResponse = 16 << 20
-	maxMCPBody       = 1 << 20
+	// MaxModelBody bounds a canonical model request body on /model.
+	MaxModelBody = 16 << 20
+	maxMCPBody   = 1 << 20
 )
-
-var hopByHopHeaders = map[string]bool{
-	"connection":          true,
-	"keep-alive":          true,
-	"proxy-authenticate":  true,
-	"proxy-authorization": true,
-	"te":                  true,
-	"trailers":            true,
-	"transfer-encoding":   true,
-	"upgrade":             true,
-	"host":                true,
-	"content-length":      true,
-}
 
 // BeforeCall describes a tool call reported to hooks/beforeTool.
 type BeforeCall struct {
@@ -121,10 +108,11 @@ type AfterToolResult struct {
 	mcp.ResultBase
 }
 
-// MiddlewareEvent records an intercepted model egress request.
-type MiddlewareEvent struct {
-	Method            string
-	Path              string
+// ModelEvent records a canonical model request served on /model.
+type ModelEvent struct {
+	Provider          string
+	Model             string
+	Stream            bool
 	ContextID         string
 	TaskID            string
 	Status            int
@@ -203,38 +191,27 @@ func (m *managedSidecar) alive() bool {
 
 // BackendConfig configures an A2AServeBackend.
 type BackendConfig struct {
-	Sandbox           string
-	Egress            string
-	EgressAllow       []string
-	Workspace         *SessionWorkspace
-	Contacts          map[string]string
-	Binary            string
-	GeminiAPIKey      string
-	GeminiUpstream    string
-	AnthropicAPIKey   string
-	AnthropicUpstream string
-	Plugins           []*plugin.Plugin
+	Sandbox     string
+	Egress      string
+	EgressAllow []string
+	Workspace   *SessionWorkspace
+	Contacts    map[string]string
+	Binary      string
+	Plugins     []*plugin.Plugin
 }
 
 // A2AServeBackend starts and shares a2a-serve-sidecar processes and serves the
-// ADK control endpoints (/a/<name>/mcp, /gemini/..., /anthropic/..., /workspace/...).
+// ADK control endpoints (/a/<name>/mcp, /model, /workspace/...).
 type A2AServeBackend struct {
-	sandbox           string
-	egress            string
-	egressAllow       []string
-	workspace         *SessionWorkspace
-	hostToken         string
-	contacts          map[string]string
-	binary            string
-	geminiAPIKey      string
-	geminiUpstream    string
-	anthropicAPIKey   string
-	anthropicUpstream string
-	plugins           []*plugin.Plugin
+	sandbox     string
+	egress      string
+	egressAllow []string
+	workspace   *SessionWorkspace
+	hostToken   string
+	contacts    map[string]string
+	binary      string
+	plugins     []*plugin.Plugin
 
-	httpClient *http.Client
-	gemini     GeminiAdapter
-	anthropic  AnthropicAdapter
 	mcpHandler http.Handler
 	handler    http.Handler
 
@@ -242,13 +219,13 @@ type A2AServeBackend struct {
 	// the new sidecar connects back to /a/<name>/mcp.
 	startMu sync.Mutex
 
-	mu               sync.Mutex
-	agents           map[string]*agentMCP
-	invocations      map[string]*activeInvocation
-	hostToolCalls    map[string]*contextToolCalls
-	sidecars         map[sidecarKey]*managedSidecar
-	middlewareEvents []MiddlewareEvent
-	hookEvents       []HookEvent
+	mu            sync.Mutex
+	agents        map[string]*agentMCP
+	invocations   map[string]*activeInvocation
+	hostToolCalls map[string]*contextToolCalls
+	sidecars      map[sidecarKey]*managedSidecar
+	modelEvents   []ModelEvent
+	hookEvents    []HookEvent
 
 	server   *http.Server
 	listener net.Listener
@@ -256,7 +233,7 @@ type A2AServeBackend struct {
 }
 
 // NewBackend constructs an A2AServeBackend with its MCP server, custom hook
-// methods, workspace router, and model egress middleware wired.
+// methods, workspace router, and canonical model endpoint wired.
 func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 	if cfg.Sandbox == "" {
 		cfg.Sandbox = "docker"
@@ -270,18 +247,6 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 	if cfg.Binary == "" {
 		cfg.Binary = defaultSidecarBinary()
 	}
-	if cfg.GeminiAPIKey == "" {
-		cfg.GeminiAPIKey = os.Getenv("GEMINI_API_KEY")
-	}
-	if cfg.GeminiUpstream == "" {
-		cfg.GeminiUpstream = "https://generativelanguage.googleapis.com"
-	}
-	if cfg.AnthropicAPIKey == "" {
-		cfg.AnthropicAPIKey = os.Getenv("ANTHROPIC_API_KEY")
-	}
-	if cfg.AnthropicUpstream == "" {
-		cfg.AnthropicUpstream = "https://api.anthropic.com"
-	}
 
 	token, err := randomToken()
 	if err != nil {
@@ -289,23 +254,18 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 	}
 
 	b := &A2AServeBackend{
-		sandbox:           cfg.Sandbox,
-		egress:            cfg.Egress,
-		egressAllow:       slices.Clone(cfg.EgressAllow),
-		workspace:         cfg.Workspace,
-		hostToken:         token,
-		contacts:          maps.Clone(cfg.Contacts),
-		binary:            cfg.Binary,
-		geminiAPIKey:      cfg.GeminiAPIKey,
-		geminiUpstream:    strings.TrimRight(cfg.GeminiUpstream, "/"),
-		anthropicAPIKey:   cfg.AnthropicAPIKey,
-		anthropicUpstream: strings.TrimRight(cfg.AnthropicUpstream, "/"),
-		plugins:           slices.Clone(cfg.Plugins),
-		httpClient:        &http.Client{Timeout: 10 * time.Minute},
-		agents:            make(map[string]*agentMCP),
-		invocations:       make(map[string]*activeInvocation),
-		hostToolCalls:     make(map[string]*contextToolCalls),
-		sidecars:          make(map[sidecarKey]*managedSidecar),
+		sandbox:       cfg.Sandbox,
+		egress:        cfg.Egress,
+		egressAllow:   slices.Clone(cfg.EgressAllow),
+		workspace:     cfg.Workspace,
+		hostToken:     token,
+		contacts:      maps.Clone(cfg.Contacts),
+		binary:        cfg.Binary,
+		plugins:       slices.Clone(cfg.Plugins),
+		agents:        make(map[string]*agentMCP),
+		invocations:   make(map[string]*activeInvocation),
+		hostToolCalls: make(map[string]*contextToolCalls),
+		sidecars:      make(map[sidecarKey]*managedSidecar),
 	}
 
 	b.mcpHandler = mcp.NewStreamableHTTPHandler(
@@ -339,17 +299,14 @@ func (b *A2AServeBackend) ToolsURL(agentName string) string {
 // WorkspaceURL returns the HTTP workspace endpoint URL (/workspace).
 func (b *A2AServeBackend) WorkspaceURL() string { return b.BaseURL() + "/workspace" }
 
-// GeminiMiddlewareURL returns the Gemini egress middleware URL (/gemini).
-func (b *A2AServeBackend) GeminiMiddlewareURL() string { return b.BaseURL() + "/gemini" }
+// ModelURL returns the canonical genai model endpoint URL (/model).
+func (b *A2AServeBackend) ModelURL() string { return b.BaseURL() + "/model" }
 
-// AnthropicMiddlewareURL returns the Anthropic egress middleware URL (/anthropic).
-func (b *A2AServeBackend) AnthropicMiddlewareURL() string { return b.BaseURL() + "/anthropic" }
-
-// MiddlewareEvents returns a snapshot of recorded model middleware events.
-func (b *A2AServeBackend) MiddlewareEvents() []MiddlewareEvent {
+// ModelEvents returns a snapshot of recorded canonical model endpoint events.
+func (b *A2AServeBackend) ModelEvents() []ModelEvent {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return slices.Clone(b.middlewareEvents)
+	return slices.Clone(b.modelEvents)
 }
 
 // HookEvents returns a snapshot of recorded hook events.
@@ -557,7 +514,6 @@ func (b *A2AServeBackend) Close() error {
 			errs = append(errs, err)
 		}
 	}
-	b.httpClient.CloseIdleConnections()
 	return errors.Join(errs...)
 }
 
@@ -593,15 +549,15 @@ func (b *A2AServeBackend) BuildSidecarCommand(agentName, agentProfile, command, 
 		for _, rule := range b.egressAllow {
 			cmd = append(cmd, "--egress-allow", rule)
 		}
-		cmd = append(cmd,
-			"--egress-middleware", "generativelanguage.googleapis.com="+b.GeminiMiddlewareURL(),
-			"--egress-middleware", "api.anthropic.com="+b.AnthropicMiddlewareURL(),
-		)
+		cmd = append(cmd, "--model-endpoint", b.ModelURL())
 	}
 	return cmd
 }
 
 func (b *A2AServeBackend) ensureSidecar(sa *SandboxAgent) (*managedSidecar, error) {
+	if sa.Command() == "" && sa.Model() == nil && b.sandbox != "local" {
+		return nil, errors.New("SandboxAgent requires Model or ModelName when running in a sandbox")
+	}
 	if err := b.Start(""); err != nil {
 		return nil, err
 	}
@@ -742,8 +698,7 @@ func (b *A2AServeBackend) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/a/{name}/mcp", b.serveMCP)
 	mux.Handle("/workspace/", http.StripPrefix("/workspace", b.workspace.Handler()))
-	mux.HandleFunc("/gemini/", b.serveGemini)
-	mux.HandleFunc("/anthropic/", b.serveAnthropic)
+	mux.HandleFunc("/model", b.serveModel)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get(HeaderToken)
@@ -1275,431 +1230,97 @@ func (b *A2AServeBackend) runAfterModelCallbacks(inv *activeInvocation, cbCtx ag
 	return nil, nil
 }
 
-func (b *A2AServeBackend) recordMiddleware(method, path, contextID, taskID string, status int, blocked bool) {
+func (b *A2AServeBackend) recordModelEvent(provider, modelName string, stream bool, contextID, taskID string, status int, blocked bool) {
 	b.mu.Lock()
-	b.middlewareEvents = append(b.middlewareEvents, MiddlewareEvent{
-		Method:            method,
-		Path:              "/" + strings.TrimPrefix(path, "/"),
+	b.modelEvents = append(b.modelEvents, ModelEvent{
+		Provider:          provider,
+		Model:             modelName,
+		Stream:            stream,
 		ContextID:         contextID,
 		TaskID:            taskID,
 		Status:            status,
 		BlockedByCallback: blocked,
 	})
 	b.mu.Unlock()
-	slog.Info("egress-middleware", "method", method, "path", "/"+path, "context", contextID, "task", taskID, "status", status, "blocked", blocked)
+	slog.Info("model-endpoint", "provider", provider, "model", modelName, "stream", stream, "context", contextID, "task", taskID, "status", status, "blocked", blocked)
 }
 
-type modelRoute struct {
-	name           string
-	prefix         string
-	adapter        ModelAdapter
-	upstream       string
-	apiKey         string
-	apiKeyHeader   string
-	stripQueryKey  string
-	rewriteRequest func(sa *SandboxAgent, path string, body []byte) (string, []byte, error)
+type canonicalModelRequest struct {
+	Model    string                       `json:"model"`
+	Stream   bool                         `json:"stream"`
+	Contents []*genai.Content             `json:"contents"`
+	Config   *genai.GenerateContentConfig `json:"config"`
 }
 
-func (b *A2AServeBackend) serveGemini(w http.ResponseWriter, r *http.Request) {
-	b.serveModelMiddleware(w, r, modelRoute{
-		name:          "Gemini",
-		prefix:        "/gemini/",
-		adapter:       b.gemini,
-		upstream:      b.geminiUpstream,
-		apiKey:        b.geminiAPIKey,
-		apiKeyHeader:  "x-goog-api-key",
-		stripQueryKey: "key",
-		rewriteRequest: func(sa *SandboxAgent, path string, body []byte) (string, []byte, error) {
-			if sa == nil {
-				return path, body, nil
-			}
-			if configured := sa.GeminiModelName(); configured != "" {
-				if m := geminiModelPathRE.FindStringSubmatch(path); m != nil {
-					path = m[1] + configured + m[3]
-				}
-			}
-			return path, body, nil
-		},
-	})
-}
-
-func (b *A2AServeBackend) serveAnthropic(w http.ResponseWriter, r *http.Request) {
-	b.serveModelMiddleware(w, r, modelRoute{
-		name:         "Anthropic",
-		prefix:       "/anthropic/",
-		adapter:      b.anthropic,
-		upstream:     b.anthropicUpstream,
-		apiKey:       b.anthropicAPIKey,
-		apiKeyHeader: "x-api-key",
-		rewriteRequest: func(sa *SandboxAgent, path string, body []byte) (string, []byte, error) {
-			if sa == nil || len(bytes.TrimSpace(body)) == 0 {
-				return path, body, nil
-			}
-			configured := sa.AnthropicModelName()
-			if configured == "" {
-				return path, body, nil
-			}
-			raw, err := parseJSONObject(body)
-			if err != nil {
-				return path, body, nil
-			}
-			var current string
-			if v, ok := raw["model"]; ok && json.Unmarshal(v, &current) == nil && current == configured {
-				return path, body, nil
-			}
-			modelBytes, err := json.Marshal(configured)
-			if err != nil {
-				return "", nil, err
-			}
-			raw["model"] = modelBytes
-			out, err := json.Marshal(raw)
-			if err != nil {
-				return "", nil, err
-			}
-			return path, out, nil
-		},
-	})
-}
-
-func (b *A2AServeBackend) serveModelMiddleware(w http.ResponseWriter, r *http.Request, route modelRoute) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+func (b *A2AServeBackend) serveModel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	contextID := r.Header.Get(HeaderContext)
 	taskID := r.Header.Get(HeaderTask)
+	provider := r.Header.Get(HeaderProvider)
 	inv := b.lookupInvocation(contextID)
 	if inv == nil {
 		http.Error(w, fmt.Sprintf("no active ADK invocation for context %q", contextID), http.StatusForbidden)
 		return
 	}
 
-	effectivePath := strings.TrimPrefix(r.URL.Path, route.prefix)
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxModelResponse))
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxModelBody))
 	if err != nil {
-		http.Error(w, fmt.Sprintf("reading %s request body: %v", route.name, err), http.StatusRequestEntityTooLarge)
+		http.Error(w, fmt.Sprintf("reading model request body: %v", err), http.StatusRequestEntityTooLarge)
 		return
 	}
-	if route.rewriteRequest != nil {
-		effectivePath, body, err = route.rewriteRequest(inv.agent, effectivePath, body)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("rewriting %s request: %v", route.name, err), http.StatusInternalServerError)
-			return
-		}
+	var wireReq canonicalModelRequest
+	if err := json.Unmarshal(body, &wireReq); err != nil {
+		http.Error(w, fmt.Sprintf("parsing canonical model request: %v", err), http.StatusBadRequest)
+		return
+	}
+	if wireReq.Config == nil {
+		wireReq.Config = &genai.GenerateContentConfig{}
 	}
 
-	mode := route.adapter.StreamMode(effectivePath, r.URL.Query(), body)
+	modelName := wireReq.Model
+	if inv.agent != nil && inv.agent.Model() != nil && inv.agent.Model().Name() != "" {
+		modelName = inv.agent.Model().Name()
+	}
+	llmReq := &model.LLMRequest{
+		Model:    modelName,
+		Contents: wireReq.Contents,
+		Config:   wireReq.Config,
+	}
+
 	cbCtx := agent.NewCallbackContext(inv.invCtx, nil)
-
-	var llmReq *model.LLMRequest
-	var snap requestSnapshot
-	if r.Method == http.MethodPost {
-		llmReq, err = route.adapter.ParseRequest(effectivePath, body)
-		if err != nil {
-			slog.Warn("cannot read model call for callbacks", "provider", route.name, "error", err)
-			http.Error(w, fmt.Sprintf("the backend cannot read this %s call: %v", route.name, err), http.StatusBadRequest)
-			return
-		}
-		snap, err = route.adapter.Snapshot(llmReq)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("snapshotting %s request: %v", route.name, err), http.StatusInternalServerError)
-			return
-		}
-		override, cbErr := b.runBeforeModelCallbacks(inv, cbCtx, llmReq)
-		if cbErr != nil {
-			http.Error(w, fmt.Sprintf("before_model callback error: %v", cbErr), http.StatusForbidden)
-			return
-		}
-		if override != nil {
-			b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusOK, true)
-			rendered, err := route.adapter.RenderResponse(override, mode)
-			if err != nil {
-				http.Error(w, fmt.Sprintf("rendering override response: %v", err), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", rendered.ContentType)
-			w.WriteHeader(http.StatusOK)
-			if _, err := w.Write(rendered.Body); err != nil {
-				slog.Debug("writing blocked model response", "error", err)
-			}
-			return
-		}
-		effectivePath, body, err = route.adapter.ApplyRequest(effectivePath, body, snap, llmReq)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("applying model callback edits: %v", err), http.StatusInternalServerError)
-			return
-		}
-	}
-
-	if route.apiKey == "" {
-		if llmReq != nil && inv.agent != nil && inv.agent.Model() != nil {
-			b.serveViaADKModel(w, r, inv, cbCtx, route, effectivePath, contextID, taskID, mode, llmReq)
-			return
-		}
-		http.Error(w, fmt.Sprintf("host middleware has no %s API key", route.name), http.StatusInternalServerError)
-		return
-	}
-
-	targetURL := route.upstream + "/" + effectivePath
-	q := url.Values{}
-	for k, vals := range r.URL.Query() {
-		if route.stripQueryKey != "" && k == route.stripQueryKey {
-			continue
-		}
-		q[k] = vals
-	}
-	if encoded := q.Encode(); encoded != "" {
-		targetURL += "?" + encoded
-	}
-
-	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(body))
-	if err != nil {
-		http.Error(w, fmt.Sprintf("building upstream request: %v", err), http.StatusInternalServerError)
-		return
-	}
-	dropKeyHeader := strings.ToLower(route.apiKeyHeader)
-	for k, vals := range r.Header {
-		low := strings.ToLower(k)
-		if hopByHopHeaders[low] || low == dropKeyHeader || low == "authorization" || strings.HasPrefix(low, "a2a-sidecar-") {
-			continue
-		}
-		for _, v := range vals {
-			upReq.Header.Add(k, v)
-		}
-	}
-	upReq.Header.Set(route.apiKeyHeader, route.apiKey)
-
-	upResp, err := b.httpClient.Do(upReq)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("calling upstream %s: %v", route.name, err), http.StatusBadGateway)
-		return
-	}
-	defer func() {
-		if err := upResp.Body.Close(); err != nil {
-			slog.Debug("closing upstream model body", "error", err)
-		}
-	}()
-
-	b.recordMiddleware(r.Method, effectivePath, contextID, taskID, upResp.StatusCode, false)
-
-	if llmReq == nil || upResp.StatusCode != http.StatusOK {
-		copyResponseHeaders(w.Header(), upResp.Header)
-		w.WriteHeader(upResp.StatusCode)
-		if _, err := io.Copy(w, upResp.Body); err != nil {
-			slog.Debug("streaming upstream model response", "error", err)
-		}
-		return
-	}
-
-	if mode == "sse" {
-		b.serveSSEStream(w, inv, cbCtx, route, upResp)
-		return
-	}
-
-	collected, err := io.ReadAll(io.LimitReader(upResp.Body, MaxModelResponse+1))
-	if err != nil {
-		http.Error(w, fmt.Sprintf("reading %s answer: %v", route.name, err), http.StatusBadGateway)
-		return
-	}
-	if len(collected) > MaxModelResponse {
-		http.Error(w, fmt.Sprintf("the %s answer is larger than %d bytes", route.name, MaxModelResponse), http.StatusBadGateway)
-		return
-	}
-
-	llmResp, err := route.adapter.ParseResponse(collected, mode)
-	if err != nil {
-		slog.Warn("cannot read model answer for callbacks", "provider", route.name, "error", err)
-		http.Error(w, fmt.Sprintf("the backend cannot read the %s answer: %v", route.name, err), http.StatusBadGateway)
-		return
-	}
-	replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, llmResp)
+	override, cbErr := b.runBeforeModelCallbacks(inv, cbCtx, llmReq)
 	if cbErr != nil {
-		http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
+		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusForbidden, true)
+		http.Error(w, fmt.Sprintf("before_model callback error: %v", cbErr), http.StatusForbidden)
 		return
 	}
-	if replaced != nil {
-		rendered, err := route.adapter.RenderResponse(replaced, mode)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("rendering replacement response: %v", err), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", rendered.ContentType)
-		w.WriteHeader(http.StatusOK)
-		if _, err := w.Write(rendered.Body); err != nil {
-			slog.Debug("writing replaced model response", "error", err)
-		}
+	if override != nil {
+		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusOK, true)
+		writeModelJSON(w, toGenerateContentResponse(override, true))
 		return
 	}
 
-	copyResponseHeaders(w.Header(), upResp.Header)
-	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(collected); err != nil {
-		slog.Debug("writing model response", "error", err)
-	}
-}
-
-func (b *A2AServeBackend) serveSSEStream(
-	w http.ResponseWriter,
-	inv *activeInvocation,
-	cbCtx agent.Context,
-	route modelRoute,
-	upResp *http.Response,
-) {
-	flusher, _ := w.(http.Flusher)
-	parser := route.adapter.newSSEParser()
-	br := bufio.NewReader(upResp.Body)
-	headersSent := false
-	ensureHeaders := func() {
-		if headersSent {
-			return
-		}
-		copyResponseHeaders(w.Header(), upResp.Header)
-		if w.Header().Get("Content-Type") == "" {
-			w.Header().Set("Content-Type", "text/event-stream")
-		}
-		w.WriteHeader(http.StatusOK)
-		headersSent = true
-	}
-
-	for {
-		raw, data, ok, err := readSSEEvent(br, MaxModelResponse)
-		if err != nil {
-			if !headersSent {
-				http.Error(w, fmt.Sprintf("reading %s answer: %v", route.name, err), http.StatusBadGateway)
-			} else {
-				slog.Warn("reading upstream model stream failed", "provider", route.name, "error", err)
-			}
-			return
-		}
-		if !ok {
-			ensureHeaders()
-			return
-		}
-
-		chunk, renderReplacement, err := parser.Next(data)
-		if err != nil {
-			slog.Warn("cannot read model answer chunk for callbacks", "provider", route.name, "error", err)
-			if !headersSent {
-				http.Error(w, fmt.Sprintf("the backend cannot read the %s answer: %v", route.name, err), http.StatusBadGateway)
-			}
-			return
-		}
-
-		out := raw
-		if chunk != nil {
-			replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, chunk)
-			if cbErr != nil {
-				if !headersSent {
-					http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
-				} else {
-					slog.Warn("after_model callback error mid-stream", "provider", route.name, "error", cbErr)
-				}
-				return
-			}
-			if replaced != nil && renderReplacement != nil {
-				rendered, err := renderReplacement(replaced)
-				if err != nil {
-					if !headersSent {
-						http.Error(w, fmt.Sprintf("rendering replacement chunk: %v", err), http.StatusInternalServerError)
-					} else {
-						slog.Warn("rendering replacement chunk failed", "provider", route.name, "error", err)
-					}
-					return
-				}
-				out = rendered
-			}
-		}
-
-		ensureHeaders()
-		if _, err := w.Write(out); err != nil {
-			slog.Debug("writing streamed model chunk", "error", err)
-			return
-		}
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-}
-
-func readSSEEvent(br *bufio.Reader, maxBytes int) ([]byte, string, bool, error) {
-	var raw bytes.Buffer
-	var dataLines []string
-	var hasContent bool
-
-	for {
-		remaining := maxBytes - raw.Len()
-		if remaining <= 0 {
-			return nil, "", false, fmt.Errorf("SSE event exceeds %d bytes", maxBytes)
-		}
-		line, eof, err := readLineBounded(br, remaining)
-		if err != nil {
-			return nil, "", false, err
-		}
-		if len(line) == 0 && eof {
-			if raw.Len() == 0 {
-				return nil, "", false, nil
-			}
-			return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
-		}
-		raw.Write(line)
-		trimmed := strings.TrimRight(string(line), "\r\n")
-		if trimmed == "" {
-			if hasContent {
-				return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
-			}
-			continue
-		}
-		hasContent = true
-		if after, ok := strings.CutPrefix(trimmed, "data:"); ok {
-			dataLines = append(dataLines, strings.TrimPrefix(after, " "))
-		}
-		if eof {
-			return raw.Bytes(), strings.Join(dataLines, "\n"), true, nil
-		}
-	}
-}
-
-func readLineBounded(br *bufio.Reader, limit int) ([]byte, bool, error) {
-	var line []byte
-	for {
-		frag, err := br.ReadSlice('\n')
-		if len(line)+len(frag) > limit {
-			return nil, false, fmt.Errorf("SSE event exceeds %d bytes", limit)
-		}
-		line = append(line, frag...)
-		if err == nil {
-			return line, false, nil
-		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			return line, true, nil
-		}
-		return nil, false, err
-	}
-}
-
-func (b *A2AServeBackend) serveViaADKModel(
-	w http.ResponseWriter,
-	r *http.Request,
-	inv *activeInvocation,
-	cbCtx agent.Context,
-	route modelRoute,
-	effectivePath, contextID, taskID, mode string,
-	llmReq *model.LLMRequest,
-) {
-	if mode == "sse" {
-		b.serveViaADKModelSSE(w, r, inv, cbCtx, route, effectivePath, contextID, taskID, llmReq)
+	if inv.agent == nil || inv.agent.Model() == nil {
+		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusInternalServerError, false)
+		http.Error(w, "no ADK model.LLM configured on SandboxAgent", http.StatusInternalServerError)
 		return
 	}
+
+	if wireReq.Stream {
+		b.serveModelSSE(w, r, inv, cbCtx, provider, contextID, taskID, llmReq)
+		return
+	}
+
 	llmResp, err := invokeADKModel(r.Context(), inv.agent.Model(), llmReq)
 	if err != nil {
-		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+		b.recordModelEvent(provider, llmReq.Model, false, contextID, taskID, http.StatusBadGateway, false)
 		http.Error(w, fmt.Sprintf("calling ADK model.LLM: %v", err), http.StatusBadGateway)
 		return
 	}
-	b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusOK, false)
+	b.recordModelEvent(provider, llmReq.Model, false, contextID, taskID, http.StatusOK, false)
 
 	replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, llmResp)
 	if cbErr != nil {
@@ -1707,37 +1328,26 @@ func (b *A2AServeBackend) serveViaADKModel(
 		return
 	}
 	if replaced != nil {
-		llmResp = replaced
+		llmResp = inheritChunkMetadata(llmResp, replaced)
 	}
-	rendered, err := route.adapter.RenderResponse(llmResp, mode)
-	if err != nil {
-		http.Error(w, fmt.Sprintf("rendering ADK model response: %v", err), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", rendered.ContentType)
-	w.WriteHeader(http.StatusOK)
-	if _, err := w.Write(rendered.Body); err != nil {
-		slog.Debug("writing ADK model response", "error", err)
-	}
+	writeModelJSON(w, toGenerateContentResponse(llmResp, true))
 }
 
-func (b *A2AServeBackend) serveViaADKModelSSE(
+func (b *A2AServeBackend) serveModelSSE(
 	w http.ResponseWriter,
 	r *http.Request,
 	inv *activeInvocation,
 	cbCtx agent.Context,
-	route modelRoute,
-	effectivePath, contextID, taskID string,
+	provider, contextID, taskID string,
 	llmReq *model.LLMRequest,
 ) {
 	flusher, _ := w.(http.Flusher)
-	enc := route.adapter.newSSEEncoder()
 	headersSent := false
 	ensureHeaders := func() {
 		if headersSent {
 			return
 		}
-		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusOK, false)
+		b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusOK, false)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		headersSent = true
@@ -1745,13 +1355,18 @@ func (b *A2AServeBackend) serveViaADKModelSSE(
 
 	var sawPartial bool
 	var gotAny bool
+	var sentFinish bool
+	var finalFinish genai.FinishReason
+	var finalUsage *genai.GenerateContentResponseUsageMetadata
+	var finalModel string
+
 	for resp, err := range inv.agent.Model().GenerateContent(r.Context(), llmReq, true) {
 		if err != nil {
 			if !headersSent {
-				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 				http.Error(w, fmt.Sprintf("calling ADK model.LLM: %v", err), http.StatusBadGateway)
 			} else {
-				slog.Warn("ADK model.LLM stream failed", "provider", route.name, "error", err)
+				slog.Warn("ADK model.LLM stream failed", "provider", provider, "error", err)
 			}
 			return
 		}
@@ -1764,7 +1379,15 @@ func (b *A2AServeBackend) serveViaADKModelSSE(
 		// non-partial summary; skip re-emitting the summary's duplicate content on
 		// the wire while preserving its finish metadata.
 		if sawPartial && !resp.Partial {
-			enc.NoteFinal(resp)
+			if resp.FinishReason != "" {
+				finalFinish = resp.FinishReason
+			}
+			if resp.UsageMetadata != nil {
+				finalUsage = resp.UsageMetadata
+			}
+			if resp.ModelVersion != "" {
+				finalModel = resp.ModelVersion
+			}
 			continue
 		}
 		if resp.Partial {
@@ -1774,33 +1397,40 @@ func (b *A2AServeBackend) serveViaADKModelSSE(
 		replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, resp)
 		if cbErr != nil {
 			if !headersSent {
-				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 				http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
 			} else {
-				slog.Warn("after_model callback error mid-stream", "provider", route.name, "error", cbErr)
+				slog.Warn("after_model callback error mid-stream", "provider", provider, "error", cbErr)
 			}
 			return
 		}
 		if replaced != nil {
 			resp = inheritChunkMetadata(resp, replaced)
 		}
+		if resp.FinishReason != "" {
+			sentFinish = true
+			finalFinish = resp.FinishReason
+		}
+		if resp.UsageMetadata != nil {
+			finalUsage = resp.UsageMetadata
+		}
+		if resp.ModelVersion != "" {
+			finalModel = resp.ModelVersion
+		}
 
-		out, err := enc.Encode(resp)
+		payload, err := json.Marshal(toGenerateContentResponse(resp, false))
 		if err != nil {
 			if !headersSent {
-				b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusInternalServerError, false)
-				http.Error(w, fmt.Sprintf("rendering ADK model chunk: %v", err), http.StatusInternalServerError)
+				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusInternalServerError, false)
+				http.Error(w, fmt.Sprintf("encoding model chunk: %v", err), http.StatusInternalServerError)
 			} else {
-				slog.Warn("rendering ADK model chunk failed", "provider", route.name, "error", err)
+				slog.Warn("encoding model chunk failed", "provider", provider, "error", err)
 			}
 			return
 		}
-		if len(out) == 0 {
-			continue
-		}
 		ensureHeaders()
-		if _, err := w.Write(out); err != nil {
-			slog.Debug("writing streamed ADK model chunk", "error", err)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			slog.Debug("writing streamed model chunk", "error", err)
 			return
 		}
 		if flusher != nil {
@@ -1809,30 +1439,77 @@ func (b *A2AServeBackend) serveViaADKModelSSE(
 	}
 
 	if !gotAny {
-		b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusBadGateway, false)
+		b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 		http.Error(w, "calling ADK model.LLM: ADK model.LLM returned no response", http.StatusBadGateway)
 		return
 	}
 
-	tail, err := enc.Finish()
-	if err != nil {
-		if !headersSent {
-			b.recordMiddleware(r.Method, effectivePath, contextID, taskID, http.StatusInternalServerError, false)
-			http.Error(w, fmt.Sprintf("finishing ADK model stream: %v", err), http.StatusInternalServerError)
-		} else {
-			slog.Warn("finishing ADK model stream failed", "provider", route.name, "error", err)
+	if !sentFinish {
+		if finalFinish == "" {
+			finalFinish = genai.FinishReasonStop
 		}
-		return
-	}
-	ensureHeaders()
-	if len(tail) > 0 {
-		if _, err := w.Write(tail); err != nil {
-			slog.Debug("writing final ADK model stream frame", "error", err)
+		tail := &genai.GenerateContentResponse{
+			Candidates:    []*genai.Candidate{{FinishReason: finalFinish, Index: 0}},
+			UsageMetadata: finalUsage,
+			ModelVersion:  finalModel,
+		}
+		payload, err := json.Marshal(tail)
+		if err != nil {
+			slog.Warn("encoding final model chunk failed", "provider", provider, "error", err)
+			return
+		}
+		ensureHeaders()
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", payload); err != nil {
+			slog.Debug("writing final model chunk", "error", err)
 			return
 		}
 		if flusher != nil {
 			flusher.Flush()
 		}
+	}
+}
+
+func toGenerateContentResponse(resp *model.LLMResponse, defaultStop bool) *genai.GenerateContentResponse {
+	var content *genai.Content
+	if resp != nil && resp.Content != nil {
+		copied := *resp.Content
+		if copied.Role == "" {
+			copied.Role = genai.RoleModel
+		}
+		content = &copied
+	}
+	var finish genai.FinishReason
+	if resp != nil && resp.FinishReason != "" {
+		finish = resp.FinishReason
+	} else if defaultStop {
+		finish = genai.FinishReasonStop
+	}
+	out := &genai.GenerateContentResponse{
+		Candidates: []*genai.Candidate{
+			{
+				Content:      content,
+				FinishReason: finish,
+				Index:        0,
+			},
+		},
+	}
+	if resp != nil {
+		out.UsageMetadata = resp.UsageMetadata
+		out.ModelVersion = resp.ModelVersion
+	}
+	return out
+}
+
+func writeModelJSON(w http.ResponseWriter, resp *genai.GenerateContentResponse) {
+	data, err := json.Marshal(resp)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("encoding model response: %v", err), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(data); err != nil {
+		slog.Debug("writing model response", "error", err)
 	}
 }
 
@@ -1893,14 +1570,25 @@ func invokeADKModel(ctx context.Context, llm model.LLM, req *model.LLMRequest) (
 	}, nil
 }
 
-func copyResponseHeaders(dst, src http.Header) {
-	for k, vals := range src {
-		low := strings.ToLower(k)
-		if hopByHopHeaders[low] || low == "content-encoding" {
+func mergeTextParts(parts []*genai.Part) []*genai.Part {
+	out := make([]*genai.Part, 0, len(parts))
+	for _, p := range parts {
+		if p == nil {
 			continue
 		}
-		dst[k] = slices.Clone(vals)
+		if len(out) > 0 && isPlainTextPart(p) && isPlainTextPart(out[len(out)-1]) && p.Thought == out[len(out)-1].Thought && len(p.ThoughtSignature) == 0 && len(out[len(out)-1].ThoughtSignature) == 0 {
+			merged := *out[len(out)-1]
+			merged.Text += p.Text
+			out[len(out)-1] = &merged
+			continue
+		}
+		out = append(out, p)
 	}
+	return out
+}
+
+func isPlainTextPart(p *genai.Part) bool {
+	return p.FunctionCall == nil && p.FunctionResponse == nil && p.InlineData == nil && p.FileData == nil && p.ExecutableCode == nil && p.CodeExecutionResult == nil
 }
 
 type statusBuffer struct {

@@ -1,6 +1,7 @@
 package adksidecar
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"iter"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/adk/v2/agent/remoteagent/v2"
 	"google.golang.org/adk/v2/auth"
 	"google.golang.org/adk/v2/model"
+	"google.golang.org/adk/v2/model/gemini"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
@@ -54,10 +56,11 @@ type SandboxAgentConfig struct {
 	Agent string
 	// Command replaces the agent's command line (for example, with a test agent).
 	Command string
-	// Model configures the ADK model.LLM used for routing and optional direct
-	// invocation when no upstream API key is configured on the backend.
+	// Model configures the ADK model.LLM invoked on /model. When nil and
+	// ModelName is set, NewSandboxAgent constructs a Gemini model.LLM
+	// automatically.
 	Model model.LLM
-	// ModelName configures a model ID string directly when Model is nil.
+	// ModelName configures a Gemini model ID when Model is nil.
 	ModelName            string
 	Tools                []tool.Tool
 	Plugins              []*plugin.Plugin
@@ -92,9 +95,12 @@ type SandboxAgent struct {
 }
 
 // NewSandboxAgent builds a SandboxAgent backed by cfg.Backend.
-func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
+func NewSandboxAgent(ctx context.Context, cfg SandboxAgentConfig) (*SandboxAgent, error) {
 	if cfg.Backend == nil {
 		return nil, errors.New("SandboxAgent requires a non-nil Backend")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	if cfg.Name == "" {
 		cfg.Name = DefaultAgentName
@@ -103,9 +109,17 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 	if profile == "" {
 		profile = DefaultAgentProfile
 	}
+	llm := cfg.Model
 	modelName := strings.TrimSpace(cfg.ModelName)
-	if cfg.Model != nil {
-		modelName = strings.TrimSpace(cfg.Model.Name())
+	if llm == nil && modelName != "" {
+		var err error
+		llm, err = newModelFromName(ctx, modelName)
+		if err != nil {
+			return nil, fmt.Errorf("creating ADK model for %q: %w", modelName, err)
+		}
+	}
+	if llm != nil {
+		modelName = strings.TrimSpace(llm.Name())
 	}
 	sa := &SandboxAgent{
 		name:                 cfg.Name,
@@ -113,7 +127,7 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 		backend:              cfg.Backend,
 		agentProfile:         profile,
 		command:              cfg.Command,
-		llm:                  cfg.Model,
+		llm:                  llm,
 		modelName:            modelName,
 		tools:                slices.Clone(cfg.Tools),
 		plugins:              slices.Clone(cfg.Plugins),
@@ -138,6 +152,33 @@ func NewSandboxAgent(cfg SandboxAgentConfig) (*SandboxAgent, error) {
 	return sa, nil
 }
 
+func newModelFromName(ctx context.Context, name string) (model.LLM, error) {
+	if !isGeminiModel(name) {
+		return nil, fmt.Errorf("unsupported model %q for automatic creation; pass a model.LLM in SandboxAgentConfig.Model", name)
+	}
+	modelID := strings.TrimPrefix(strings.TrimPrefix(name, "google/"), "models/")
+	return gemini.NewModel(ctx, modelID, nil)
+}
+
+func isAnthropicModel(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(lower, "anthropic/") || strings.HasPrefix(lower, "claude") {
+		return true
+	}
+	switch lower {
+	case "sonnet", "opus", "haiku":
+		return true
+	}
+	return false
+}
+
+func isGeminiModel(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasPrefix(lower, "google/") ||
+		strings.HasPrefix(lower, "models/gemini") ||
+		strings.HasPrefix(lower, "gemini")
+}
+
 func (sa *SandboxAgent) AgentProfile() string      { return sa.agentProfile }
 func (sa *SandboxAgent) Command() string           { return sa.command }
 func (sa *SandboxAgent) Model() model.LLM          { return sa.llm }
@@ -157,51 +198,30 @@ func (sa *SandboxAgent) AfterToolCallbacks() []llmagent.AfterToolCallback {
 	return slices.Clone(sa.afterToolCallbacks)
 }
 
-// GeminiModelName returns the bare Gemini model ID (e.g. "gemini-3.5-flash-lite")
-// if configured, or empty string otherwise.
-func (sa *SandboxAgent) GeminiModelName() string {
-	raw := strings.TrimPrefix(sa.modelName, "models/")
-	if rest, ok := strings.CutPrefix(raw, "google/"); ok {
-		return rest
-	}
-	if strings.HasPrefix(raw, "gemini") {
-		return raw
-	}
-	return ""
-}
-
-// AnthropicModelName returns the bare Claude model ID (e.g. "claude-sonnet-4-5"
-// or "sonnet") if configured, or empty string otherwise.
-func (sa *SandboxAgent) AnthropicModelName() string {
-	raw := strings.TrimPrefix(sa.modelName, "models/")
-	if rest, ok := strings.CutPrefix(raw, "anthropic/"); ok {
-		return rest
-	}
-	if strings.HasPrefix(raw, "claude") {
-		return raw
-	}
-	if sa.agentProfile == "claude" && raw != "" && !strings.Contains(raw, "/") {
-		return raw
-	}
-	return ""
-}
-
-// SidecarModelID returns the --model flag value for a2a-serve-sidecar, formatted
-// for the configured agent profile (provider/model for opencode, bare model name
-// for claude).
+// SidecarModelID returns the --model flag value for a2a-serve-sidecar derived
+// from the configured ADK model.LLM, formatted for the agent profile
+// (provider/model for opencode, bare Claude model name for claude). Returns ""
+// when no model.LLM is configured or when the model name does not match the
+// claude profile so the agent keeps its default while /model invokes model.LLM.
 func (sa *SandboxAgent) SidecarModelID() string {
-	modelID := strings.TrimPrefix(sa.modelName, "models/")
+	if sa.llm == nil {
+		return ""
+	}
+	modelID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sa.llm.Name()), "models/"))
 	if modelID == "" {
 		return ""
 	}
 	if sa.agentProfile == "claude" {
+		if !isAnthropicModel(modelID) {
+			return ""
+		}
 		return strings.TrimPrefix(modelID, "anthropic/")
 	}
 	if strings.Contains(modelID, "/") {
 		return modelID
 	}
 	switch {
-	case strings.HasPrefix(modelID, "claude"):
+	case isAnthropicModel(modelID):
 		return "anthropic/" + modelID
 	case strings.HasPrefix(modelID, "gpt"), strings.HasPrefix(modelID, "o1"), strings.HasPrefix(modelID, "o3"), strings.HasPrefix(modelID, "o4"):
 		return "openai/" + modelID
