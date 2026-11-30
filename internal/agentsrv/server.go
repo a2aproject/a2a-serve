@@ -553,6 +553,7 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 			Store:      s.store,
 			Turns:      s.chatTurns,
 			Supervisor: s.supervisor,
+			Configured: func(kind string) bool { return s.rt.Config().HasMessenger(kind) || s.supervisor.Messenger(kind) != nil },
 			Chain:      s.chain,
 			Now:        opts.Now,
 			MinWait:    s.timings.ScheduleMinWait,

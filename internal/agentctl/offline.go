@@ -69,7 +69,7 @@ func openOffline(d agentdir.Dir, release func() error) (*offline, error) {
 		Store:     st,
 		Pairings:  pairings.New(pairings.Deps{Store: st, BaseURL: func() string { return base }, Ads: ads, Homes: d}),
 		Contacts:  contacts.Service{Store: st},
-		Schedules: schedulesvc.Service{Store: st},
+		Schedules: schedulesvc.Service{Store: st, HasMessenger: cfg.HasMessenger},
 		// A stopped agent runs with no secrets.
 		Runtime: agentdir.NewRuntime(d, cfg, nil),
 	})

@@ -65,6 +65,7 @@ type Runner struct {
 	store      *store.Store
 	turns      Turns
 	supervisor MessengerLookup
+	configured func(kind string) bool
 	// chain gives the user a schedule runs as its role at each run.
 	chain *auth.Chain
 	now   func() time.Time
@@ -89,6 +90,9 @@ type Deps struct {
 	Store      *store.Store
 	Turns      Turns
 	Supervisor MessengerLookup
+	// Configured reports whether the agent has the messenger kind, so --chat
+	// can refuse one it lacks. Optional.
+	Configured func(kind string) bool
 	Chain      *auth.Chain
 	Now        func() time.Time
 	MinWait    time.Duration
@@ -101,6 +105,7 @@ func New(ctx context.Context, deps Deps) *Runner {
 		store:      deps.Store,
 		turns:      deps.Turns,
 		supervisor: deps.Supervisor,
+		configured: deps.Configured,
 		chain:      deps.Chain,
 		now:        deps.Now,
 		minWait:    deps.MinWait,
@@ -417,7 +422,7 @@ func (sc *Runner) Service() schedulesvc.Service { return sc.manage(schedulesvc.L
 func (sc *Runner) manage(limits schedulesvc.Limits) schedulesvc.Service {
 	return schedulesvc.Service{Store: sc.store, Now: sc.now, Changed: sc.Wake, Limits: limits, Removed: func(name string) {
 		sc.turns.DropPosted(scheduleTurnKey(name))
-	}}
+	}, HasMessenger: sc.configured}
 }
 
 // RunNow starts a run of a schedule at once, without changing when it runs
