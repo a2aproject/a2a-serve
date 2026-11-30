@@ -118,14 +118,16 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("plain text once", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-once")
+		stagingArgs := map[string]any{"service": "staging"}
+		approvals.Ask("ctx-1", "deploy_service", "call-once", stagingArgs)
 		ht := &hostTools{approvals: approvals}
 		var consumedID, consumedScope string
-		var consumedOK bool
+		var mismatchOK, consumedOK bool
 		exec := ht.middleware(nil)(fakeApprovalExecutor{
 			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 				return func(yield func(a2a.Event, error) bool) {
-					consumedID, consumedScope, consumedOK = approvals.Consume("ctx-1", "deploy_service")
+					_, _, mismatchOK = approvals.Consume("ctx-1", "deploy_service", map[string]any{"service": "production"})
+					consumedID, consumedScope, consumedOK = approvals.Consume("ctx-1", "deploy_service", stagingArgs)
 					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 				}
 			},
@@ -141,10 +143,13 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 				t.Fatalf("Execute() error = %v", err)
 			}
 		}
+		if mismatchOK {
+			t.Fatalf("Approvals.Consume(production) = true, want false")
+		}
 		if !consumedOK || consumedID != "call-once" || consumedScope != hosttools.ApprovalOnce {
 			t.Fatalf("Approvals.Consume() = (%q, %q, %v), want (%q, %q, true)", consumedID, consumedScope, consumedOK, "call-once", hosttools.ApprovalOnce)
 		}
-		if id, scope, ok := approvals.Consume("ctx-1", "deploy_service"); ok {
+		if id, scope, ok := approvals.Consume("ctx-1", "deploy_service", stagingArgs); ok {
 			t.Fatalf("Approvals.Consume() after turn = (%q, %q, true), want false", id, scope)
 		}
 	})
@@ -152,7 +157,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("structured always persists first call ID across turns", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-first")
+		approvals.Ask("ctx-1", "deploy_service", "call-first", map[string]any{"service": "staging"})
 		ht := &hostTools{approvals: approvals}
 		exec := ht.middleware(nil)(fakeApprovalExecutor{
 			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -176,8 +181,8 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 				t.Fatalf("Execute() error = %v", err)
 			}
 		}
-		for i := range 2 {
-			id, scope, ok := approvals.Consume("ctx-1", "deploy_service")
+		for i, args := range []map[string]any{{"service": "staging"}, {"service": "production"}} {
+			id, scope, ok := approvals.Consume("ctx-1", "deploy_service", args)
 			if !ok || id != "call-first" || scope != hosttools.ApprovalAlways {
 				t.Fatalf("Approvals.Consume() #%d = (%q, %q, %v), want (%q, %q, true)", i+1, id, scope, ok, "call-first", hosttools.ApprovalAlways)
 			}
@@ -187,13 +192,14 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("reject grants nothing", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-reject")
+		args := map[string]any{"service": "staging"}
+		approvals.Ask("ctx-1", "deploy_service", "call-reject", args)
 		ht := &hostTools{approvals: approvals}
 		var consumedOK bool
 		exec := ht.middleware(nil)(fakeApprovalExecutor{
 			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 				return func(yield func(a2a.Event, error) bool) {
-					_, _, consumedOK = approvals.Consume("ctx-1", "deploy_service")
+					_, _, consumedOK = approvals.Consume("ctx-1", "deploy_service", args)
 					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
 				}
 			},

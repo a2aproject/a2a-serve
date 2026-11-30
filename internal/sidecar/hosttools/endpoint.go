@@ -208,7 +208,7 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 	if len(body) > MaxMessage {
 		return refusal(r, http.StatusRequestEntityTooLarge, "the tools request body is too large")
 	}
-	toolName, isCall, isBatchWithCall, valid := inspectToolsCall(body)
+	toolName, args, isCall, isBatchWithCall, valid := inspectToolsCall(body)
 	if !valid {
 		return refusal(r, http.StatusBadRequest, "the tools endpoint needs a JSON-RPC body")
 	}
@@ -219,7 +219,7 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 		if toolName == "" {
 			return refusal(r, http.StatusForbidden, "tools/call needs a tool name")
 		}
-		callID, approval, ok := p.approvals.Consume(contextID, toolName)
+		callID, approval, ok := p.approvals.Consume(contextID, toolName, args)
 		if !ok {
 			return refusal(r, http.StatusForbidden, "tool call is not approved")
 		}
@@ -235,44 +235,107 @@ func (p *Proxy) gatePost(r *http.Request, contextID string) *http.Response {
 	return nil
 }
 
-func inspectToolsCall(body []byte) (toolName string, isCall, isBatchWithCall, valid bool) {
+func inspectToolsCall(body []byte) (toolName string, args json.RawMessage, isCall, isBatchWithCall, valid bool) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
-		return "", false, false, false
+		return "", nil, false, false, false
+	}
+	dup, err := hasDuplicateKeys(trimmed)
+	if err != nil || dup {
+		return "", nil, false, false, false
 	}
 	if trimmed[0] == '[' {
-		var batch []struct {
-			Method string `json:"method"`
-		}
+		var batch []map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
-			return "", false, false, false
+			return "", nil, false, false, false
 		}
 		for _, item := range batch {
-			if item.Method == "tools/call" {
-				return "", false, true, true
+			if item == nil || hasCaseFoldedKey(item, "method", "params") {
+				return "", nil, false, false, false
+			}
+			method, ok := jsonStringField(item, "method")
+			if !ok {
+				return "", nil, false, false, false
+			}
+			if method == "tools/call" {
+				return "", nil, false, true, true
 			}
 		}
-		return "", false, false, true
+		return "", nil, false, false, true
 	}
-	var msg struct {
-		Method string          `json:"method"`
-		Params json.RawMessage `json:"params"`
+	if trimmed[0] != '{' {
+		return "", nil, false, false, false
 	}
+	var msg map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &msg); err != nil {
-		return "", false, false, false
+		return "", nil, false, false, false
 	}
-	if msg.Method != "tools/call" {
-		return "", false, false, true
+	if hasCaseFoldedKey(msg, "method", "params") {
+		return "", nil, false, false, false
 	}
-	var params struct {
-		Name string `json:"name"`
+	method, ok := jsonStringField(msg, "method")
+	if !ok {
+		return "", nil, false, false, false
 	}
-	if len(msg.Params) > 0 {
-		if err := json.Unmarshal(msg.Params, &params); err != nil {
-			return "", true, false, false
+	if method != "tools/call" {
+		return "", nil, false, false, true
+	}
+	rawParams := bytes.TrimSpace(msg["params"])
+	if len(rawParams) == 0 || bytes.Equal(rawParams, []byte("null")) {
+		return "", nil, true, false, true
+	}
+	if rawParams[0] != '{' {
+		return "", nil, true, false, false
+	}
+	var params map[string]json.RawMessage
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return "", nil, true, false, false
+	}
+	if hasCaseFoldedKey(params, "name", "arguments") {
+		return "", nil, true, false, false
+	}
+	name, ok := jsonStringField(params, "name")
+	if !ok {
+		return "", nil, true, false, false
+	}
+	rawArgs := bytes.TrimSpace(params["arguments"])
+	if len(rawArgs) > 0 && !bytes.Equal(rawArgs, []byte("null")) {
+		if rawArgs[0] != '{' {
+			return "", nil, true, false, false
+		}
+		args = rawArgs
+	}
+	return name, args, true, false, true
+}
+
+// hasCaseFoldedKey reports whether obj contains a key matching any of keys
+// case-insensitively with a different casing, preventing struct-unmarshal
+// differentials in Go hosts.
+func hasCaseFoldedKey(obj map[string]json.RawMessage, keys ...string) bool {
+	for k := range obj {
+		for _, want := range keys {
+			if k != want && strings.EqualFold(k, want) {
+				return true
+			}
 		}
 	}
-	return params.Name, true, false, true
+	return false
+}
+
+func jsonStringField(obj map[string]json.RawMessage, key string) (string, bool) {
+	raw, ok := obj[key]
+	if !ok {
+		return "", true
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return "", true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
 }
 
 // CloseIdleConnections closes the proxy's idle connections to the endpoint.
