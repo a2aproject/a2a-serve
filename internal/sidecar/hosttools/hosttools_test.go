@@ -724,8 +724,10 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 		t.Fatalf("host got %d unapproved tools/call, want 0", got)
 	}
 
+	callInput := map[string]any{"text": "hi"}
+
 	decision = hosttools.DecisionAllow
-	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-allow", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || !ok {
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-allow", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Input: callInput, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || !ok {
 		t.Fatalf("Hooks.Decide(allow) = %v, %v, want ok and no error", ok, err)
 	}
 	if resp := post(callBody, map[string]string{
@@ -739,7 +741,7 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 	}
 
 	decision = hosttools.DecisionAsk
-	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-once", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-once", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Input: callInput, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
 		t.Fatalf("Hooks.Decide(ask) = %v, %v, want false and no error", ok, err)
 	}
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusForbidden {
@@ -753,7 +755,7 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 		t.Fatalf("replayed resolved ask once tools/call status = %d, want 403", resp.StatusCode)
 	}
 
-	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-reject", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-reject", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Input: callInput, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
 		t.Fatalf("Hooks.Decide(ask reject) = %v, %v, want false and no error", ok, err)
 	}
 	approvals.ResolveAsk("ctx-1", "call-ask-reject", false, false)
@@ -761,7 +763,7 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 		t.Fatalf("rejected ask tools/call status = %d, want 403", resp.StatusCode)
 	}
 
-	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-always", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "call-ask-always", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true, Input: callInput, ContextID: "ctx-1", TaskID: "task-1"}); err != nil || ok {
 		t.Fatalf("Hooks.Decide(ask always) = %v, %v, want false and no error", ok, err)
 	}
 	approvals.ResolveAsk("ctx-1", "call-ask-always", true, true)
@@ -806,7 +808,7 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 		w.WriteHeader(http.StatusOK)
 	}))
 	approvals := hosttools.NewApprovals("host")
-	approvals.AllowOnce("ctx-1", "echo", "call-echo")
+	approvals.AllowOnce("ctx-1", "echo", "call-echo", nil)
 
 	rt := ep.ProxyWithApprovals(approvals).For("ctx-1", func() string { return "task-1" })
 
@@ -900,8 +902,228 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 	}
 
 	// Ensure none of the rejected payloads consumed the approved echo grant.
-	id, scope, ok := approvals.Consume("ctx-1", "echo")
+	id, scope, ok := approvals.Consume("ctx-1", "echo", nil)
 	if !ok || id != "call-echo" || scope != hosttools.ApprovalOnce {
 		t.Fatalf("Approvals.Consume(echo) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-echo", hosttools.ApprovalOnce)
+	}
+}
+
+func TestProxyWithApprovalsBindsCallArguments(t *testing.T) {
+	t.Parallel()
+	var decision string
+	host := refhost.NewTools(refhost.ToolsConfig{
+		Hooks: allHooks,
+		Decide: func(hosttools.BeforeToolParams) hosttools.BeforeToolResult {
+			return hosttools.BeforeToolResult{Decision: decision}
+		},
+	})
+	ep := serve(t, host)
+	approvals := hosttools.NewApprovals("host")
+	h := hosttools.NewHooks(dial(t, ep), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), approvals)
+	t.Cleanup(func() { h.Close(context.Background()) })
+
+	proxy := ep.ProxyWithApprovals(approvals)
+	rt := proxy.For("ctx-1", func() string { return "task-1" })
+
+	post := func(body string, sid string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://tools.sidecar.internal/mcp", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if sid != "" {
+			req.Header.Set("Mcp-Session-Id", sid)
+		}
+		resp, err := rt.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("Proxy.RoundTrip() error = %v", err)
+		}
+		t.Cleanup(func() {
+			if err := resp.Body.Close(); err != nil {
+				t.Errorf("resp.Body.Close() error = %v", err)
+			}
+		})
+		return resp
+	}
+
+	initResp := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"agent","version":"1"}}}`, "")
+	if initResp.StatusCode != http.StatusOK {
+		t.Fatalf("initialize status = %d, want 200", initResp.StatusCode)
+	}
+	sid := initResp.Header.Get("Mcp-Session-Id")
+
+	decision = hosttools.DecisionAllow
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-staging-allow", Kind: "other", Title: "host_deploy_service", Tool: "host.deploy_service", MCP: true,
+		Input: map[string]any{"service": "staging", "replicas": 2}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow staging) = %v, %v, want ok and no error", ok, err)
+	}
+
+	mismatched := []struct {
+		name       string
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "substituted service argument",
+			body:       `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"production","replicas":2}}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "missing argument",
+			body:       `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"staging"}}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "extra argument",
+			body:       `{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"staging","replicas":2,"force":true}}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "omitted arguments",
+			body:       `{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"deploy_service"}}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "duplicate argument key",
+			body:       `{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"production","service":"staging","replicas":2}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "case-folded arguments key",
+			body:       `{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"deploy_service","Arguments":{"service":"staging","replicas":2}}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "unicode EqualFold arguments key",
+			body:       "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"deploy_service\",\"argument\u017f\":{\"service\":\"staging\",\"replicas\":2}}}",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "non-object arguments",
+			body:       `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"deploy_service","arguments":["staging"]}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+	for _, tc := range mismatched {
+		if resp := post(tc.body, sid); resp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s status = %d, want %d", tc.name, resp.StatusCode, tc.wantStatus)
+		}
+	}
+	if got := len(host.Records("tools/call")); got != 0 {
+		t.Fatalf("host got %d mismatched tools/call, want 0", got)
+	}
+
+	if resp := post(`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"deploy_service","arguments":{"replicas": 2.0, "service": "staging"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("matching staging tools/call with reordered keys status = %d, want 200", resp.StatusCode)
+	}
+
+	decision = hosttools.DecisionAsk
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-staging-ask", Kind: "other", Title: "host_deploy_service", Tool: "host.deploy_service", MCP: true,
+		Input: map[string]any{"service": "staging"}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || ok {
+		t.Fatalf("Hooks.Decide(ask staging) = %v, %v, want false and no error", ok, err)
+	}
+	approvals.ResolveAsk("ctx-1", "call-staging-ask", true, false)
+	if resp := post(`{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"production"}}}`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ask once substituted service status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"staging"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("ask once matching service status = %d, want 200", resp.StatusCode)
+	}
+
+	decision = hosttools.DecisionAllow
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-empty-1", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true,
+		ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow empty) = %v, %v, want ok and no error", ok, err)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"echo","arguments":{"text":"smuggled"}}}`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("smuggled args on empty approval status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"echo"}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("empty args on nil approval status = %d, want 200", resp.StatusCode)
+	}
+	approvals.AllowOnce("ctx-1", "echo", "call-empty-2", map[string]any{})
+	if resp := post(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"echo","arguments":null}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("null args on empty-object approval status = %d, want 200", resp.StatusCode)
+	}
+	approvals.AllowOnce("ctx-1", "echo", "call-unencodable", make(chan int))
+	if resp := post(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"echo","arguments":{}}}`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unencodable input approval status = %d, want 403", resp.StatusCode)
+	}
+
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-q-a", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true,
+		Input: map[string]any{"text": "a"}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow a) = %v, %v, want ok and no error", ok, err)
+	}
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-q-b", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true,
+		Input: map[string]any{"text": "b"}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow b) = %v, %v, want ok and no error", ok, err)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"echo","arguments":{"text":"b"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("out-of-order queued b status = %d, want 200", resp.StatusCode)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"echo","arguments":{"text":"c"}}}`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unapproved c while a is queued status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"echo","arguments":{"text":"a"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("remaining queued a status = %d, want 200", resp.StatusCode)
+	}
+
+	largeText := strings.Repeat("x", 70<<10)
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-large", Kind: "other", Title: "host_echo", Tool: "host.echo", MCP: true,
+		Input: map[string]any{"text": largeText}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || !ok {
+		t.Fatalf("Hooks.Decide(allow large) = %v, %v, want ok and no error", ok, err)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"echo","arguments":{"text":"other"}}}`, sid); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("mismatched args on oversized input approval status = %d, want 403", resp.StatusCode)
+	}
+	if resp := post(`{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"echo","arguments":{"text":"`+largeText+`"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("matching oversized input approval status = %d, want 200", resp.StatusCode)
+	}
+
+	decision = hosttools.DecisionAsk
+	if _, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{
+		ID: "call-always", Kind: "other", Title: "host_deploy_service", Tool: "host.deploy_service", MCP: true,
+		Input: map[string]any{"service": "staging"}, ContextID: "ctx-1", TaskID: "task-1",
+	}); err != nil || ok {
+		t.Fatalf("Hooks.Decide(ask always) = %v, %v, want false and no error", ok, err)
+	}
+	approvals.ResolveAsk("ctx-1", "call-always", true, true)
+	if resp := post(`{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"deploy_service","arguments":{"service":"production"}}}`, sid); resp.StatusCode != http.StatusOK {
+		t.Fatalf("always approval with new args status = %d, want 200", resp.StatusCode)
+	}
+
+	type callApproval struct {
+		Call     string
+		Approval string
+	}
+	var gotCalls []callApproval
+	for _, r := range host.Records("tools/call") {
+		gotCalls = append(gotCalls, callApproval{Call: r.Call, Approval: r.Approval})
+	}
+	wantCalls := []callApproval{
+		{Call: "call-staging-allow", Approval: hosttools.ApprovalOnce},
+		{Call: "call-staging-ask", Approval: hosttools.ApprovalOnce},
+		{Call: "call-empty-1", Approval: hosttools.ApprovalOnce},
+		{Call: "call-empty-2", Approval: hosttools.ApprovalOnce},
+		{Call: "call-q-b", Approval: hosttools.ApprovalOnce},
+		{Call: "call-q-a", Approval: hosttools.ApprovalOnce},
+		{Call: "call-large", Approval: hosttools.ApprovalOnce},
+		{Call: "call-always", Approval: hosttools.ApprovalAlways},
+	}
+	if diff := cmp.Diff(wantCalls, gotCalls); diff != "" {
+		t.Fatalf("%s/%s on forwarded tools/call wrong result (-want +got) diff = %s", hosttools.HeaderCall, hosttools.HeaderApproval, diff)
 	}
 }
