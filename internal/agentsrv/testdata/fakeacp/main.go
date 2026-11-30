@@ -812,6 +812,9 @@ func (a *agent) prompt(m message, canceled chan struct{}) {
 	case "fetch":
 		a.chunk(sid, fetch(arg))
 		end("end_turn")
+	case "post":
+		a.chunk(sid, postJSON(arg))
+		end("end_turn")
 	case "dial":
 		c, err := net.DialTimeout("tcp", arg, 10*time.Second)
 		if err != nil {
@@ -1152,4 +1155,28 @@ func fetch(url string) string {
 		return "fetch error: " + err.Error()
 	}
 	return fmt.Sprintf("fetch %d %s", resp.StatusCode, body)
+}
+
+// postJSON sends POST <url> with <json> body (split on the first space) and
+// returns the status and up to 4 KiB of the body.
+func postJSON(arg string) string {
+	rawURL, bodyText, ok := strings.Cut(arg, " ")
+	if !ok {
+		return "post error: want <url> <json>"
+	}
+	c := &http.Client{Timeout: 15 * time.Second}
+	resp, err := c.Post(rawURL, "application/json", strings.NewReader(bodyText))
+	if err != nil {
+		return "post error: " + err.Error()
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, "closing the body:", err)
+		}
+	}()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	if err != nil {
+		return "post error: " + err.Error()
+	}
+	return fmt.Sprintf("post %d %s", resp.StatusCode, body)
 }

@@ -57,7 +57,19 @@ $ a2a-serve-sidecar --agent claude --workspace dir:$PWD \
 {"ready":true,"a2a":"unix:///tmp/a2a-serve-sidecar.sock","sandbox":"docker (rootless)","workspace":"dir","egress":"proxy"}
 ```
 
-The agent gets placeholder model keys, and the proxy adds the real ones. `--egress-proxy` needs `--sandbox docker`, `gvisor` or `bwrap`, and replaces `--egress`, `--egress-allow`, `--egress-middleware`, `--inject-model-key` and `--egress-inject-header`. [a2a-serve-sidecar egress proxy protocol](a2a-serve-sidecar-egress-proxy.md) specifies what the proxy gets and answers.
+The agent gets placeholder model keys, and the proxy adds the real ones. `--egress-proxy` needs `--sandbox docker`, `gvisor` or `bwrap`, and replaces `--egress`, `--egress-allow`, `--egress-middleware`, `--model-endpoint`, `--inject-model-key` and `--egress-inject-header`. [a2a-serve-sidecar egress proxy protocol](a2a-serve-sidecar-egress-proxy.md) specifies what the proxy gets and answers.
+
+## Canonical model endpoint
+
+`--model-endpoint` intercepts Gemini and Anthropic inference calls and sends them to one HTTP or Unix socket endpoint of the host in a canonical `genai`-aligned JSON/SSE format:
+
+```console
+$ printf '%s\n' "$HOST_TOKEN" | a2a-serve-sidecar --agent claude --workspace dir:$PWD \
+    --egress allowlist \
+    --model-endpoint http://127.0.0.1:9000/model
+```
+
+The agent gets placeholder API keys for Gemini and Anthropic unless `--env` or `--secret` sets them, and `--model-endpoint` composes with `--egress`, `--egress-allow`, `--egress-middleware` for other hosts and `--egress-inject-header` for other hosts. [Model endpoint](a2a-serve-sidecar-model.md) specifies the request and response formats.
 
 ## Egress middleware and header injection
 
@@ -84,7 +96,7 @@ The endpoint serves A2A over JSON-RPC at `/` and over REST, and the agent card a
 Over loopback HTTP (`http://127.0.0.1` or `http://localhost`), each side authenticates the other with a run-scoped token:
 
 - **Host to sidecar:** When `--listen` is a loopback address, `a2a-serve-sidecar` generates a token and prints it in the ready line's `token` field. Send `Authorization: Bearer <token>` on every A2A request, including `GET /.well-known/agent-card.json`.
-- **Sidecar to host:** When `--egress-proxy`, `--egress-middleware`, `--tools`, a URL `--workspace` or a `--contact` is a loopback `http://` URL, write the host's token on one line to the sidecar's stdin. `a2a-serve-sidecar` reads it before the ready line and sends it in the `A2A-Sidecar-Token` header on every request to those endpoints. With `--sandbox local`, the agent connects to `--tools` itself and sends the token too.
+- **Sidecar to host:** When `--egress-proxy`, `--egress-middleware`, `--model-endpoint`, `--tools`, a URL `--workspace` or a `--contact` is a loopback `http://` URL, write the host's token on one line to the sidecar's stdin. `a2a-serve-sidecar` reads it before the ready line and sends it in the `A2A-Sidecar-Token` header on every request to those endpoints. With `--sandbox local`, the agent connects to `--tools` itself and sends the token too.
 
 ```console
 $ printf '%s\n' "$HOST_TOKEN" | a2a-serve-sidecar --agent opencode --workspace dir:$PWD \
@@ -250,10 +262,11 @@ The key is the same for every embedder of the core, so a host reads one key whet
 | `--model string` |  | Model of the agent, in its own format: provider/model for opencode, such as openrouter/~google/gemini-flash-latest, a Claude model for claude, such as sonnet, a Copilot model for copilot, such as gpt-6.2-sol, or a Gemini model for agy, such as gemini-3.6-flash (default: the agent's) |
 | `--image string` |  | Container image of the agent (default: the image of --agent); only applies to --sandbox docker and gvisor |
 | `--sandbox string` | `docker` | Where the agent runs: docker, gvisor for Docker containers under gVisor's runtime runsc, bwrap for bubblewrap on this machine, with the agent and the a2a CLI that this machine has, or local for this machine without isolation |
-| `--egress mode` |  | Where the sandbox may connect, a mode: internet (the public internet and the --egress-allow hosts) or allowlist (only the --egress-allow hosts, the hosts of --inject-model-key and --egress-inject-header, and the --egress-middleware hosts) (default internet) |
+| `--egress mode` |  | Where the sandbox may connect, a mode: internet (the public internet and the --egress-allow hosts) or allowlist (only the --egress-allow hosts, the hosts of --inject-model-key and --egress-inject-header, the --egress-middleware hosts, and the --model-endpoint providers) (default internet) |
 | `--egress-allow rule` |  | Host the sandbox may also reach, private ones included: a rule such as nas.lan, \*.example.com, 192.168.1.20 or 192.168.1.0/24, with an optional :port |
 | `--egress-middleware host[:port]=URL` |  | HTTP middleware for a host: host[:port]=URL, with http://host:port[/path] or unix:///path; a2a-serve-sidecar terminates TLS for that host and forwards its requests in origin form with A2A-Sidecar-Context and A2A-Sidecar-Task headers |
-| `--egress-proxy URL` |  | HTTP proxy that decides every connection of the sandbox and may intercept its requests, such as its model calls, a URL: http://host:port or unix:///path; the agent gets placeholder model keys, and the proxy adds the real ones. Replaces --egress, --egress-allow, --egress-middleware, --inject-model-key and --egress-inject-header |
+| `--model-endpoint URL` |  | Canonical model endpoint of the host, a URL: http://host:port[/path] or unix:///path; a2a-serve-sidecar intercepts Gemini and Anthropic inference calls, translates them to and from genai JSON/SSE, and gives the agent placeholder API keys |
+| `--egress-proxy URL` |  | HTTP proxy that decides every connection of the sandbox and may intercept its requests, such as its model calls, a URL: http://host:port or unix:///path; the agent gets placeholder model keys, and the proxy adds the real ones. Replaces --egress, --egress-allow, --egress-middleware, --model-endpoint, --inject-model-key and --egress-inject-header |
 | `--env NAME=value` |  | Variable for the agent: NAME=value, such as DEBUG=1 |
 | `--secret NAME` |  | Variable of your environment to pass to the agent, such as an API key: a NAME; the agent can read it |
 | `--inject-model-key provider=NAME` |  | API key that a2a-serve-sidecar adds to the sandbox's requests to a model provider; the agent gets a placeholder in the variable: provider=NAME, with provider one of anthropic, gemini, openai, openrouter and NAME a variable of your environment, such as anthropic=ANTHROPIC_API_KEY |

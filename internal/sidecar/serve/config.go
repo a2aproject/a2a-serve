@@ -76,9 +76,13 @@ type Config struct {
 	// EgressMiddleware are host[:port]=URL pairs of HTTP middlewares for
 	// individual hosts.
 	EgressMiddleware []string
+	// ModelEndpoint is the URL of the host's canonical genai model endpoint
+	// (http://host:port[/path] or unix:///path) that receives translated
+	// Gemini and Anthropic inference requests.
+	ModelEndpoint string
 	// EgressProxy is the URL of the proxy that decides every connection
 	// of the sandbox, in place of Egress, EgressAllow, EgressMiddleware,
-	// ModelKeys and InjectHeaders.
+	// ModelEndpoint, ModelKeys and InjectHeaders.
 	EgressProxy string
 	// Env are NAME=value pairs the agent gets.
 	Env []string
@@ -145,6 +149,7 @@ type settings struct {
 	sandbox          string
 	policy           egress.Policy
 	egressMiddleware []egress.MiddlewareEntry
+	modelEndpoint    string
 	egressProxy      string
 	env              []string
 	credentials      []egress.Credential
@@ -197,14 +202,18 @@ func (cfg Config) resolve(ctx context.Context) (settings, error) {
 	}
 	s.credentials = append(modelCreds, headerCreds...)
 	s.hasInjectHeaders = len(headerCreds) > 0
-	var mwPlaceholders []string
+	var mwPlaceholders, modelPlaceholders []string
 	if s.egressMiddleware, mwPlaceholders, err = resolveEgressMiddleware(cfg, credTargets); err != nil {
+		return settings{}, err
+	}
+	if s.modelEndpoint, modelPlaceholders, err = resolveModelEndpoint(cfg, credTargets); err != nil {
 		return settings{}, err
 	}
 	if s.egressProxy != "" {
 		s.env = prependPlaceholders(s.env, placeholderKeys(s.env))
 	} else {
-		s.env = prependPlaceholders(s.env, append(headerPlaceholders, mwPlaceholders...))
+		allPlaceholders := append(append(headerPlaceholders, mwPlaceholders...), modelPlaceholders...)
+		s.env = prependPlaceholders(s.env, allPlaceholders)
 	}
 	if s.workspace, err = parseWorkspace(cfg.Workspace, cfg.WorkspaceSync, s.sandbox); err != nil {
 		return settings{}, err
@@ -266,7 +275,7 @@ func (cfg Config) resolve(ctx context.Context) (settings, error) {
 // needsHostToken reports whether any configured host control endpoint is a
 // loopback http:// URL that needs the host's run-scoped token from stdin.
 func needsHostToken(cfg Config, s settings, contacts []contact.Entry) bool {
-	if isLoopbackHTTP(s.egressProxy) {
+	if isLoopbackHTTP(s.egressProxy) || isLoopbackHTTP(s.modelEndpoint) {
 		return true
 	}
 	for _, e := range s.egressMiddleware {
@@ -318,6 +327,7 @@ func resolveSandbox(cfg Config) (string, error) {
 			"--egress":               cfg.Egress != "",
 			"--egress-allow":         len(cfg.EgressAllow) > 0,
 			"--egress-middleware":    len(cfg.EgressMiddleware) > 0,
+			"--model-endpoint":       cfg.ModelEndpoint != "",
 			"--inject-model-key":     len(cfg.ModelKeys) > 0,
 			"--egress-inject-header": len(cfg.InjectHeaders) > 0,
 			"--egress-proxy":         cfg.EgressProxy != "",

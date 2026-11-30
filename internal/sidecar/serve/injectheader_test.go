@@ -105,12 +105,12 @@ func TestNewBoundaryCACoversInjectedHeaders(t *testing.T) {
 		t.Fatalf("Config.resolve() error = %v", err)
 	}
 
-	b, proxy, mw, err := newBoundary(set, slog.New(slog.DiscardHandler), newTurns(), nil)
+	b, proxy, mw, modelEP, err := newBoundary(set, slog.New(slog.DiscardHandler), newTurns(), nil)
 	if err != nil {
 		t.Fatalf("newBoundary() error = %v", err)
 	}
-	if proxy != nil || mw != nil {
-		t.Fatalf("newBoundary() proxy=%v mw=%v, want nil", proxy, mw)
+	if proxy != nil || mw != nil || modelEP != nil {
+		t.Fatalf("newBoundary() proxy=%v mw=%v modelEP=%v, want nil", proxy, mw, modelEP)
 	}
 	t.Cleanup(func() {
 		if err := b.Close(); err != nil {
