@@ -18,7 +18,6 @@ import (
 	"google.golang.org/adk/v2/auth"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/model/gemini"
-	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/server/adka2a/v2"
 	"google.golang.org/adk/v2/session"
 	"google.golang.org/adk/v2/tool"
@@ -63,7 +62,6 @@ type SandboxAgentConfig struct {
 	// ModelName configures a Gemini model ID when Model is nil.
 	ModelName            string
 	Tools                []tool.Tool
-	Plugins              []*plugin.Plugin
 	BeforeModelCallbacks []llmagent.BeforeModelCallback
 	AfterModelCallbacks  []llmagent.AfterModelCallback
 	BeforeToolCallbacks  []llmagent.BeforeToolCallback
@@ -83,7 +81,6 @@ type SandboxAgent struct {
 	llm                  model.LLM
 	modelName            string
 	tools                []tool.Tool
-	plugins              []*plugin.Plugin
 	beforeModelCallbacks []llmagent.BeforeModelCallback
 	afterModelCallbacks  []llmagent.AfterModelCallback
 	beforeToolCallbacks  []llmagent.BeforeToolCallback
@@ -130,7 +127,6 @@ func NewSandboxAgent(ctx context.Context, cfg SandboxAgentConfig) (*SandboxAgent
 		llm:                  llm,
 		modelName:            modelName,
 		tools:                slices.Clone(cfg.Tools),
-		plugins:              slices.Clone(cfg.Plugins),
 		beforeModelCallbacks: slices.Clone(cfg.BeforeModelCallbacks),
 		afterModelCallbacks:  slices.Clone(cfg.AfterModelCallbacks),
 		beforeToolCallbacks:  slices.Clone(cfg.BeforeToolCallbacks),
@@ -183,8 +179,7 @@ func (sa *SandboxAgent) AgentProfile() string      { return sa.agentProfile }
 func (sa *SandboxAgent) Command() string           { return sa.command }
 func (sa *SandboxAgent) Model() model.LLM          { return sa.llm }
 func (sa *SandboxAgent) ModelName() string         { return sa.modelName }
-func (sa *SandboxAgent) Tools() []tool.Tool        { return slices.Clone(sa.tools) }
-func (sa *SandboxAgent) Plugins() []*plugin.Plugin { return slices.Clone(sa.plugins) }
+func (sa *SandboxAgent) Tools() []tool.Tool { return slices.Clone(sa.tools) }
 func (sa *SandboxAgent) BeforeModelCallbacks() []llmagent.BeforeModelCallback {
 	return slices.Clone(sa.beforeModelCallbacks)
 }

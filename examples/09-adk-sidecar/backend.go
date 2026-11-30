@@ -197,7 +197,6 @@ type BackendConfig struct {
 	Workspace   *SessionWorkspace
 	Contacts    map[string]string
 	Binary      string
-	Plugins     []*plugin.Plugin
 }
 
 // A2AServeBackend starts and shares a2a-serve-sidecar processes and serves the
@@ -210,7 +209,6 @@ type A2AServeBackend struct {
 	hostToken   string
 	contacts    map[string]string
 	binary      string
-	plugins     []*plugin.Plugin
 
 	mcpHandler http.Handler
 	handler    http.Handler
@@ -261,7 +259,6 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 		hostToken:     token,
 		contacts:      maps.Clone(cfg.Contacts),
 		binary:        cfg.Binary,
-		plugins:       slices.Clone(cfg.Plugins),
 		agents:        make(map[string]*agentMCP),
 		invocations:   make(map[string]*activeInvocation),
 		hostToolCalls: make(map[string]*contextToolCalls),
@@ -1141,13 +1138,10 @@ func removeAt(s []string, i int) []string {
 }
 
 func (b *A2AServeBackend) effectivePlugins(inv *activeInvocation) []*plugin.Plugin {
-	if inv != nil && inv.agent != nil && len(inv.agent.Plugins()) > 0 {
-		out := make([]*plugin.Plugin, 0, len(b.plugins)+len(inv.agent.Plugins()))
-		out = append(out, b.plugins...)
-		out = append(out, inv.agent.Plugins()...)
-		return out
+	if inv == nil {
+		return nil
 	}
-	return b.plugins
+	return plugin.FromContext(inv.invCtx)
 }
 
 func (b *A2AServeBackend) runBeforeToolCallbacks(inv *activeInvocation, toolCtx agent.Context, t tool.Tool, args map[string]any) (map[string]any, error) {

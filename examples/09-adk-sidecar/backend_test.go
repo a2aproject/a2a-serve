@@ -38,7 +38,7 @@ type testInvocationContext struct {
 	id   string
 }
 
-func newTestInvocationContext(t *testing.T, contextID string, ag agent.Agent) agent.InvocationContext {
+func newTestInvocationContext(t *testing.T, contextID string, ag agent.Agent, plugins ...*plugin.Plugin) agent.InvocationContext {
 	t.Helper()
 	ctx := context.Background()
 	svc := session.InMemoryService()
@@ -50,12 +50,61 @@ func newTestInvocationContext(t *testing.T, contextID string, ag agent.Agent) ag
 	if err != nil {
 		t.Fatalf("sessionService.Create() error = %v, want nil", err)
 	}
+	if len(plugins) > 0 {
+		ctx = contextWithRunnerPlugins(t, plugins)
+	}
 	return &testInvocationContext{
 		ctx:  ctx,
 		sess: created.Session,
 		ag:   ag,
 		id:   "inv-" + contextID,
 	}
+}
+
+func contextWithRunnerPlugins(t *testing.T, plugins []*plugin.Plugin) context.Context {
+	t.Helper()
+	var captured context.Context
+	captureAgent, err := agent.New(agent.Config{
+		Name: "capture",
+		Run: func(ic agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				captured = context.WithoutCancel(ic)
+				ev := session.NewEvent(ic, ic.InvocationID())
+				ev.Author = "capture"
+				ev.Content = genai.NewContentFromText("ok", genai.RoleModel)
+				yield(ev, nil)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("agent.New(capture) error = %v", err)
+	}
+	sessSvc := session.InMemoryService()
+	r, err := runner.New(runner.Config{
+		AppName:        "capture",
+		Agent:          captureAgent,
+		SessionService: sessSvc,
+		PluginConfig:   runner.PluginConfig{Plugins: plugins},
+	})
+	if err != nil {
+		t.Fatalf("runner.New(capture) error = %v", err)
+	}
+	created, err := sessSvc.Create(t.Context(), &session.CreateRequest{
+		AppName: "capture",
+		UserID:  "u1",
+	})
+	if err != nil {
+		t.Fatalf("sessionService.Create(capture) error = %v", err)
+	}
+	for _, err := range r.Run(t.Context(), "u1", created.Session.ID(), genai.NewContentFromText("init", genai.RoleUser), agent.RunConfig{}) {
+		if err != nil {
+			t.Fatalf("runner.Run(capture) error = %v", err)
+		}
+	}
+	if captured == nil {
+		t.Fatal("capture agent did not record runner context")
+	}
+	return captured
 }
 
 func (c *testInvocationContext) Deadline() (time.Time, bool)     { return c.ctx.Deadline() }
@@ -83,11 +132,10 @@ func (c *testInvocationContext) WithICDelta(*agent.InvocationContextDelta) agent
 	return c
 }
 
-func startTestBackend(t *testing.T, plugins ...*plugin.Plugin) *adksidecar.A2AServeBackend {
+func startTestBackend(t *testing.T) *adksidecar.A2AServeBackend {
 	t.Helper()
 	b, err := adksidecar.NewBackend(adksidecar.BackendConfig{
 		Workspace: adksidecar.NewSessionWorkspace("workspace", 0),
-		Plugins:   plugins,
 	})
 	if err != nil {
 		t.Fatalf("NewBackend() error = %v, want nil", err)
@@ -182,7 +230,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGuardrailPlugin() error = %v", err)
 	}
-	backend := startTestBackend(t, guardrail.Plugin())
+	backend := startTestBackend(t)
 	store := adksidecar.NewDeploymentStore()
 	tools, err := adksidecar.DefaultADKTools(store)
 	if err != nil {
@@ -196,7 +244,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSandboxAgent() error = %v", err)
 	}
-	backend.RegisterInvocation("ctx-1", newTestInvocationContext(t, "ctx-1", coder), coder)
+	backend.RegisterInvocation("ctx-1", newTestInvocationContext(t, "ctx-1", coder, guardrail.Plugin()), coder)
 	t.Cleanup(func() { backend.UnregisterInvocation("ctx-1") })
 
 	baseHeaders := func(extra map[string]string) map[string]string {
@@ -696,7 +744,7 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 		t.Fatalf("plugin.New() error = %v, want nil", err)
 	}
 
-	backend := startTestBackend(t, cbPlugin)
+	backend := startTestBackend(t)
 	tools, err := adksidecar.DefaultADKTools(adksidecar.NewDeploymentStore())
 	if err != nil {
 		t.Fatalf("DefaultADKTools() error = %v, want nil", err)
@@ -709,7 +757,7 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 	}
-	backend.RegisterInvocation("ctx-cb", newTestInvocationContext(t, "ctx-cb", coder), coder)
+	backend.RegisterInvocation("ctx-cb", newTestInvocationContext(t, "ctx-cb", coder, cbPlugin), coder)
 	t.Cleanup(func() { backend.UnregisterInvocation("ctx-cb") })
 
 	toolsURL := backend.ToolsURL("coder")
@@ -1449,7 +1497,6 @@ func TestLiveSidecarAppWithBackendPluginsAndWorkspace(t *testing.T) {
 		Binary:    sidecarBin,
 		Sandbox:   "local",
 		Workspace: adksidecar.NewSessionWorkspace(seedDir, 0),
-		Plugins:   []*plugin.Plugin{guardrail.Plugin()},
 	})
 	if err != nil {
 		t.Fatalf("NewBackend() error = %v", err)
@@ -1619,6 +1666,8 @@ type fakeADKModel struct {
 }
 
 func (f *fakeADKModel) Name() string { return f.name }
+
+func (f *fakeADKModel) Capabilities() model.Capabilities { return model.Capabilities{} }
 
 func (f *fakeADKModel) GenerateContent(_ context.Context, req *model.LLMRequest, _ bool) iter.Seq2[*model.LLMResponse, error] {
 	f.mu.Lock()

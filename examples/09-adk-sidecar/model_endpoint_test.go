@@ -65,7 +65,7 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGuardrailPlugin() error = %v, want nil", err)
 	}
-	backend := startTestBackend(t, guardrail.Plugin(), cbPlugin)
+	backend := startTestBackend(t)
 
 	llm := &fakeADKModel{name: "gemini-3.5-flash-lite", reply: "from fake llm"}
 	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
@@ -84,8 +84,8 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 		t.Fatalf("NewSandboxAgent(nomodel) error = %v, want nil", err)
 	}
 
-	backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder), coder)
-	backend.RegisterInvocation("ctx-nomodel", newTestInvocationContext(t, "ctx-nomodel", noModelAgent), noModelAgent)
+	backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder, guardrail.Plugin(), cbPlugin), coder)
+	backend.RegisterInvocation("ctx-nomodel", newTestInvocationContext(t, "ctx-nomodel", noModelAgent, guardrail.Plugin(), cbPlugin), noModelAgent)
 	t.Cleanup(func() {
 		backend.UnregisterInvocation("ctx-m")
 		backend.UnregisterInvocation("ctx-nomodel")
@@ -203,6 +203,8 @@ type streamingFakeADKModel struct {
 
 func (f *streamingFakeADKModel) Name() string { return f.name }
 
+func (f *streamingFakeADKModel) Capabilities() model.Capabilities { return model.Capabilities{} }
+
 func (f *streamingFakeADKModel) GenerateContent(ctx context.Context, _ *model.LLMRequest, stream bool) iter.Seq2[*model.LLMResponse, error] {
 	f.mu.Lock()
 	f.sawStream = append(f.sawStream, stream)
@@ -285,7 +287,7 @@ func TestModelEndpointStreamingSSE(t *testing.T) {
 		t.Fatalf("plugin.New() error = %v, want nil", err)
 	}
 
-	backend := startTestBackend(t, cbPlugin)
+	backend := startTestBackend(t)
 	llm := &streamingFakeADKModel{
 		name:          "gemini-3.5-flash-lite",
 		chunk1Sent:    make(chan struct{}),
@@ -299,7 +301,7 @@ func TestModelEndpointStreamingSSE(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 	}
-	backend.RegisterInvocation("ctx-sse", newTestInvocationContext(t, "ctx-sse", coder), coder)
+	backend.RegisterInvocation("ctx-sse", newTestInvocationContext(t, "ctx-sse", coder, cbPlugin), coder)
 	t.Cleanup(func() { backend.UnregisterInvocation("ctx-sse") })
 
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, backend.ModelURL(), strings.NewReader(`{

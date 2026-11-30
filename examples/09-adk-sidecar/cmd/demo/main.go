@@ -59,7 +59,6 @@ func main() {
 		Sandbox:     envOr("SIDECAR_SANDBOX", "docker"),
 		EgressAllow: egressAllow,
 		Workspace:   adksidecar.NewSessionWorkspace(absSeed, 0),
-		Plugins:     []*plugin.Plugin{guardrail.Plugin()},
 	})
 	if err != nil {
 		log.Fatalf("creating backend: %v", err)
