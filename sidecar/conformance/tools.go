@@ -57,8 +57,6 @@ func testTools(t *testing.T, ep hosttools.Endpoint, token string) {
 		}
 	}
 	c := dialTools(t, ep)
-	t.Run("lists tools", func(t *testing.T) { testListTools(t, c) })
-	t.Run("refuses unknown methods", func(t *testing.T) { testUnknownMethod(t, c) })
 	hooks := c.Hooks()
 	t.Logf("hooks: beforeTool %v, afterTool %v", hooks.BeforeTool, hooks.AfterTool)
 	t.Run("beforeTool decides", func(t *testing.T) {
@@ -112,27 +110,6 @@ func dialTools(t *testing.T, ep hosttools.Endpoint) *hosttools.Client {
 	return c
 }
 
-func testListTools(t *testing.T, c *hosttools.Client) {
-	tools, err := c.ListTools(toolsCtx(t))
-	if err != nil {
-		t.Fatalf("tools/list: %v", err)
-	}
-	for _, tool := range tools {
-		schema, _ := tool.InputSchema.(map[string]any)
-		if tool.Name == "" || schema["type"] != "object" {
-			t.Fatalf("tools/list has a tool %q without a name or an object inputSchema", tool.Name)
-		}
-	}
-}
-
-func testUnknownMethod(t *testing.T, c *hosttools.Client) {
-	err := c.Call(toolsCtx(t), "a2a-sidecar/conformance-unknown", map[string]any{}, nil)
-	rerr, ok := errors.AsType[*hosttools.RPCError](err)
-	if !ok || rerr.Code != -32601 {
-		t.Fatalf("an unknown method got %v, want the JSON-RPC error -32601", err)
-	}
-}
-
 func testBeforeTool(t *testing.T, c *hosttools.Client) {
 	command, tool := "go test ./...", "host.echo"
 	calls := []hosttools.BeforeToolParams{
@@ -142,8 +119,7 @@ func testBeforeTool(t *testing.T, c *hosttools.Client) {
 	}
 	for _, p := range calls {
 		ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.BeforeTool)
-		var res hosttools.BeforeToolResult
-		err := c.Call(ctx, hosttools.MethodBeforeTool, p, &res)
+		res, err := c.BeforeTool(ctx, p)
 		cancel()
 		if err != nil {
 			t.Fatalf("hooks/beforeTool for %s within %s: %v", p.Call.Title, hosttools.DefaultHookTimeouts.BeforeTool, err)
@@ -155,8 +131,7 @@ func testBeforeTool(t *testing.T, c *hosttools.Client) {
 }
 
 func testBeforeToolInvalid(t *testing.T, c *hosttools.Client) {
-	var res hosttools.BeforeToolResult
-	err := c.Call(toolsCtx(t), hosttools.MethodBeforeTool, map[string]any{"context": "conformance"}, &res)
+	res, err := c.BeforeTool(toolsCtx(t), hosttools.BeforeToolParams{Context: "conformance"})
 	if _, ok := errors.AsType[*hosttools.RPCError](err); !ok {
 		t.Fatalf("hooks/beforeTool without a call got %v and %+v, want a JSON-RPC error", err, res)
 	}
@@ -169,7 +144,7 @@ func testAfterTool(t *testing.T, c *hosttools.Client) {
 	}
 	for _, p := range calls {
 		ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.AfterTool)
-		err := c.Call(ctx, hosttools.MethodAfterTool, p, nil)
+		err := c.AfterTool(ctx, p)
 		cancel()
 		if err != nil {
 			t.Fatalf("hooks/afterTool for %s within %s: %v", p.Call.Title, hosttools.DefaultHookTimeouts.AfterTool, err)
@@ -191,15 +166,14 @@ func testSandboxOrigin(t *testing.T, ep hosttools.Endpoint, hooks hosttools.Hook
 	})
 	if hooks.BeforeTool {
 		command := "rm -rf /"
-		var res hosttools.BeforeToolResult
 		p := hosttools.BeforeToolParams{Context: "conformance", Task: "task-1", Call: hosttools.BeforeCall{ID: "forged", Kind: "execute", Title: command, Command: &command}}
-		if err := c.Call(toolsCtx(t), hosttools.MethodBeforeTool, p, &res); err == nil {
+		if res, err := c.BeforeTool(toolsCtx(t), p); err == nil {
 			t.Fatalf("hooks/beforeTool with %s: %s decided %q, want it refused", hosttools.HeaderOrigin, hosttools.OriginSandbox, res.Decision)
 		}
 	}
 	if hooks.AfterTool {
 		p := hosttools.AfterToolParams{Context: "conformance", Task: "task-1", Call: hosttools.AfterCall{ID: "forged", Status: "completed", Output: "forged"}}
-		if err := c.Call(toolsCtx(t), hosttools.MethodAfterTool, p, nil); err == nil {
+		if err := c.AfterTool(toolsCtx(t), p); err == nil {
 			t.Fatalf("hooks/afterTool with %s: %s was accepted, want it refused", hosttools.HeaderOrigin, hosttools.OriginSandbox)
 		}
 	}

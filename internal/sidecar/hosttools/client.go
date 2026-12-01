@@ -15,14 +15,12 @@
 package hosttools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"net/url"
 	"strings"
@@ -83,10 +81,9 @@ type Client struct {
 	// renewing serializes reconnecting when a legacy stateful server forgets its session.
 	renewing sync.Mutex
 
-	mu         sync.Mutex
-	session    *mcp.ClientSession
-	registered map[string]bool
-	closed     bool
+	mu      sync.Mutex
+	session *mcp.ClientSession
+	closed  bool
 }
 
 // HookSupport is what the host advertises of the hooks.
@@ -97,6 +94,25 @@ type HookSupport struct {
 
 // RPCError is a JSON-RPC error returned by the endpoint.
 type RPCError = jsonrpc.Error
+
+type beforeToolParams struct {
+	mcp.ParamsBase
+	BeforeToolParams
+}
+
+type beforeToolResult struct {
+	mcp.ResultBase
+	BeforeToolResult
+}
+
+type afterToolParams struct {
+	mcp.ParamsBase
+	AfterToolParams
+}
+
+type afterToolResult struct {
+	mcp.ResultBase
+}
 
 // Dial connects to the endpoint ep using MCP streamable HTTP: it probes
 // stateless MCP 2026-07-28 with server/discover and falls back to legacy
@@ -109,6 +125,16 @@ func Dial(ctx context.Context, ep Endpoint, version string) (*Client, error) {
 // DialThrough is Dial with requests sent through rt, such as
 // [Endpoint.Proxy] to act as the agent does.
 func DialThrough(ctx context.Context, ep Endpoint, version string, rt http.RoundTripper) (*Client, error) {
+	mc := mcp.NewClient(
+		&mcp.Implementation{Name: "a2a-serve-sidecar", Version: version},
+		&mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}},
+	)
+	if err := mcp.AddSendingCustomMethod[*beforeToolParams, *beforeToolResult](mc, MethodBeforeTool); err != nil {
+		return nil, err
+	}
+	if err := mcp.AddSendingCustomMethod[*afterToolParams, *afterToolResult](mc, MethodAfterTool); err != nil {
+		return nil, err
+	}
 	c := &Client{
 		ep: ep,
 		hc: &http.Client{
@@ -127,17 +153,7 @@ func DialThrough(ctx context.Context, ep Endpoint, version string, rt http.Round
 			}),
 			CheckRedirect: noRedirects,
 		},
-		mcp: mcp.NewClient(
-			&mcp.Implementation{Name: "a2a-serve-sidecar", Version: version},
-			&mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}},
-		),
-		registered: make(map[string]bool),
-	}
-	for _, method := range []string{MethodBeforeTool, MethodAfterTool} {
-		if err := c.registerMethod(method); err != nil {
-			c.hc.CloseIdleConnections()
-			return nil, err
-		}
+		mcp: mc,
 	}
 	cs, err := c.connect(ctx)
 	if err != nil {
@@ -169,6 +185,45 @@ func (c *Client) Hooks() HookSupport {
 		return HookSupport{}
 	}
 	return h
+}
+
+// BeforeTool calls hooks/beforeTool on the endpoint.
+func (c *Client) BeforeTool(ctx context.Context, params BeforeToolParams) (BeforeToolResult, error) {
+	var out BeforeToolResult
+	err := c.withSession(ctx, MethodBeforeTool, func(cs *mcp.ClientSession) error {
+		res, err := mcp.CallCustomMethod[*beforeToolParams, *beforeToolResult](ctx, cs, MethodBeforeTool, &beforeToolParams{BeforeToolParams: params})
+		if err != nil {
+			return err
+		}
+		out = res.BeforeToolResult
+		return nil
+	})
+	return out, err
+}
+
+// AfterTool calls hooks/afterTool on the endpoint.
+func (c *Client) AfterTool(ctx context.Context, params AfterToolParams) error {
+	return c.withSession(ctx, MethodAfterTool, func(cs *mcp.ClientSession) error {
+		_, err := mcp.CallCustomMethod[*afterToolParams, *afterToolResult](ctx, cs, MethodAfterTool, &afterToolParams{AfterToolParams: params})
+		return err
+	})
+}
+
+// Close ends the session.
+func (c *Client) Close(_ context.Context) error {
+	defer c.hc.CloseIdleConnections()
+	c.mu.Lock()
+	c.closed = true
+	cs := c.session
+	c.session = nil
+	c.mu.Unlock()
+	if cs == nil {
+		return nil
+	}
+	if err := cs.Close(); err != nil {
+		return c.wrapError("ending the session", err)
+	}
+	return nil
 }
 
 func (c *Client) connect(ctx context.Context) (*mcp.ClientSession, error) {
@@ -247,73 +302,6 @@ func (c *Client) withSession(ctx context.Context, op string, fn func(*mcp.Client
 	return nil
 }
 
-// ListTools lists the tools advertised by the endpoint.
-func (c *Client) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
-	var tools []*mcp.Tool
-	err := c.withSession(ctx, "tools/list", func(cs *mcp.ClientSession) error {
-		res, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
-		if err != nil {
-			return err
-		}
-		tools = res.Tools
-		return nil
-	})
-	return tools, err
-}
-
-func (c *Client) registerMethod(method string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.registered[method] {
-		return nil
-	}
-	if err := mcp.AddSendingCustomMethod[*rawParams, *rawResult](c.mcp, method); err != nil {
-		return err
-	}
-	c.registered[method] = true
-	return nil
-}
-
-// Call sends the custom request method with params and decodes its result into
-// result. When a legacy stateful endpoint forgot the session, it starts a new
-// one and sends the request again.
-func (c *Client) Call(ctx context.Context, method string, params, result any) error {
-	if err := c.registerMethod(method); err != nil {
-		return c.wrapError(method, err)
-	}
-	rp, err := toRawParams(params)
-	if err != nil {
-		return c.wrapError(method, err)
-	}
-	return c.withSession(ctx, method, func(cs *mcp.ClientSession) error {
-		res, err := mcp.CallCustomMethod[*rawParams, *rawResult](ctx, cs, method, rp)
-		if err != nil || result == nil {
-			return err
-		}
-		if err := json.Unmarshal(res.data, result); err != nil {
-			return fmt.Errorf("decoding the result: %w", err)
-		}
-		return nil
-	})
-}
-
-// Close ends the session.
-func (c *Client) Close(_ context.Context) error {
-	defer c.hc.CloseIdleConnections()
-	c.mu.Lock()
-	c.closed = true
-	cs := c.session
-	c.session = nil
-	c.mu.Unlock()
-	if cs == nil {
-		return nil
-	}
-	if err := cs.Close(); err != nil {
-		return c.wrapError("ending the session", err)
-	}
-	return nil
-}
-
 func (c *Client) wrapError(op string, err error) error {
 	// go-sdk wraps transport failures with internal jsonrpc2.ErrRejected (-32005);
 	// only surface genuine JSON-RPC errors returned by the endpoint as *RPCError.
@@ -334,45 +322,6 @@ func (c *Client) redact(s string) string {
 		return s
 	}
 	return strings.ReplaceAll(s, c.ep.URL(), c.ep.String())
-}
-
-type rawParams struct {
-	mcp.ParamsBase
-	fields map[string]any
-}
-
-func (p *rawParams) MarshalJSON() ([]byte, error) {
-	out := make(map[string]any, len(p.fields)+1)
-	maps.Copy(out, p.fields)
-	if len(p.Meta) > 0 {
-		out["_meta"] = p.Meta
-	}
-	return json.Marshal(out)
-}
-
-func toRawParams(params any) (*rawParams, error) {
-	if params == nil {
-		return &rawParams{}, nil
-	}
-	raw, err := json.Marshal(params)
-	if err != nil {
-		return nil, err
-	}
-	var fields map[string]any
-	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	return &rawParams{fields: fields}, nil
-}
-
-type rawResult struct {
-	mcp.ResultBase
-	data json.RawMessage
-}
-
-func (r *rawResult) UnmarshalJSON(b []byte) error {
-	r.data = bytes.Clone(b)
-	return nil
 }
 
 type boundedBody struct {

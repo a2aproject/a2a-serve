@@ -17,7 +17,6 @@ package hosttools_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -164,8 +163,9 @@ func TestDialOverAUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tools, err := dial(t, ep).ListTools(t.Context()); err != nil || len(tools) != 1 || tools[0].Name != refhost.ToolName {
-		t.Fatalf("Client.ListTools() = %+v, %v, want the tool %s", tools, err, refhost.ToolName)
+	res, err := dial(t, ep).BeforeTool(t.Context(), hosttools.BeforeToolParams{Context: "c1", Task: "k1", Call: hosttools.BeforeCall{ID: "t1", Kind: "execute", Title: "ls"}})
+	if err != nil || res.Decision != hosttools.DecisionAllow {
+		t.Fatalf("Client.BeforeTool() = %+v, %v, want decision %q", res, err, hosttools.DecisionAllow)
 	}
 }
 
@@ -317,9 +317,9 @@ func TestDecideDeniesWhenTheHookFails(t *testing.T) {
 func TestErrorsLeaveOutTheQuery(t *testing.T) {
 	t.Parallel()
 	ep := serve(t, failing(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }))
-	err := dial(t, ep).Call(t.Context(), hosttools.MethodBeforeTool, map[string]any{}, nil)
+	_, err := dial(t, ep).BeforeTool(t.Context(), hosttools.BeforeToolParams{})
 	if err == nil || strings.Contains(err.Error(), "secret-token") {
-		t.Fatalf("Client.Call() error = %v, want an error without the query of the URL", err)
+		t.Fatalf("Client.BeforeTool() error = %v, want an error without the query of the URL", err)
 	}
 }
 
@@ -932,23 +932,23 @@ func TestDialFallsBackToLegacy2025(t *testing.T) {
 	if got := len(host.Records("notifications/initialized")); got != 1 {
 		t.Fatalf("host got %d notifications/initialized, want 1", got)
 	}
-	var res hosttools.BeforeToolResult
-	if err := c.Call(t.Context(), hosttools.MethodBeforeTool, hosttools.BeforeToolParams{
+	res, err := c.BeforeTool(t.Context(), hosttools.BeforeToolParams{
 		Context: "c1",
 		Task:    "k1",
 		Call:    hosttools.BeforeCall{ID: "t1", Kind: "execute", Title: "ls"},
-	}, &res); err != nil {
-		t.Fatalf("Client.Call(hooks/beforeTool) error = %v", err)
+	})
+	if err != nil {
+		t.Fatalf("Client.BeforeTool() error = %v", err)
 	}
 	if res.Decision != hosttools.DecisionAllow {
-		t.Fatalf("Client.Call(hooks/beforeTool) decision = %q, want %q", res.Decision, hosttools.DecisionAllow)
+		t.Fatalf("Client.BeforeTool() decision = %q, want %q", res.Decision, hosttools.DecisionAllow)
 	}
-	if err := c.Call(t.Context(), hosttools.MethodAfterTool, hosttools.AfterToolParams{
+	if err := c.AfterTool(t.Context(), hosttools.AfterToolParams{
 		Context: "c1",
 		Task:    "k1",
 		Call:    hosttools.AfterCall{ID: "t1", Status: "completed", Output: "ok"},
-	}, nil); err != nil {
-		t.Fatalf("Client.Call(hooks/afterTool) error = %v", err)
+	}); err != nil {
+		t.Fatalf("Client.AfterTool() error = %v", err)
 	}
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatalf("Client.Close() error = %v", err)
@@ -1030,12 +1030,6 @@ func TestDialAgainstMCPSDKStatelessServer(t *testing.T) {
 	}
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Kind: "execute", Status: "completed", Output: "ok", ContextID: "c1", TaskID: "k1"})
 	h.Close(t.Context())
-
-	err = c.Call(t.Context(), "a2a-sidecar/unknown", map[string]any{}, nil)
-	rerr, ok := errors.AsType[*hosttools.RPCError](err)
-	if !ok || rerr.Code != -32601 {
-		t.Fatalf("Client.Call(unknown) error = %v, want RPCError -32601", err)
-	}
 
 	mu.Lock()
 	defer mu.Unlock()

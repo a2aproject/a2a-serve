@@ -159,8 +159,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 			params.Call.Input = call.Input
 		}
 	}
-	var res BeforeToolResult
-	err := h.c.Call(ctx, MethodBeforeTool, params, &res)
+	res, err := h.c.BeforeTool(ctx, params)
 	if err == nil && res.Decision != DecisionAllow && res.Decision != DecisionDeny && res.Decision != DecisionAsk {
 		err = fmt.Errorf("the tools endpoint answered %s with the decision %q, want allow, deny or ask", MethodBeforeTool, truncate(res.Decision, 64))
 	}
@@ -227,7 +226,7 @@ func (h *Hooks) sendAfterTool(ctx context.Context) {
 			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, h.timeouts.AfterTool)
-		if err := h.c.Call(sctx, MethodAfterTool, p, nil); err != nil {
+		if err := h.c.AfterTool(sctx, p); err != nil {
 			h.log.Warn("sending the host's afterTool hook", "context", p.Context, "call", p.Call.ID, "error", err)
 		}
 		cancel()

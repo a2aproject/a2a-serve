@@ -116,7 +116,7 @@ The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` 
 
 ## Check an endpoint
 
-The conformance suite checks a tools endpoint in any language: `server/discover` (or legacy `initialize`), `tools/list`, an unknown method, the hooks it advertises, and that it refuses them from the sandbox.
+The conformance suite checks a tools endpoint in any language: `server/discover` (or legacy `initialize`), the hooks it advertises, and that it refuses them from the sandbox.
 
 ```console
 $ go test ./sidecar/conformance -tools unix:///run/host/tools.sock
