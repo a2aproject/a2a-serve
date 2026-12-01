@@ -164,13 +164,8 @@ func TestDialOverAUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var res struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
-	}
-	if err := dial(t, ep).Call(t.Context(), "tools/list", nil, &res); err != nil || len(res.Tools) != 1 || res.Tools[0].Name != refhost.ToolName {
-		t.Fatalf("Client.Call(tools/list) = %+v, %v, want the tool %s", res, err, refhost.ToolName)
+	if tools, err := dial(t, ep).ListTools(t.Context()); err != nil || len(tools) != 1 || tools[0].Name != refhost.ToolName {
+		t.Fatalf("Client.ListTools() = %+v, %v, want the tool %s", tools, err, refhost.ToolName)
 	}
 }
 

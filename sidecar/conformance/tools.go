@@ -16,7 +16,6 @@ package conformance
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
@@ -114,20 +113,13 @@ func dialTools(t *testing.T, ep hosttools.Endpoint) *hosttools.Client {
 }
 
 func testListTools(t *testing.T, c *hosttools.Client) {
-	var res struct {
-		Tools []struct {
-			Name        string          `json:"name"`
-			InputSchema json.RawMessage `json:"inputSchema"`
-		} `json:"tools"`
-	}
-	if err := c.Call(toolsCtx(t), "tools/list", map[string]any{}, &res); err != nil {
+	tools, err := c.ListTools(toolsCtx(t))
+	if err != nil {
 		t.Fatalf("tools/list: %v", err)
 	}
-	for _, tool := range res.Tools {
-		var schema struct {
-			Type string `json:"type"`
-		}
-		if tool.Name == "" || json.Unmarshal(tool.InputSchema, &schema) != nil || schema.Type != "object" {
+	for _, tool := range tools {
+		schema, _ := tool.InputSchema.(map[string]any)
+		if tool.Name == "" || schema["type"] != "object" {
 			t.Fatalf("tools/list has a tool %q without a name or an object inputSchema", tool.Name)
 		}
 	}
