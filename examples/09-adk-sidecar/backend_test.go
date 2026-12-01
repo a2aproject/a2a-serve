@@ -200,7 +200,7 @@ func TestControlEndpointsNeedHostToken(t *testing.T) {
 
 	urls := []string{
 		backend.ToolsURL("coder"),
-		backend.ModelURL(),
+		backend.ModelURL("coder"),
 		backend.WorkspaceURL() + "/stat?path=.",
 	}
 	badHeaders := []map[string]string{
@@ -245,7 +245,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("NewSandboxAgent() error = %v", err)
 	}
 	backend.RegisterInvocation("ctx-1", newTestInvocationContext(t, "ctx-1", coder, guardrail.Plugin()), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-1") })
+	t.Cleanup(func() { backend.UnregisterInvocation("coder", "ctx-1") })
 
 	baseHeaders := func(extra map[string]string) map[string]string {
 		h := map[string]string{
@@ -508,8 +508,8 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 	backend.RegisterInvocation("ctx-coder", newTestInvocationContext(t, "ctx-coder", coder), coder)
 	backend.RegisterInvocation("ctx-reviewer", newTestInvocationContext(t, "ctx-reviewer", reviewer), reviewer)
 	t.Cleanup(func() {
-		backend.UnregisterInvocation("ctx-coder")
-		backend.UnregisterInvocation("ctx-reviewer")
+		backend.UnregisterInvocation("coder", "ctx-coder")
+		backend.UnregisterInvocation("reviewer", "ctx-reviewer")
 	})
 
 	initMCP := func(agentName string) (string, func(map[string]string) map[string]string) {
@@ -758,7 +758,7 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 		t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 	}
 	backend.RegisterInvocation("ctx-cb", newTestInvocationContext(t, "ctx-cb", coder, cbPlugin), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-cb") })
+	t.Cleanup(func() { backend.UnregisterInvocation("coder", "ctx-cb") })
 
 	toolsURL := backend.ToolsURL("coder")
 	baseHdrs := map[string]string{
@@ -1008,9 +1008,9 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		backend.RegisterInvocation("ctx-2", newTestInvocationContext(t, "ctx-2", coder), coder)
 		backend.RegisterInvocation("ctx-rev", newTestInvocationContext(t, "ctx-rev", reviewer), reviewer)
 		t.Cleanup(func() {
-			backend.UnregisterInvocation("ctx-1")
-			backend.UnregisterInvocation("ctx-2")
-			backend.UnregisterInvocation("ctx-rev")
+			backend.UnregisterInvocation("coder", "ctx-1")
+			backend.UnregisterInvocation("coder", "ctx-2")
+			backend.UnregisterInvocation("reviewer", "ctx-rev")
 		})
 
 		coderURL := backend.ToolsURL("coder")
@@ -1249,8 +1249,8 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("hooks/beforeTool rejected-turn status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 		}
-		backend.ClearPendingHostCalls("ctx-1")
-		backend.UnregisterInvocation("ctx-1")
+		backend.ClearPendingHostCalls("coder", "ctx-1")
+		backend.UnregisterInvocation("coder", "ctx-1")
 		backend.RegisterInvocation("ctx-1", newTestInvocationContext(t, "ctx-1", coder), coder)
 
 		status, _, body = postJSON(t, coderURL, coderHdrs(map[string]string{
@@ -1349,7 +1349,7 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 			t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 		}
 		backend.RegisterInvocation("ctx-local", newTestInvocationContext(t, "ctx-local", coder), coder)
-		t.Cleanup(func() { backend.UnregisterInvocation("ctx-local") })
+		t.Cleanup(func() { backend.UnregisterInvocation("coder", "ctx-local") })
 
 		toolsURL := backend.ToolsURL("coder")
 		hdrs := initMCPSession(t, toolsURL, backend.HostToken())
@@ -1757,7 +1757,7 @@ func TestSandboxAgentProfileAndModelFormatting(t *testing.T) {
 		"--agent claude",
 		"--model sonnet",
 		"--tools " + backend.ToolsURL("reviewer"),
-		"--model-endpoint " + backend.ModelURL(),
+		"--model-endpoint " + backend.ModelURL("reviewer"),
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("BuildSidecarCommand() = %q, want substring %q", joined, want)

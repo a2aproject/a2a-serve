@@ -53,7 +53,7 @@ const (
 	MethodAfterTool  = "hooks/afterTool"
 	HooksCapability  = "a2a-sidecar/hooks"
 
-	// MaxModelBody bounds a canonical model request body on /model.
+	// MaxModelBody bounds a canonical model request body on /a/<name>/model.
 	MaxModelBody = 16 << 20
 	maxMCPBody   = 1 << 20
 )
@@ -108,8 +108,9 @@ type AfterToolResult struct {
 	mcp.ResultBase
 }
 
-// ModelEvent records a canonical model request served on /model.
+// ModelEvent records a canonical model request served on /a/<name>/model.
 type ModelEvent struct {
+	Agent             string
 	Provider          string
 	Model             string
 	Stream            bool
@@ -127,6 +128,11 @@ type HookEvent struct {
 	Call      map[string]any
 	Decision  string
 	Message   string
+}
+
+type invocationKey struct {
+	agent     string
+	contextID string
 }
 
 type activeInvocation struct {
@@ -200,7 +206,7 @@ type BackendConfig struct {
 }
 
 // A2AServeBackend starts and shares a2a-serve-sidecar processes and serves the
-// ADK control endpoints (/a/<name>/mcp, /model, /workspace/...).
+// ADK control endpoints (/a/<name>/mcp, /a/<name>/model, /workspace/...).
 type A2AServeBackend struct {
 	sandbox     string
 	egress      string
@@ -219,7 +225,7 @@ type A2AServeBackend struct {
 
 	mu            sync.Mutex
 	agents        map[string]*agentMCP
-	invocations   map[string]*activeInvocation
+	invocations   map[invocationKey]*activeInvocation
 	hostToolCalls map[string]*contextToolCalls
 	sidecars      map[sidecarKey]*managedSidecar
 	modelEvents   []ModelEvent
@@ -260,7 +266,7 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 		contacts:      maps.Clone(cfg.Contacts),
 		binary:        cfg.Binary,
 		agents:        make(map[string]*agentMCP),
-		invocations:   make(map[string]*activeInvocation),
+		invocations:   make(map[invocationKey]*activeInvocation),
 		hostToolCalls: make(map[string]*contextToolCalls),
 		sidecars:      make(map[sidecarKey]*managedSidecar),
 	}
@@ -296,8 +302,10 @@ func (b *A2AServeBackend) ToolsURL(agentName string) string {
 // WorkspaceURL returns the HTTP workspace endpoint URL (/workspace).
 func (b *A2AServeBackend) WorkspaceURL() string { return b.BaseURL() + "/workspace" }
 
-// ModelURL returns the canonical genai model endpoint URL (/model).
-func (b *A2AServeBackend) ModelURL() string { return b.BaseURL() + "/model" }
+// ModelURL returns the canonical genai model endpoint URL (/a/<name>/model) for agentName.
+func (b *A2AServeBackend) ModelURL(agentName string) string {
+	return b.BaseURL() + "/a/" + url.PathEscape(agentName) + "/model"
+}
 
 // ModelEvents returns a snapshot of recorded canonical model endpoint events.
 func (b *A2AServeBackend) ModelEvents() []ModelEvent {
@@ -413,31 +421,41 @@ func toolInputSchema(t tool.Tool) any {
 	return &jsonschema.Schema{Type: "object", Properties: map[string]*jsonschema.Schema{}}
 }
 
-// RegisterInvocation binds an active ADK invocation and SandboxAgent to contextID.
+// RegisterInvocation binds an active ADK invocation and SandboxAgent to
+// (agentName, contextID).
 func (b *A2AServeBackend) RegisterInvocation(contextID string, invCtx agent.InvocationContext, sa *SandboxAgent) {
+	agentName := ""
+	if sa != nil {
+		agentName = sa.Name()
+	} else if invCtx != nil && invCtx.Agent() != nil {
+		agentName = invCtx.Agent().Name()
+	}
+	if agentName == "" || contextID == "" {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.invocations[contextID] = &activeInvocation{
+	b.invocations[invocationKey{agent: agentName, contextID: contextID}] = &activeInvocation{
 		contextID: contextID,
 		invCtx:    invCtx,
 		agent:     sa,
 	}
 }
 
-// UnregisterInvocation removes the active invocation for contextID.
-func (b *A2AServeBackend) UnregisterInvocation(contextID string) {
+// UnregisterInvocation removes the active invocation for (agentName, contextID).
+func (b *A2AServeBackend) UnregisterInvocation(agentName, contextID string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.invocations, contextID)
+	delete(b.invocations, invocationKey{agent: agentName, contextID: contextID})
 }
 
-func (b *A2AServeBackend) lookupInvocation(contextID string) *activeInvocation {
-	if contextID == "" {
+func (b *A2AServeBackend) lookupInvocation(agentName, contextID string) *activeInvocation {
+	if agentName == "" || contextID == "" {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.invocations[contextID]
+	return b.invocations[invocationKey{agent: agentName, contextID: contextID}]
 }
 
 // Start binds and serves the shared loopback HTTP control server.
@@ -546,7 +564,7 @@ func (b *A2AServeBackend) BuildSidecarCommand(agentName, agentProfile, command, 
 		for _, rule := range b.egressAllow {
 			cmd = append(cmd, "--egress-allow", rule)
 		}
-		cmd = append(cmd, "--model-endpoint", b.ModelURL())
+		cmd = append(cmd, "--model-endpoint", b.ModelURL(agentName))
 	}
 	return cmd
 }
@@ -694,8 +712,8 @@ func (b *A2AServeBackend) stopSidecar(m *managedSidecar) {
 func (b *A2AServeBackend) buildHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/a/{name}/mcp", b.serveMCP)
+	mux.HandleFunc("/a/{name}/model", b.serveModel)
 	mux.Handle("/workspace/", http.StripPrefix("/workspace", b.workspace.Handler()))
-	mux.HandleFunc("/model", b.serveModel)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get(HeaderToken)
@@ -796,12 +814,9 @@ func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolReques
 		callID = req.Extra.Header.Get(HeaderCall)
 		approval = req.Extra.Header.Get(HeaderApproval)
 	}
-	inv := b.lookupInvocation(contextID)
+	inv := b.lookupInvocation(agentName, contextID)
 	if inv == nil {
-		return nil, nil, fmt.Errorf("no active ADK invocation for context %q", contextID)
-	}
-	if inv.agent != nil && inv.agent.Name() != agentName {
-		return nil, nil, fmt.Errorf("context %q belongs to agent %q, not %q", contextID, inv.agent.Name(), agentName)
+		return nil, nil, fmt.Errorf("no active ADK invocation for agent %q and context %q", agentName, contextID)
 	}
 
 	t := b.findTool(agentName, toolName, inv.agent)
@@ -899,10 +914,7 @@ func (b *A2AServeBackend) handleBeforeTool(_ context.Context, _ *mcp.ServerSessi
 		return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "hooks/beforeTool needs a call with an id"}
 	}
 	call := params.Call
-	inv := b.lookupInvocation(params.Context)
-	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
-		inv = nil
-	}
+	inv := b.lookupInvocation(agentName, params.Context)
 	var sa *SandboxAgent
 	if inv != nil {
 		sa = inv.agent
@@ -979,10 +991,7 @@ func (b *A2AServeBackend) handleAfterTool(_ context.Context, _ *mcp.ServerSessio
 	if params.Context != "" && call.ID != "" {
 		b.dropPendingHostCall(agentName, params.Context, call.ID)
 	}
-	inv := b.lookupInvocation(params.Context)
-	if inv != nil && inv.agent != nil && inv.agent.Name() != agentName {
-		inv = nil
-	}
+	inv := b.lookupInvocation(agentName, params.Context)
 	if inv != nil && !strings.HasPrefix(call.MCP, "host.") {
 		proxy := sandboxToolProxy{
 			name:        firstNonEmpty(call.MCP, call.Kind, call.Title, "sandbox_tool"),
@@ -1110,10 +1119,11 @@ func (b *A2AServeBackend) dropPendingHostCall(agentName, contextID, callID strin
 	b.pruneHostToolCallsLocked(contextID, entry)
 }
 
-// ClearPendingHostCalls drops unexecuted pending host tool calls for contextID
-// when a turn ends without pausing for input, while keeping session-wide
-// "always" approvals intact.
-func (b *A2AServeBackend) ClearPendingHostCalls(contextID string) {
+// ClearPendingHostCalls drops unexecuted pending host tool calls for agentName
+// in contextID when a turn ends without pausing for input, while keeping
+// session-wide "always" approvals intact. An empty agentName clears all agents
+// in contextID.
+func (b *A2AServeBackend) ClearPendingHostCalls(agentName, contextID string) {
 	if contextID == "" {
 		return
 	}
@@ -1123,7 +1133,15 @@ func (b *A2AServeBackend) ClearPendingHostCalls(contextID string) {
 	if entry == nil {
 		return
 	}
-	clear(entry.pending)
+	if agentName == "" {
+		clear(entry.pending)
+	} else {
+		for key := range entry.pending {
+			if key.agent == agentName {
+				delete(entry.pending, key)
+			}
+		}
+	}
 	b.pruneHostToolCallsLocked(contextID, entry)
 }
 
@@ -1224,9 +1242,10 @@ func (b *A2AServeBackend) runAfterModelCallbacks(inv *activeInvocation, cbCtx ag
 	return nil, nil
 }
 
-func (b *A2AServeBackend) recordModelEvent(provider, modelName string, stream bool, contextID, taskID string, status int, blocked bool) {
+func (b *A2AServeBackend) recordModelEvent(agentName, provider, modelName string, stream bool, contextID, taskID string, status int, blocked bool) {
 	b.mu.Lock()
 	b.modelEvents = append(b.modelEvents, ModelEvent{
+		Agent:             agentName,
 		Provider:          provider,
 		Model:             modelName,
 		Stream:            stream,
@@ -1236,7 +1255,7 @@ func (b *A2AServeBackend) recordModelEvent(provider, modelName string, stream bo
 		BlockedByCallback: blocked,
 	})
 	b.mu.Unlock()
-	slog.Info("model-endpoint", "provider", provider, "model", modelName, "stream", stream, "context", contextID, "task", taskID, "status", status, "blocked", blocked)
+	slog.Info("model-endpoint", "agent", agentName, "provider", provider, "model", modelName, "stream", stream, "context", contextID, "task", taskID, "status", status, "blocked", blocked)
 }
 
 type canonicalModelRequest struct {
@@ -1251,12 +1270,13 @@ func (b *A2AServeBackend) serveModel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	agentName := r.PathValue("name")
 	contextID := r.Header.Get(HeaderContext)
 	taskID := r.Header.Get(HeaderTask)
 	provider := r.Header.Get(HeaderProvider)
-	inv := b.lookupInvocation(contextID)
+	inv := b.lookupInvocation(agentName, contextID)
 	if inv == nil {
-		http.Error(w, fmt.Sprintf("no active ADK invocation for context %q", contextID), http.StatusForbidden)
+		http.Error(w, fmt.Sprintf("no active ADK invocation for agent %q and context %q", agentName, contextID), http.StatusForbidden)
 		return
 	}
 
@@ -1287,34 +1307,34 @@ func (b *A2AServeBackend) serveModel(w http.ResponseWriter, r *http.Request) {
 	cbCtx := agent.NewCallbackContext(inv.invCtx, nil)
 	override, cbErr := b.runBeforeModelCallbacks(inv, cbCtx, llmReq)
 	if cbErr != nil {
-		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusForbidden, true)
+		b.recordModelEvent(agentName, provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusForbidden, true)
 		http.Error(w, fmt.Sprintf("before_model callback error: %v", cbErr), http.StatusForbidden)
 		return
 	}
 	if override != nil {
-		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusOK, true)
+		b.recordModelEvent(agentName, provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusOK, true)
 		writeModelJSON(w, toGenerateContentResponse(override, true))
 		return
 	}
 
 	if inv.agent == nil || inv.agent.Model() == nil {
-		b.recordModelEvent(provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusInternalServerError, false)
+		b.recordModelEvent(agentName, provider, llmReq.Model, wireReq.Stream, contextID, taskID, http.StatusInternalServerError, false)
 		http.Error(w, "no ADK model.LLM configured on SandboxAgent", http.StatusInternalServerError)
 		return
 	}
 
 	if wireReq.Stream {
-		b.serveModelSSE(w, r, inv, cbCtx, provider, contextID, taskID, llmReq)
+		b.serveModelSSE(w, r, inv, cbCtx, agentName, provider, contextID, taskID, llmReq)
 		return
 	}
 
 	llmResp, err := invokeADKModel(r.Context(), inv.agent.Model(), llmReq)
 	if err != nil {
-		b.recordModelEvent(provider, llmReq.Model, false, contextID, taskID, http.StatusBadGateway, false)
+		b.recordModelEvent(agentName, provider, llmReq.Model, false, contextID, taskID, http.StatusBadGateway, false)
 		http.Error(w, fmt.Sprintf("calling ADK model.LLM: %v", err), http.StatusBadGateway)
 		return
 	}
-	b.recordModelEvent(provider, llmReq.Model, false, contextID, taskID, http.StatusOK, false)
+	b.recordModelEvent(agentName, provider, llmReq.Model, false, contextID, taskID, http.StatusOK, false)
 
 	replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, llmResp)
 	if cbErr != nil {
@@ -1332,7 +1352,7 @@ func (b *A2AServeBackend) serveModelSSE(
 	r *http.Request,
 	inv *activeInvocation,
 	cbCtx agent.Context,
-	provider, contextID, taskID string,
+	agentName, provider, contextID, taskID string,
 	llmReq *model.LLMRequest,
 ) {
 	flusher, _ := w.(http.Flusher)
@@ -1341,7 +1361,7 @@ func (b *A2AServeBackend) serveModelSSE(
 		if headersSent {
 			return
 		}
-		b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusOK, false)
+		b.recordModelEvent(agentName, provider, llmReq.Model, true, contextID, taskID, http.StatusOK, false)
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		headersSent = true
@@ -1357,10 +1377,10 @@ func (b *A2AServeBackend) serveModelSSE(
 	for resp, err := range inv.agent.Model().GenerateContent(r.Context(), llmReq, true) {
 		if err != nil {
 			if !headersSent {
-				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
+				b.recordModelEvent(agentName, provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 				http.Error(w, fmt.Sprintf("calling ADK model.LLM: %v", err), http.StatusBadGateway)
 			} else {
-				slog.Warn("ADK model.LLM stream failed", "provider", provider, "error", err)
+				slog.Warn("ADK model.LLM stream failed", "agent", agentName, "provider", provider, "error", err)
 			}
 			return
 		}
@@ -1391,10 +1411,10 @@ func (b *A2AServeBackend) serveModelSSE(
 		replaced, cbErr := b.runAfterModelCallbacks(inv, cbCtx, resp)
 		if cbErr != nil {
 			if !headersSent {
-				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
+				b.recordModelEvent(agentName, provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 				http.Error(w, fmt.Sprintf("after_model callback error: %v", cbErr), http.StatusBadGateway)
 			} else {
-				slog.Warn("after_model callback error mid-stream", "provider", provider, "error", cbErr)
+				slog.Warn("after_model callback error mid-stream", "agent", agentName, "provider", provider, "error", cbErr)
 			}
 			return
 		}
@@ -1415,10 +1435,10 @@ func (b *A2AServeBackend) serveModelSSE(
 		payload, err := json.Marshal(toGenerateContentResponse(resp, false))
 		if err != nil {
 			if !headersSent {
-				b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusInternalServerError, false)
+				b.recordModelEvent(agentName, provider, llmReq.Model, true, contextID, taskID, http.StatusInternalServerError, false)
 				http.Error(w, fmt.Sprintf("encoding model chunk: %v", err), http.StatusInternalServerError)
 			} else {
-				slog.Warn("encoding model chunk failed", "provider", provider, "error", err)
+				slog.Warn("encoding model chunk failed", "agent", agentName, "provider", provider, "error", err)
 			}
 			return
 		}
@@ -1433,7 +1453,7 @@ func (b *A2AServeBackend) serveModelSSE(
 	}
 
 	if !gotAny {
-		b.recordModelEvent(provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
+		b.recordModelEvent(agentName, provider, llmReq.Model, true, contextID, taskID, http.StatusBadGateway, false)
 		http.Error(w, "calling ADK model.LLM: ADK model.LLM returned no response", http.StatusBadGateway)
 		return
 	}

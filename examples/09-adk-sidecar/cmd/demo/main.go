@@ -159,7 +159,7 @@ func runOneShot(ctx context.Context, backend *adksidecar.A2AServeBackend, coder 
 	modelEvents := backend.ModelEvents()
 	fmt.Printf("Model endpoint calls: %d\n", len(modelEvents))
 	for _, ev := range modelEvents {
-		fmt.Printf("  provider=%s model=%s stream=%v context=%s task=%s status=%d blocked=%v\n", ev.Provider, ev.Model, ev.Stream, ev.ContextID, ev.TaskID, ev.Status, ev.BlockedByCallback)
+		fmt.Printf("  agent=%s provider=%s model=%s stream=%v context=%s task=%s status=%d blocked=%v\n", ev.Agent, ev.Provider, ev.Model, ev.Stream, ev.ContextID, ev.TaskID, ev.Status, ev.BlockedByCallback)
 	}
 	hookEvents := backend.HookEvents()
 	fmt.Printf("Tool hook events: %d\n", len(hookEvents))

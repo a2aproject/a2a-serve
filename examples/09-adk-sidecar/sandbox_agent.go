@@ -55,7 +55,7 @@ type SandboxAgentConfig struct {
 	Agent string
 	// Command replaces the agent's command line (for example, with a test agent).
 	Command string
-	// Model configures the ADK model.LLM invoked on /model. When nil and
+	// Model configures the ADK model.LLM invoked on /a/<name>/model. When nil and
 	// ModelName is set, NewSandboxAgent constructs a Gemini model.LLM
 	// automatically.
 	Model model.LLM
@@ -175,11 +175,11 @@ func isGeminiModel(name string) bool {
 		strings.HasPrefix(lower, "gemini")
 }
 
-func (sa *SandboxAgent) AgentProfile() string      { return sa.agentProfile }
-func (sa *SandboxAgent) Command() string           { return sa.command }
-func (sa *SandboxAgent) Model() model.LLM          { return sa.llm }
-func (sa *SandboxAgent) ModelName() string         { return sa.modelName }
-func (sa *SandboxAgent) Tools() []tool.Tool { return slices.Clone(sa.tools) }
+func (sa *SandboxAgent) AgentProfile() string { return sa.agentProfile }
+func (sa *SandboxAgent) Command() string      { return sa.command }
+func (sa *SandboxAgent) Model() model.LLM     { return sa.llm }
+func (sa *SandboxAgent) ModelName() string    { return sa.modelName }
+func (sa *SandboxAgent) Tools() []tool.Tool   { return slices.Clone(sa.tools) }
 func (sa *SandboxAgent) BeforeModelCallbacks() []llmagent.BeforeModelCallback {
 	return slices.Clone(sa.beforeModelCallbacks)
 }
@@ -197,7 +197,7 @@ func (sa *SandboxAgent) AfterToolCallbacks() []llmagent.AfterToolCallback {
 // from the configured ADK model.LLM, formatted for the agent profile
 // (provider/model for opencode, bare Claude model name for claude). Returns ""
 // when no model.LLM is configured or when the model name does not match the
-// claude profile so the agent keeps its default while /model invokes model.LLM.
+// claude profile so the agent keeps its default while /a/<name>/model invokes model.LLM.
 func (sa *SandboxAgent) SidecarModelID() string {
 	if sa.llm == nil {
 		return ""
@@ -323,9 +323,9 @@ func (sa *SandboxAgent) run(ic agent.InvocationContext) iter.Seq2[*session.Event
 				}
 			}
 			if sa.pendingTask(contextID) == "" {
-				sa.backend.ClearPendingHostCalls(contextID)
+				sa.backend.ClearPendingHostCalls(sa.Name(), contextID)
 			}
-			sa.backend.UnregisterInvocation(contextID)
+			sa.backend.UnregisterInvocation(sa.Name(), contextID)
 		}()
 
 		for ev, err := range remote.Run(ic) {

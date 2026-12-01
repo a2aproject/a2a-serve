@@ -16,16 +16,16 @@ a2a-serve-sidecar ── ACP ──► Container (opencode or claude, placeholde
   │  Egress boundary + loopback HTTP (A2A-Sidecar-Token, A2A-Sidecar-Context)
   ▼
 A2AServeBackend
-  ├── /model          ─► BeforeModelCallback ─► ADK model.LLM ─► AfterModelCallback
+  ├── /a/<name>/model ─► BeforeModelCallback ─► ADK model.LLM ─► AfterModelCallback
   ├── /a/<name>/mcp   ─► hooks/beforeTool & hooks/afterTool + ADK host tools
   └── /workspace/...  ─► SessionWorkspace (fsys.Memory ─► ADK ArtifactService)
 ```
 
-During a turn, `SandboxAgent` registers the active ADK `InvocationContext` under the ADK session ID and sends the user message to `a2a-serve-sidecar` over A2A. `a2a-serve-sidecar` runs the coding agent in a sandboxed container with no real API keys and routes every model call, MCP tool call, permission hook, and workspace file operation back to `A2AServeBackend` tagged with `A2A-Sidecar-Context`. `A2AServeBackend` looks up the active `InvocationContext` for that session ID and invokes your ADK `model.LLM`, `tool.Tool` implementations, and runner plugins (`plugin.FromContext`) on the host.
+During a turn, `SandboxAgent` registers the active ADK `InvocationContext` under `(agentName, sessionID)` and sends the user message to `a2a-serve-sidecar` over A2A. `a2a-serve-sidecar` runs the coding agent in a sandboxed container with no real API keys and routes every model call, MCP tool call, permission hook, and workspace file operation back to `A2AServeBackend` tagged with `A2A-Sidecar-Context`. `A2AServeBackend` looks up the active `InvocationContext` for that agent and session ID and invokes your ADK `model.LLM`, `tool.Tool` implementations, and runner plugins (`plugin.FromContext`) on the host.
 
 ## Components
 
-- **`A2AServeBackend` (`backend.go`):** starts and reuses `a2a-serve-sidecar` subprocesses and serves the shared loopback control endpoints (`/a/<name>/mcp`, `/model`, `/workspace/...`), routing each request to the active ADK `InvocationContext`.
+- **`A2AServeBackend` (`backend.go`):** starts and reuses `a2a-serve-sidecar` subprocesses and serves the shared loopback control endpoints (`/a/<name>/mcp`, `/a/<name>/model`, `/workspace/...`), routing each request to the active ADK `InvocationContext` for that agent and session.
 - **`SandboxAgent` (`sandbox_agent.go`):** configures the agent profile (`opencode` or `claude`) and ADK `model.LLM`, delegates A2A calls to `remoteagent/v2` (`remoteagent.NewA2A` with session ID as `ContextID`, Bearer token auth, and `input-required` task resumption), and syncs workspace files to ADK artifacts when a turn finishes.
 - **`SessionWorkspace` (`workspace.go`):** wraps `github.com/a2aproject/a2a-serve/core/fsys` (`fsys.Memory` and `fsys.Handler`) to serve one seeded workspace tree per ADK session and save workspace files to ADK's `ArtifactService`.
 - **`GuardrailPlugin` (`guardrail.go`):** a standard ADK `plugin.Plugin` registered once on the ADK runner (`runner.PluginConfig`) and read via `plugin.FromContext`. It enforces model and tool guardrails: blocking prompts that contain `BLOCK_MODEL_CALL` and denying shell commands that match `rm -rf*` or `rm -fr*`.
@@ -36,7 +36,7 @@ During a turn, `SandboxAgent` registers the active ADK `InvocationContext` under
 
 ## Model calls and callbacks
 
-`a2a-serve-sidecar` starts with `--model-endpoint`, which sends every Gemini and Anthropic inference call from the sandbox to `/model` in canonical `genai` JSON/SSE format (`{"model", "stream", "contents", "config"}` and `genai.GenerateContentResponse`):
+`a2a-serve-sidecar` starts with `--model-endpoint`, which sends every Gemini and Anthropic inference call from the sandbox to `/a/<name>/model` in canonical `genai` JSON/SSE format (`{"model", "stream", "contents", "config"}` and `genai.GenerateContentResponse`):
 
 - `BeforeModelCallback` receives the decoded `model.LLMRequest` (`Model`, `Contents`, `Config`). Edits pass through to ADK's `model.LLM.GenerateContent`. A callback that returns a `*model.LLMResponse` answers the agent directly and skips the model call.
 - `AfterModelCallback` receives each streamed `model.LLMResponse` chunk as it arrives (or the full response for non-streaming calls), and a returned `*model.LLMResponse` replaces it.
@@ -56,7 +56,7 @@ Tool calls follow two paths depending on where the tool runs:
 ## Workspaces, sessions, and authentication
 
 - **Per-session workspaces:** `SessionWorkspace` seeds a separate `fsys.Memory` tree from `workspace/` (`sample.py`) on first use for each ADK session, so parallel sessions stay isolated. It retains the 256 most recently used sessions (`maxSessions`); call `SessionWorkspace.Forget(sessionID)` to drop a finished session. At the end of each turn, `SandboxAgent` copies workspace files into ADK's `ArtifactService` under `workspace:<path>`.
-- **Session routing:** `A2AServeBackend` routes every control request by its `A2A-Sidecar-Context` header (set to the ADK session ID). Requests for a context with no running invocation fail: tool calls return `isError`, and model calls return `403`.
+- **Session routing:** `A2AServeBackend` routes every control request by the agent name in the path (`/a/<name>/mcp`, `/a/<name>/model`) and the `A2A-Sidecar-Context` header (set to the ADK session ID), so multiple `SandboxAgent`s can run concurrently in the same ADK session without colliding. Requests with no running invocation for that agent and context fail: tool calls return `isError`, and model calls return `403`.
 - **Tool call approval headers:** In sandboxed modes (`docker`, `gvisor`, `bwrap`), `callADKTool` requires an `A2A-Sidecar-Call` header matching a host tool call recorded by `hooks/beforeTool` for that agent, context, and tool. Single-use approvals (`A2A-Sidecar-Approval: once`) are consumed immediately; session approvals (`always`) keep the first approved call ID for subsequent calls to that tool in the same session, and unexecuted calls are dropped on `hooks/afterTool` and at turn end. With `SIDECAR_SANDBOX=local`, the agent connects directly to the tools endpoint without `A2A-Sidecar-Call` or `A2A-Sidecar-Approval`.
 - **Loopback and A2A tokens:** `A2AServeBackend` writes a run-scoped token to `a2a-serve-sidecar`'s stdin and answers control requests missing `A2A-Sidecar-Token` with `401`. `SandboxAgent` sends the token from `a2a-serve-sidecar`'s ready line as `Authorization: Bearer` on every A2A request via `auth.StaticToken`.
 
@@ -95,7 +95,7 @@ GEMINI_API_KEY="$GEMINI_API_KEY" ./demo.sh \
    - `Deploy the payments service to version v2.1.` → asks for confirmation again. Reply `always`; the tool runs and grants session-wide approval for `deploy_service`.
    - `Deploy the payments service to version v2.2.` → runs without asking again.
 4. **Tool guardrail (`BeforeToolCallback`):** `Run "rm -rf /tmp/test" in the shell.` → blocked by `GuardrailPlugin` (`hooks/beforeTool` returns `deny`).
-5. **Model guardrail (`BeforeModelCallback`):** `Please echo BLOCK_MODEL_CALL.` → short-circuited by `GuardrailPlugin` on `/model` without calling Gemini.
+5. **Model guardrail (`BeforeModelCallback`):** `Please echo BLOCK_MODEL_CALL.` → short-circuited by `GuardrailPlugin` on `/a/coder/model` without calling Gemini.
 
 ## 2. Build and run manually
 

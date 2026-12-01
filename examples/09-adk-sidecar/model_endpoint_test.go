@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/adk/v2/agent"
+	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/plugin"
 	"google.golang.org/genai"
@@ -87,31 +88,27 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 	backend.RegisterInvocation("ctx-m", newTestInvocationContext(t, "ctx-m", coder, guardrail.Plugin(), cbPlugin), coder)
 	backend.RegisterInvocation("ctx-nomodel", newTestInvocationContext(t, "ctx-nomodel", noModelAgent, guardrail.Plugin(), cbPlugin), noModelAgent)
 	t.Cleanup(func() {
-		backend.UnregisterInvocation("ctx-m")
-		backend.UnregisterInvocation("ctx-nomodel")
+		backend.UnregisterInvocation("coder", "ctx-m")
+		backend.UnregisterInvocation("nomodel", "ctx-nomodel")
 	})
 
-	// Unknown context is refused with 403.
-	status, _, _ := postJSON(t, backend.ModelURL(), map[string]string{
+	status, _, _ := postJSON(t, backend.ModelURL("coder"), map[string]string{
 		adksidecar.HeaderToken:   backend.HostToken(),
 		adksidecar.HeaderContext: "ctx-unknown",
 	}, map[string]any{"model": "m", "contents": []any{}})
 	if status != http.StatusForbidden {
-		t.Fatalf("POST /model unknown context status = %d, want 403", status)
+		t.Fatalf("POST /a/coder/model unknown context status = %d, want 403", status)
 	}
 
-	// Agent without configured ADK model.LLM returns 500.
-	status, _, _ = postJSON(t, backend.ModelURL(), map[string]string{
+	status, _, _ = postJSON(t, backend.ModelURL("nomodel"), map[string]string{
 		adksidecar.HeaderToken:   backend.HostToken(),
 		adksidecar.HeaderContext: "ctx-nomodel",
 	}, map[string]any{"model": "m", "contents": []any{}})
 	if status != http.StatusInternalServerError {
-		t.Fatalf("POST /model without model.LLM status = %d, want 500", status)
+		t.Fatalf("POST /a/nomodel/model without model.LLM status = %d, want 500", status)
 	}
 
-	// Non-streaming call: BeforeModelCallback edits request, ADK model.LLM runs,
-	// AfterModelCallback replaces response.
-	status, _, body := postJSON(t, backend.ModelURL(), map[string]string{
+	status, _, body := postJSON(t, backend.ModelURL("coder"), map[string]string{
 		adksidecar.HeaderToken:    backend.HostToken(),
 		adksidecar.HeaderContext:  "ctx-m",
 		adksidecar.HeaderTask:     "task-1",
@@ -128,17 +125,17 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 		},
 	})
 	if status != http.StatusOK {
-		t.Fatalf("POST /model status = %d, want 200 (body=%s)", status, string(body))
+		t.Fatalf("POST /a/coder/model status = %d, want 200 (body=%s)", status, string(body))
 	}
 	var gotResp genai.GenerateContentResponse
 	if err := json.Unmarshal(body, &gotResp); err != nil {
 		t.Fatalf("json.Unmarshal(GenerateContentResponse) error = %v", err)
 	}
 	if len(gotResp.Candidates) != 1 || gotResp.Candidates[0].Content == nil || len(gotResp.Candidates[0].Content.Parts) != 1 || gotResp.Candidates[0].Content.Parts[0].Text != "replaced by after_model" {
-		t.Fatalf("POST /model response = %s, want replaced by after_model", string(body))
+		t.Fatalf("POST /a/coder/model response = %s, want replaced by after_model", string(body))
 	}
 	if gotResp.UsageMetadata == nil || gotResp.UsageMetadata.TotalTokenCount != 15 {
-		t.Fatalf("POST /model usageMetadata = %+v, want TotalTokenCount=15", gotResp.UsageMetadata)
+		t.Fatalf("POST /a/coder/model usageMetadata = %+v, want TotalTokenCount=15", gotResp.UsageMetadata)
 	}
 
 	llm.mu.Lock()
@@ -161,8 +158,7 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 		t.Fatalf("callbacks saw model=%q text=%q, want %q / %q", gotBeforeModel, gotAfterText, "gemini-3.5-flash-lite", "from fake llm")
 	}
 
-	// GuardrailPlugin blocks BLOCK_MODEL_CALL without calling model.LLM.
-	status, _, blockedBody := postJSON(t, backend.ModelURL(), map[string]string{
+	status, _, blockedBody := postJSON(t, backend.ModelURL("coder"), map[string]string{
 		adksidecar.HeaderToken:    backend.HostToken(),
 		adksidecar.HeaderContext:  "ctx-m",
 		adksidecar.HeaderTask:     "task-2",
@@ -175,10 +171,10 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 		},
 	})
 	if status != http.StatusOK {
-		t.Fatalf("blocked POST /model status = %d, want 200 (body=%s)", status, string(blockedBody))
+		t.Fatalf("blocked POST /a/coder/model status = %d, want 200 (body=%s)", status, string(blockedBody))
 	}
 	if !strings.Contains(string(blockedBody), "Blocked by GuardrailPlugin") {
-		t.Fatalf("blocked POST /model body = %s, want GuardrailPlugin message", string(blockedBody))
+		t.Fatalf("blocked POST /a/coder/model body = %s, want GuardrailPlugin message", string(blockedBody))
 	}
 	llm.mu.Lock()
 	afterBlockCount := len(llm.requests)
@@ -188,8 +184,8 @@ func TestModelEndpointCallbacksAndGuardrail(t *testing.T) {
 	}
 
 	events := backend.ModelEvents()
-	if len(events) != 3 || events[1].Provider != "anthropic" || events[1].BlockedByCallback || !events[2].BlockedByCallback {
-		t.Fatalf("Backend.ModelEvents() = %+v, want nomodel(500), anthropic(200), blocked(200)", events)
+	if len(events) != 3 || events[0].Agent != "nomodel" || events[1].Agent != "coder" || events[1].Provider != "anthropic" || events[1].BlockedByCallback || events[2].Agent != "coder" || !events[2].BlockedByCallback {
+		t.Fatalf("Backend.ModelEvents() = %+v, want nomodel(500), coder/anthropic(200), coder/blocked(200)", events)
 	}
 }
 
@@ -302,9 +298,9 @@ func TestModelEndpointStreamingSSE(t *testing.T) {
 		t.Fatalf("NewSandboxAgent() error = %v, want nil", err)
 	}
 	backend.RegisterInvocation("ctx-sse", newTestInvocationContext(t, "ctx-sse", coder, cbPlugin), coder)
-	t.Cleanup(func() { backend.UnregisterInvocation("ctx-sse") })
+	t.Cleanup(func() { backend.UnregisterInvocation("coder", "ctx-sse") })
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, backend.ModelURL(), strings.NewReader(`{
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, backend.ModelURL("coder"), strings.NewReader(`{
 		"model":"gemini-3.5-flash-lite",
 		"stream":true,
 		"contents":[{"role":"user","parts":[{"text":"hi"}]}]
@@ -327,7 +323,7 @@ func TestModelEndpointStreamingSSE(t *testing.T) {
 		}
 	}()
 	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		t.Fatalf("POST /model stream = %d %q, want 200 text/event-stream", resp.StatusCode, resp.Header.Get("Content-Type"))
+		t.Fatalf("POST /a/coder/model stream = %d %q, want 200 text/event-stream", resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 
 	<-llm.chunk1Sent
@@ -365,5 +361,113 @@ func TestModelEndpointStreamingSSE(t *testing.T) {
 	mu.Unlock()
 	if diff := cmp.Diff([]string{"hello ", "world"}, gotSeen); diff != "" {
 		t.Fatalf("AfterModelCallback chunks wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestModelEndpointPerAgentIsolationSameSession(t *testing.T) {
+	t.Parallel()
+
+	backend := startTestBackend(t)
+	coderLLM := &fakeADKModel{name: "gemini-coder", reply: "reply from coder"}
+	reviewerLLM := &fakeADKModel{name: "gemini-reviewer", reply: "reply from reviewer"}
+
+	var (
+		mu              sync.Mutex
+		coderCBCount    int
+		reviewerCBCount int
+	)
+	coder, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
+		Name:    "coder",
+		Backend: backend,
+		Model:   coderLLM,
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+			func(_ agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+				mu.Lock()
+				coderCBCount++
+				mu.Unlock()
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxAgent(coder) error = %v, want nil", err)
+	}
+	reviewer, err := adksidecar.NewSandboxAgent(t.Context(), adksidecar.SandboxAgentConfig{
+		Name:    "reviewer",
+		Backend: backend,
+		Model:   reviewerLLM,
+		BeforeModelCallbacks: []llmagent.BeforeModelCallback{
+			func(_ agent.Context, _ *model.LLMRequest) (*model.LLMResponse, error) {
+				mu.Lock()
+				reviewerCBCount++
+				mu.Unlock()
+				return nil, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSandboxAgent(reviewer) error = %v, want nil", err)
+	}
+
+	const sharedCtx = "ctx-shared"
+	backend.RegisterInvocation(sharedCtx, newTestInvocationContext(t, sharedCtx, coder), coder)
+	backend.RegisterInvocation(sharedCtx, newTestInvocationContext(t, sharedCtx, reviewer), reviewer)
+	t.Cleanup(func() {
+		backend.UnregisterInvocation("coder", sharedCtx)
+		backend.UnregisterInvocation("reviewer", sharedCtx)
+	})
+
+	callModel := func(agentName string) (int, string) {
+		t.Helper()
+		status, _, body := postJSON(t, backend.ModelURL(agentName), map[string]string{
+			adksidecar.HeaderToken:    backend.HostToken(),
+			adksidecar.HeaderContext:  sharedCtx,
+			adksidecar.HeaderProvider: "gemini",
+		}, map[string]any{
+			"model":    "ignored",
+			"stream":   false,
+			"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "hi"}}}},
+		})
+		if status != http.StatusOK {
+			return status, string(body)
+		}
+		var resp genai.GenerateContentResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("json.Unmarshal(GenerateContentResponse) error = %v", err)
+		}
+		return status, resp.Candidates[0].Content.Parts[0].Text
+	}
+
+	if status, text := callModel("coder"); status != http.StatusOK || text != "reply from coder" {
+		t.Fatalf("POST /a/coder/model = (%d, %q), want (200, %q)", status, text, "reply from coder")
+	}
+	if status, text := callModel("reviewer"); status != http.StatusOK || text != "reply from reviewer" {
+		t.Fatalf("POST /a/reviewer/model = (%d, %q), want (200, %q)", status, text, "reply from reviewer")
+	}
+	if status, _ := callModel("unknown"); status != http.StatusForbidden {
+		t.Fatalf("POST /a/unknown/model status = %d, want 403", status)
+	}
+
+	backend.UnregisterInvocation("coder", sharedCtx)
+	if status, _ := callModel("coder"); status != http.StatusForbidden {
+		t.Fatalf("POST /a/coder/model after unregister status = %d, want 403", status)
+	}
+	if status, text := callModel("reviewer"); status != http.StatusOK || text != "reply from reviewer" {
+		t.Fatalf("POST /a/reviewer/model while coder unregistered = (%d, %q), want (200, %q)", status, text, "reply from reviewer")
+	}
+
+	mu.Lock()
+	gotCounts := []int{coderCBCount, reviewerCBCount}
+	mu.Unlock()
+	if diff := cmp.Diff([]int{1, 2}, gotCounts); diff != "" {
+		t.Fatalf("BeforeModelCallback counts wrong result (-want +got) diff = %s", diff)
+	}
+
+	var gotAgents []string
+	for _, ev := range backend.ModelEvents() {
+		gotAgents = append(gotAgents, ev.Agent)
+	}
+	if diff := cmp.Diff([]string{"coder", "reviewer", "reviewer"}, gotAgents); diff != "" {
+		t.Fatalf("Backend.ModelEvents() agents wrong result (-want +got) diff = %s", diff)
 	}
 }
