@@ -128,14 +128,8 @@ func TestDialReadsTheHooks(t *testing.T) {
 			if diff := cmp.Diff(tc.want, c.Hooks()); diff != "" {
 				t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
 			}
-			if got := len(host.Records("server/discover")); got != 1 {
-				t.Fatalf("host got %d server/discover, want 1", got)
-			}
-			if got := len(host.Records("initialize")); got != 0 {
-				t.Fatalf("host got %d initialize, want 0", got)
-			}
-			if got := len(host.Records("notifications/initialized")); got != 0 {
-				t.Fatalf("host got %d notifications/initialized, want 0", got)
+			if got := len(host.Records("notifications/initialized")); got != 1 {
+				t.Fatalf("host got %d notifications/initialized, want 1", got)
 			}
 		})
 	}
@@ -220,15 +214,10 @@ func TestDecideSendsTheCall(t *testing.T) {
 		}
 		got = append(got, p)
 	}
-	meta := map[string]any{
-		"io.modelcontextprotocol/protocolVersion":    hosttools.ProtocolVersion,
-		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
-		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "a2a-serve-sidecar", "version": "test"},
-	}
 	want := []map[string]any{
-		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
-		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
-		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
+		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
+		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
+		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("hooks/beforeTool params wrong result (-want +got) diff = %s", diff)
@@ -282,12 +271,12 @@ func TestDecideDeniesWhenTheHookFails(t *testing.T) {
 	}{
 		{name: "timeout", answer: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
 		{name: "server error", answer: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }},
-		{name: "JSON-RPC error", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}`)},
+		{name: "JSON-RPC error", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"method not found"}}`)},
 		{name: "not JSON", answer: jsonAnswer(`<html>`)},
 		{name: "another ID", answer: jsonAnswer(`{"jsonrpc":"2.0","id":99,"result":{"decision":"allow"}}`)},
-		{name: "no decision", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{}}`)},
-		{name: "decision of another type", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{"decision":true}}`)},
-		{name: "too large", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{"decision":"allow","message":"` + strings.Repeat("x", hosttools.MaxMessage) + `"}}`)},
+		{name: "no decision", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{}}`)},
+		{name: "decision of another type", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{"decision":true}}`)},
+		{name: "too large", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{"decision":"allow","message":"` + strings.Repeat("x", hosttools.MaxMessage) + `"}}`)},
 		{name: "event stream without the answer", answer: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			if _, err := io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n"); err != nil {
@@ -325,7 +314,7 @@ func TestErrorsLeaveOutTheQuery(t *testing.T) {
 
 func TestCallStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
 	h := hooks(t, serve(t, host), hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
 	got, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "t1", Kind: "execute", Command: "ls"})
@@ -554,22 +543,16 @@ func TestClientSendsTheSidecarOrigin(t *testing.T) {
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatalf("Client.Close() error = %v", err)
 	}
-	if got := len(host.Records("server/discover")); got != 1 {
-		t.Fatalf("host got %d server/discover, want 1", got)
-	}
-	if got := len(host.Records("initialize")); got != 0 {
-		t.Fatalf("host got %d initialize on 2026-07-28 endpoint, want 0", got)
-	}
 	mu.Lock()
 	defer mu.Unlock()
-	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar"}, origins); diff != "" {
+	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"}, origins); diff != "" {
 		t.Fatalf("origins of the client's requests wrong result (-want +got) diff = %s", diff)
 	}
 }
 
 func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
 	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	host.ForgetSessions()
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Status: "completed"})
@@ -585,7 +568,7 @@ func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 
 func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
 	ep := serve(t, host)
 	h := hooks(t, ep, hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
@@ -903,60 +886,6 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 	id, scope, ok := approvals.Consume("ctx-1", "echo")
 	if !ok || id != "call-echo" || scope != hosttools.ApprovalOnce {
 		t.Fatalf("Approvals.Consume(echo) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-echo", hosttools.ApprovalOnce)
-	}
-}
-
-func TestDialFallsBackToLegacy2025(t *testing.T) {
-	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
-	var mu sync.Mutex
-	var deletes int
-	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			mu.Lock()
-			deletes++
-			mu.Unlock()
-		}
-		host.ServeHTTP(w, r)
-	}))
-	c, err := hosttools.Dial(t.Context(), ep, "test")
-	if err != nil {
-		t.Fatalf("hosttools.Dial() error = %v", err)
-	}
-	if diff := cmp.Diff(allHooks, c.Hooks()); diff != "" {
-		t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
-	}
-	if got := len(host.Records("initialize")); got != 1 {
-		t.Fatalf("host got %d initialize, want 1", got)
-	}
-	if got := len(host.Records("notifications/initialized")); got != 1 {
-		t.Fatalf("host got %d notifications/initialized, want 1", got)
-	}
-	res, err := c.BeforeTool(t.Context(), hosttools.BeforeToolParams{
-		Context: "c1",
-		Task:    "k1",
-		Call:    hosttools.BeforeCall{ID: "t1", Kind: "execute", Title: "ls"},
-	})
-	if err != nil {
-		t.Fatalf("Client.BeforeTool() error = %v", err)
-	}
-	if res.Decision != hosttools.DecisionAllow {
-		t.Fatalf("Client.BeforeTool() decision = %q, want %q", res.Decision, hosttools.DecisionAllow)
-	}
-	if err := c.AfterTool(t.Context(), hosttools.AfterToolParams{
-		Context: "c1",
-		Task:    "k1",
-		Call:    hosttools.AfterCall{ID: "t1", Status: "completed", Output: "ok"},
-	}); err != nil {
-		t.Fatalf("Client.AfterTool() error = %v", err)
-	}
-	if err := c.Close(t.Context()); err != nil {
-		t.Fatalf("Client.Close() error = %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if deletes != 1 {
-		t.Fatalf("legacy host got %d DELETE on Close, want 1", deletes)
 	}
 }
 
