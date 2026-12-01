@@ -39,24 +39,23 @@ With `--sandbox local`, the agent connects to the endpoint itself, sends `A2A-Si
 
 ## a2a-serve-sidecar's session
 
-At start, `a2a-serve-sidecar` opens an MCP session of its own and sends `initialize` with `protocolVersion` `2025-06-18` and `clientInfo.name` `a2a-serve-sidecar`, then `notifications/initialized`. It doesn't start when the endpoint doesn't answer.
+At start, `a2a-serve-sidecar` probes the endpoint with a stateless `server/discover` request using MCP `2026-07-28` (`Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method: server/discover`, and the SEP-2575 `_meta` fields `io.modelcontextprotocol/protocolVersion`, `io.modelcontextprotocol/clientCapabilities`, and `io.modelcontextprotocol/clientInfo` with `name` `a2a-serve-sidecar`). It doesn't start when the endpoint doesn't answer.
 
-The `initialize` result says which hooks the host answers:
+The `server/discover` result lists the supported versions and says which hooks the host answers:
 
 ```json
 {
-  "protocolVersion": "2025-06-18",
+  "supportedVersions": ["2026-07-28"],
   "capabilities": {
     "tools": {},
     "experimental": {"a2a-sidecar/hooks": {"beforeTool": true, "afterTool": true}}
-  },
-  "serverInfo": {"name": "my-host", "version": "1.0.0"}
+  }
 }
 ```
 
-Without `a2a-sidecar/hooks`, `a2a-serve-sidecar` calls no hook. It sends `Mcp-Session-Id` and `Mcp-Protocol-Version` on later requests when the endpoint gave them. When the endpoint answers a request or a notification with 404, `a2a-serve-sidecar` starts one new session, ends the old one, and sends the message again. It ends the session with `DELETE` when it stops.
+When `supportedVersions` includes `2026-07-28`, `a2a-serve-sidecar` runs stateless: it sends no `initialize`, no `notifications/initialized`, no `Mcp-Session-Id`, and no `DELETE`, and attaches `Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method`, and the SEP-2575 `_meta` fields on calls. If the endpoint doesn't support `2026-07-28` `server/discover`, `a2a-serve-sidecar` falls back to a legacy `initialize` and `notifications/initialized` session (sending `Mcp-Session-Id`, renewing once on 404, and ending the session with `DELETE` when it stops).
 
-Answers can be `application/json` or a `text/event-stream` that carries the answer as one of its events. [Limits](limits.md#a2a-serve-sidecar) has the size and time limits.
+Without `a2a-sidecar/hooks`, `a2a-serve-sidecar` calls no hook. Answers can be `application/json` or a `text/event-stream` that carries the answer as one of its events. [Limits](limits.md#a2a-serve-sidecar) has the size and time limits.
 
 ## hooks/beforeTool
 
@@ -97,21 +96,27 @@ The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` 
 
 ## hooks/afterTool
 
-`a2a-serve-sidecar` sends this notification for each tool call that the agent reports as completed or failed:
+`a2a-serve-sidecar` sends this request for each tool call that the agent reports as completed or failed:
 
 ```json
-{"jsonrpc": "2.0", "method": "hooks/afterTool", "params": {
+{"jsonrpc": "2.0", "id": 8, "method": "hooks/afterTool", "params": {
   "context": "7f3c...",
   "task": "91ad...",
   "call": {"id": "toolu_01", "kind": "execute", "title": "go test ./...", "status": "completed", "output": "ok  ./...", "truncated": false}
 }}
 ```
 
-`call.mcp` is `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, and is omitted for other calls. `output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with `202 Accepted`. `a2a-serve-sidecar` sends the notifications in order, one at a time, and drops them when too many wait.
+`call.mcp` is `<server>.<tool>` for a tool of an MCP server, such as `host.echo`, and is omitted for other calls. `output` is the text content that the agent reported for the call, or its raw output when it reported no text. `truncated` is set when `a2a-serve-sidecar` cut it. Answer with an empty result object:
+
+```json
+{"jsonrpc": "2.0", "id": 8, "result": {}}
+```
+
+`a2a-serve-sidecar` sends the requests in order, one at a time, and drops them when too many wait.
 
 ## Check an endpoint
 
-The conformance suite checks a tools endpoint in any language: `initialize`, `tools/list`, an unknown method, the hooks it advertises, and that it refuses them from the sandbox.
+The conformance suite checks a tools endpoint in any language: `server/discover` (or legacy `initialize`), `tools/list`, an unknown method, the hooks it advertises, and that it refuses them from the sandbox.
 
 ```console
 $ go test ./sidecar/conformance -tools unix:///run/host/tools.sock

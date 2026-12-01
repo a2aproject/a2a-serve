@@ -15,7 +15,6 @@
 package hosttools
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -23,20 +22,21 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime"
+	"maps"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a2aproject/a2a-serve/core/egress"
 )
 
 const (
 	// ProtocolVersion is the MCP version the client asks for.
-	ProtocolVersion = "2025-06-18"
+	ProtocolVersion = "2026-07-28"
 	// HooksCapability is the experimental capability of a host that
 	// answers hooks.
 	HooksCapability = "a2a-sidecar/hooks"
@@ -72,40 +72,28 @@ const (
 	MaxMessage = 1 << 20
 	// maxConns bounds the requests to the endpoint at once.
 	maxConns = 16
-	// maxErrorBody bounds the body of a failed answer in an error.
-	maxErrorBody = 256
 )
 
-// Client is an MCP client of the endpoint, with one session.
+// Client is an MCP client of the endpoint.
 type Client struct {
-	ep Endpoint
-	hc *http.Client
-	// clientVersion is the version of a2a-serve-sidecar, which initialize sends.
-	clientVersion string
-	slots         chan struct{}
-	ids           atomic.Int64
+	ep  Endpoint
+	hc  *http.Client
+	mcp *mcp.Client
 
-	// renewing serializes starting sessions, so that callers that find the
-	// session gone wait for one new session.
+	// renewing serializes starting sessions, so that callers that find a
+	// legacy session gone wait for one new session.
 	renewing sync.Mutex
 
-	mu      sync.Mutex
-	session string
-	version string
-	init    initializeResult
+	mu         sync.Mutex
+	session    *mcp.ClientSession
+	registered map[string]bool
+	closed     bool
 }
 
 // HookSupport is what the host advertises of the hooks.
 type HookSupport struct {
 	BeforeTool bool `json:"beforeTool"`
 	AfterTool  bool `json:"afterTool"`
-}
-
-type initializeResult struct {
-	ProtocolVersion string `json:"protocolVersion"`
-	Capabilities    struct {
-		Experimental map[string]json.RawMessage `json:"experimental"`
-	} `json:"capabilities"`
 }
 
 // RPCError is the JSON-RPC error of an answer.
@@ -116,9 +104,10 @@ type RPCError struct {
 
 func (e *RPCError) Error() string { return fmt.Sprintf("JSON-RPC error %d: %s", e.Code, e.Message) }
 
-// Dial starts a session with the endpoint ep: it sends initialize and
-// notifications/initialized. Its requests say they come from a2a-serve-sidecar in
-// HeaderOrigin.
+// Dial connects to the endpoint ep using MCP streamable HTTP: it probes
+// stateless MCP 2026-07-28 with server/discover and falls back to legacy
+// initialize and notifications/initialized for older endpoints. Its requests
+// say they come from a2a-serve-sidecar in HeaderOrigin.
 func Dial(ctx context.Context, ep Endpoint, version string) (*Client, error) {
 	return DialThrough(ctx, ep, version, ep.Transport())
 }
@@ -126,295 +115,330 @@ func Dial(ctx context.Context, ep Endpoint, version string) (*Client, error) {
 // DialThrough is Dial with requests sent through rt, such as
 // [Endpoint.Proxy] to act as the agent does.
 func DialThrough(ctx context.Context, ep Endpoint, version string, rt http.RoundTripper) (*Client, error) {
-	c := &Client{ep: ep, hc: &http.Client{Transport: rt, CheckRedirect: noRedirects}, clientVersion: version, slots: make(chan struct{}, maxConns)}
-	if err := c.initialize(ctx); err != nil {
-		c.hc.CloseIdleConnections()
+	mc := mcp.NewClient(
+		&mcp.Implementation{Name: "a2a-serve-sidecar", Version: version},
+		&mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}},
+	)
+	hc := &http.Client{
+		Transport: &sidecarTransport{
+			base:  rt,
+			token: ep.token,
+			slots: make(chan struct{}, maxConns),
+		},
+		CheckRedirect: noRedirects,
+	}
+	c := &Client{
+		ep:         ep,
+		hc:         hc,
+		mcp:        mc,
+		registered: make(map[string]bool),
+	}
+	for _, method := range []string{MethodBeforeTool, MethodAfterTool} {
+		if err := c.registerMethod(method); err != nil {
+			hc.CloseIdleConnections()
+			return nil, err
+		}
+	}
+	cs, err := c.connect(ctx)
+	if err != nil {
+		hc.CloseIdleConnections()
 		return nil, err
 	}
+	c.session = cs
 	return c, nil
 }
 
 func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-// Hooks returns the hooks the host advertised in its initialize result.
+// Hooks returns the hooks the host advertised in its discover or initialize result.
 func (c *Client) Hooks() HookSupport {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	cs := c.current()
+	if cs == nil {
+		return HookSupport{}
+	}
+	init := cs.InitializeResult()
+	if init == nil || init.Capabilities == nil || init.Capabilities.Experimental == nil {
+		return HookSupport{}
+	}
+	val, ok := init.Capabilities.Experimental[HooksCapability]
+	if !ok {
+		return HookSupport{}
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return HookSupport{}
+	}
 	var h HookSupport
-	if raw, ok := c.init.Capabilities.Experimental[HooksCapability]; ok {
-		if err := json.Unmarshal(raw, &h); err != nil {
-			return HookSupport{}
-		}
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return HookSupport{}
 	}
 	return h
 }
 
-// initialize starts a new session and makes it the client's once the
-// endpoint knows it is initialized.
-func (c *Client) initialize(ctx context.Context) error {
-	params := map[string]any{
-		"protocolVersion": ProtocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "a2a-serve-sidecar", "version": c.clientVersion},
+func (c *Client) connect(ctx context.Context) (*mcp.ClientSession, error) {
+	transport := &mcp.StreamableClientTransport{
+		Endpoint:             c.ep.URL(),
+		HTTPClient:           c.hc,
+		MaxRetries:           -1,
+		DisableStandaloneSSE: true,
+		MaxEventSize:         MaxMessage,
 	}
-	var res initializeResult
-	session, err := c.roundTrip(ctx, "", "", "initialize", params, true, &res)
+	cs, err := c.mcp.Connect(ctx, transport, nil)
 	if err != nil {
-		return err
+		return nil, c.wrapError("connect", err)
 	}
-	if res.ProtocolVersion == "" {
-		return c.ep.errorf("the initialize result has no protocolVersion")
-	}
-	if _, err := c.roundTrip(ctx, session, res.ProtocolVersion, "notifications/initialized", nil, false, nil); err != nil {
-		return err
-	}
+	return cs, nil
+}
+
+func (c *Client) current() *mcp.ClientSession {
 	c.mu.Lock()
-	c.session, c.version, c.init = session, res.ProtocolVersion, res
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.session
+}
+
+func (c *Client) registerMethod(method string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.registered[method] {
+		return nil
+	}
+	if err := mcp.AddSendingCustomMethod[*rawParams, *rawResult](c.mcp, method); err != nil {
+		return err
+	}
+	c.registered[method] = true
 	return nil
 }
 
-// current returns the session and the protocol version.
-func (c *Client) current() (session, version string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.session, c.version
-}
-
 // renew starts a new session in place of stale, which the endpoint forgot,
-// unless another caller already did. It ends stale.
-func (c *Client) renew(ctx context.Context, stale string) error {
+// unless another caller already did.
+func (c *Client) renew(ctx context.Context, stale *mcp.ClientSession) error {
 	c.renewing.Lock()
 	defer c.renewing.Unlock()
-	if session, _ := c.current(); session != stale {
+	c.mu.Lock()
+	if c.closed || c.session != stale {
+		c.mu.Unlock()
 		return nil
 	}
-	if err := c.initialize(ctx); err != nil {
+	c.mu.Unlock()
+	cs, err := c.connect(ctx)
+	if err != nil {
 		return err
 	}
-	if err := c.end(ctx, stale, ""); err != nil {
-		slog.Debug("ending a session that the tools endpoint forgot", "error", err)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		if cerr := cs.Close(); cerr != nil {
+			slog.Debug("closing renewed session on closed client", "error", cerr)
+		}
+		return nil
+	}
+	c.session = cs
+	c.mu.Unlock()
+	if stale != nil {
+		if err := stale.Close(); err != nil {
+			slog.Debug("closing a session that the tools endpoint forgot", "error", err)
+		}
 	}
 	return nil
 }
 
 // Call sends the request method with params and decodes its result into
-// result. When the endpoint forgot the session, it starts a new one and
-// sends the request again.
+// result. When a legacy stateful endpoint forgot the session, it starts a new
+// one and sends the request again.
 func (c *Client) Call(ctx context.Context, method string, params, result any) error {
-	return c.send(ctx, method, params, true, result)
+	cs := c.current()
+	if cs == nil {
+		return c.ep.errorf("%s: the client is closed", method)
+	}
+	err := c.callOnce(ctx, cs, method, params, result)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, mcp.ErrSessionMissing) && (ctx.Err() != nil || c.current() == cs) {
+		return c.wrapError(method, err)
+	}
+	if rerr := c.renew(ctx, cs); rerr != nil {
+		return rerr
+	}
+	next := c.current()
+	if next == nil {
+		return c.ep.errorf("%s: the client is closed", method)
+	}
+	if err := c.callOnce(ctx, next, method, params, result); err != nil {
+		return c.wrapError(method, err)
+	}
+	return nil
 }
 
-// Notify sends the notification method with params. When the endpoint
-// forgot the session, it starts a new one and sends the notification
-// again.
-func (c *Client) Notify(ctx context.Context, method string, params any) error {
-	return c.send(ctx, method, params, false, nil)
-}
-
-func (c *Client) send(ctx context.Context, method string, params any, call bool, result any) error {
-	session, version := c.current()
-	_, err := c.roundTrip(ctx, session, version, method, params, call, result)
-	if !errors.Is(err, errSessionGone) {
+func (c *Client) callOnce(ctx context.Context, cs *mcp.ClientSession, method string, params, result any) error {
+	if method == "tools/list" {
+		res, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
+		if err != nil {
+			return err
+		}
+		return decodeViaJSON(res, result)
+	}
+	if err := c.registerMethod(method); err != nil {
 		return err
 	}
-	if err := c.renew(ctx, session); err != nil {
+	rp, err := toRawParams(params)
+	if err != nil {
 		return err
 	}
-	session, version = c.current()
-	_, err = c.roundTrip(ctx, session, version, method, params, call, result)
-	return err
+	res, err := mcp.CallCustomMethod[*rawParams, *rawResult](ctx, cs, method, rp)
+	if err != nil {
+		return err
+	}
+	if result == nil {
+		return nil
+	}
+	if len(res.data) == 0 {
+		return fmt.Errorf("the answer has neither result nor error")
+	}
+	if err := json.Unmarshal(res.data, result); err != nil {
+		return fmt.Errorf("decoding the result: %w", err)
+	}
+	return nil
 }
 
 // Close ends the session.
-func (c *Client) Close(ctx context.Context) error {
+func (c *Client) Close(_ context.Context) error {
 	defer c.hc.CloseIdleConnections()
-	session, version := c.current()
-	if session == "" {
+	c.mu.Lock()
+	c.closed = true
+	cs := c.session
+	c.session = nil
+	c.mu.Unlock()
+	if cs == nil {
 		return nil
 	}
-	return c.end(ctx, session, version)
+	if err := cs.Close(); err != nil {
+		return c.wrapError("ending the session", err)
+	}
+	return nil
 }
 
-// end ends session. The endpoint may answer 404 for one it forgot.
-func (c *Client) end(ctx context.Context, session, version string) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.ep.URL(), nil)
+func (c *Client) wrapError(op string, err error) error {
+	if jerr, ok := errors.AsType[*jsonrpc.Error](err); ok {
+		return &RPCError{Code: int(jerr.Code), Message: jerr.Message}
+	}
+	err = withoutURL(err)
+	if c.ep.url != nil && c.ep.url.RawQuery != "" {
+		rawURL := c.ep.URL()
+		if msg := err.Error(); strings.Contains(msg, rawURL) {
+			return c.ep.errorf("%s: %s", op, strings.ReplaceAll(msg, rawURL, c.ep.String()))
+		}
+	}
+	return c.ep.errorf("%s: %w", op, err)
+}
+
+type rawParams struct {
+	mcp.ParamsBase
+	fields map[string]any
+}
+
+func (p *rawParams) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(p.fields)+1)
+	maps.Copy(out, p.fields)
+	if len(p.Meta) > 0 {
+		out["_meta"] = p.Meta
+	}
+	return json.Marshal(out)
+}
+
+func toRawParams(params any) (*rawParams, error) {
+	if params == nil {
+		return &rawParams{}, nil
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	rp := &rawParams{fields: fields}
+	if meta, ok := fields["_meta"].(map[string]any); ok {
+		rp.Meta = mcp.Meta(meta)
+		delete(fields, "_meta")
+	}
+	return rp, nil
+}
+
+type rawResult struct {
+	mcp.ResultBase
+	data json.RawMessage
+}
+
+func (r *rawResult) UnmarshalJSON(b []byte) error {
+	r.data = bytes.Clone(b)
+	return nil
+}
+
+func decodeViaJSON(src, dst any) error {
+	if dst == nil {
+		return nil
+	}
+	raw, err := json.Marshal(src)
 	if err != nil {
 		return err
 	}
-	c.headers(req, session, version)
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return c.ep.errorf("ending the session: %w", withoutURL(err))
-	}
-	return closeBody(resp)
+	return json.Unmarshal(raw, dst)
 }
 
-var errSessionGone = errors.New("the endpoint forgot the session")
-
-// headers sets the origin, token, and session headers of a request.
-func (c *Client) headers(req *http.Request, session, version string) {
-	req.Header.Set(HeaderOrigin, OriginSidecar)
-	if c.ep.token != "" {
-		req.Header.Set(HeaderToken, c.ep.token)
-	}
-	if session != "" {
-		req.Header.Set("Mcp-Session-Id", session)
-	}
-	if version != "" {
-		req.Header.Set("Mcp-Protocol-Version", version)
-	}
+type sidecarTransport struct {
+	base  http.RoundTripper
+	token string
+	slots chan struct{}
 }
 
-// roundTrip sends one message in session, a request if call, and decodes
-// the result of the answer into result. It returns the session ID of the
-// answer.
-func (c *Client) roundTrip(ctx context.Context, session, version, method string, params any, call bool, result any) (_ string, err error) {
+func (t *sidecarTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	select {
-	case c.slots <- struct{}{}:
-		defer func() { <-c.slots }()
-	case <-ctx.Done():
-		return "", c.ep.errorf("%s: waiting for a free connection: %w", method, context.Cause(ctx))
+	case t.slots <- struct{}{}:
+	case <-req.Context().Done():
+		return nil, fmt.Errorf("waiting for a free connection: %w", context.Cause(req.Context()))
 	}
-	msg := map[string]any{"jsonrpc": "2.0", "method": method}
-	if params != nil {
-		msg["params"] = params
+	r := req.Clone(req.Context())
+	r.Header.Set(HeaderOrigin, OriginSidecar)
+	if t.token != "" {
+		r.Header.Set(HeaderToken, t.token)
 	}
-	var id int64
-	if call {
-		id = c.ids.Add(1)
-		msg["id"] = id
-	}
-	body, err := json.Marshal(msg)
+	resp, err := t.base.RoundTrip(r)
 	if err != nil {
-		return "", err
+		<-t.slots
+		return nil, withoutURL(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ep.URL(), bytes.NewReader(body))
-	if err != nil {
-		return "", err
+	resp.Body = &boundedBody{
+		ReadCloser: resp.Body,
+		remaining:  MaxMessage,
+		release:    func() { <-t.slots },
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	c.headers(req, session, version)
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return "", c.ep.errorf("%s: %w", method, withoutURL(err))
-	}
-	defer func() {
-		if cerr := closeBody(resp); cerr != nil && err == nil {
-			err = cerr
-		}
-	}()
-	answered := resp.Header.Get("Mcp-Session-Id")
-	switch {
-	case resp.StatusCode == http.StatusNotFound && session != "":
-		return "", errSessionGone
-	case !call && (resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent):
-		return answered, nil
-	case resp.StatusCode != http.StatusOK:
-		snippet, rerr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		if rerr != nil {
-			return "", c.ep.errorf("%s: %s", method, resp.Status)
-		}
-		return "", c.ep.errorf("%s: %s: %s", method, resp.Status, strings.ToValidUTF8(strings.TrimSpace(string(snippet)), "?"))
-	}
-	raw, err := readAnswer(resp, id)
-	if err != nil {
-		return "", c.ep.errorf("%s: %w", method, err)
-	}
-	var ans struct {
-		ID     json.RawMessage `json:"id"`
-		Result json.RawMessage `json:"result"`
-		Error  *RPCError       `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &ans); err != nil {
-		return "", c.ep.errorf("%s: the answer isn't JSON-RPC: %w", method, err)
-	}
-	if string(ans.ID) != strconv.FormatInt(id, 10) {
-		return "", c.ep.errorf("%s: the answer has the ID %s, want %d", method, ans.ID, id)
-	}
-	if ans.Error != nil {
-		return "", ans.Error
-	}
-	if len(ans.Result) == 0 {
-		return "", c.ep.errorf("%s: the answer has neither result nor error", method)
-	}
-	if result != nil {
-		if err := json.Unmarshal(ans.Result, result); err != nil {
-			return "", c.ep.errorf("%s: decoding the result: %w", method, err)
-		}
-	}
-	return answered, nil
+	return resp, nil
 }
 
-// readAnswer returns the JSON-RPC answer with id in resp, a JSON body or
-// an event stream, which may carry other messages first. It reads at most
-// MaxMessage bytes.
-func readAnswer(resp *http.Response, id int64) (json.RawMessage, error) {
-	body := io.LimitReader(resp.Body, MaxMessage+1)
-	mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		return nil, fmt.Errorf("the answer has no valid Content-Type")
-	}
-	switch mt {
-	case "application/json":
-		data, err := io.ReadAll(body)
-		if err != nil {
-			return nil, err
-		}
-		if len(data) > MaxMessage {
-			return nil, fmt.Errorf("the answer is over %d bytes", MaxMessage)
-		}
-		return data, nil
-	case "text/event-stream":
-		return readEvents(body, id)
-	}
-	return nil, fmt.Errorf("the answer is %s, want application/json or text/event-stream", mt)
+type boundedBody struct {
+	io.ReadCloser
+	remaining int64
+	once      sync.Once
+	release   func()
 }
 
-// readEvents reads server-sent events until one carries the answer with id.
-func readEvents(r io.Reader, id int64) (json.RawMessage, error) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64<<10), MaxMessage)
-	var data bytes.Buffer
-	want := strconv.FormatInt(id, 10)
-	for sc.Scan() {
-		line := sc.Text()
-		if line != "" {
-			if d, ok := strings.CutPrefix(line, "data:"); ok {
-				if data.Len() > 0 {
-					data.WriteByte('\n')
-				}
-				data.WriteString(strings.TrimPrefix(d, " "))
-			}
-			continue
-		}
-		if data.Len() == 0 {
-			continue
-		}
-		var msg struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-		}
-		if err := json.Unmarshal(data.Bytes(), &msg); err == nil && msg.Method == "" && string(msg.ID) == want {
-			return bytes.Clone(data.Bytes()), nil
-		}
-		data.Reset()
+func (b *boundedBody) Read(p []byte) (int, error) {
+	if int64(len(p)) > b.remaining+1 {
+		p = p[:b.remaining+1]
 	}
-	if err := sc.Err(); err != nil {
-		if errors.Is(err, bufio.ErrTooLong) {
-			return nil, fmt.Errorf("an event of the answer is over %d bytes", MaxMessage)
-		}
-		return nil, err
+	n, err := b.ReadCloser.Read(p)
+	b.remaining -= int64(n)
+	if b.remaining < 0 {
+		return 0, fmt.Errorf("the answer is over %d bytes", MaxMessage)
 	}
-	return nil, errors.New("the event stream ended without the answer")
+	return n, err
 }
 
-func closeBody(resp *http.Response) error {
-	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, MaxMessage)); err != nil {
-		return errors.Join(err, resp.Body.Close())
-	}
-	return resp.Body.Close()
+func (b *boundedBody) Close() error {
+	b.once.Do(b.release)
+	return b.ReadCloser.Close()
 }
 
 // withoutURL drops the URL of a request error, which may carry a secret

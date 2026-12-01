@@ -54,7 +54,7 @@ const (
 	maxDecisionMessage = 1 << 10
 	// maxBeforeInput bounds the JSON-encoded call.input sent in hooks/beforeTool.
 	maxBeforeInput = 64 << 10
-	// afterToolQueue bounds the afterTool notifications that wait to be
+	// afterToolQueue bounds the afterTool requests that wait to be
 	// sent; more are dropped.
 	afterToolQueue = 64
 )
@@ -227,14 +227,14 @@ func (h *Hooks) sendAfterTool(ctx context.Context) {
 			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, h.timeouts.AfterTool)
-		if err := h.c.Notify(sctx, MethodAfterTool, p); err != nil {
+		if err := h.c.Call(sctx, MethodAfterTool, p, nil); err != nil {
 			h.log.Warn("sending the host's afterTool hook", "context", p.Context, "call", p.Call.ID, "error", err)
 		}
 		cancel()
 	}
 }
 
-// Close sends the queued afterTool notifications until ctx ends, then
+// Close sends the queued afterTool hooks until ctx ends, then
 // drops the rest.
 func (h *Hooks) Close(ctx context.Context) {
 	h.mu.Lock()

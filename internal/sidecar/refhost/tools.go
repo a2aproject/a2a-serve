@@ -54,6 +54,9 @@ type ToolsConfig struct {
 	// Token, when non-empty, requires every request to carry it in
 	// [hosttools.HeaderToken].
 	Token string
+	// LegacyOnly restricts the server to legacy 2025-06-18 stateful sessions
+	// (initialize + Mcp-Session-Id), refusing stateless 2026-07-28 discovery.
+	LegacyOnly bool
 }
 
 // Record is a message the tools endpoint got.
@@ -149,7 +152,25 @@ func (h *Tools) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hooks are only for a2a-serve-sidecar's own session", http.StatusForbidden)
 		return
 	}
-	if m.Method != "initialize" {
+	protoVersion := r.Header.Get("Mcp-Protocol-Version")
+	stateless2026 := !h.cfg.LegacyOnly && protoVersion >= hosttools.ProtocolVersion
+	if stateless2026 && len(m.ID) > 0 {
+		if got := r.Header.Get("Mcp-Method"); got != m.Method {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": rpcError{-32602, "missing or mismatched Mcp-Method header"}})
+			return
+		}
+		var p struct {
+			Meta struct {
+				ProtocolVersion    string         `json:"io.modelcontextprotocol/protocolVersion"`
+				ClientCapabilities map[string]any `json:"io.modelcontextprotocol/clientCapabilities"`
+			} `json:"_meta"`
+		}
+		if json.Unmarshal(m.Params, &p) != nil || p.Meta.ProtocolVersion != protoVersion || p.Meta.ClientCapabilities == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"jsonrpc": "2.0", "id": m.ID, "error": rpcError{-32602, "missing or invalid SEP-2575 _meta fields"}})
+			return
+		}
+	}
+	if !stateless2026 && m.Method != "initialize" {
 		switch id := r.Header.Get("Mcp-Session-Id"); {
 		case id == "":
 			http.Error(w, "missing Mcp-Session-Id", http.StatusBadRequest)
@@ -164,8 +185,8 @@ func (h *Tools) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	result, rerr := h.handle(m)
-	if m.Method == "initialize" && rerr == nil {
+	result, rerr := h.handle(m, stateless2026)
+	if !stateless2026 && m.Method == "initialize" && rerr == nil {
 		w.Header().Set("Mcp-Session-Id", h.newSession())
 	}
 	resp := map[string]any{"jsonrpc": "2.0", "id": m.ID}
@@ -174,8 +195,12 @@ func (h *Tools) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp["result"] = result
 	}
+	status := http.StatusOK
+	if stateless2026 && rerr != nil && rerr.Code == -32601 {
+		status = http.StatusNotFound
+	}
 	if !h.cfg.Stream {
-		writeJSON(w, http.StatusOK, resp)
+		writeJSON(w, status, resp)
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -195,8 +220,25 @@ func (h *Tools) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Tools) handle(m message) (any, *rpcError) {
+func (h *Tools) capabilities() map[string]any {
+	caps := map[string]any{"tools": map[string]any{}}
+	if h.cfg.Hooks.BeforeTool || h.cfg.Hooks.AfterTool {
+		caps["experimental"] = map[string]any{hosttools.HooksCapability: h.cfg.Hooks}
+	}
+	return caps
+}
+
+func (h *Tools) handle(m message, stateless2026 bool) (any, *rpcError) {
 	switch m.Method {
+	case "server/discover":
+		if !stateless2026 {
+			break
+		}
+		return map[string]any{
+			"supportedVersions": []string{hosttools.ProtocolVersion, "2025-06-18"},
+			"capabilities":      h.capabilities(),
+			"_meta":             map[string]any{"io.modelcontextprotocol/serverInfo": map[string]any{"name": "refhost", "version": "1.0.0"}},
+		}, nil
 	case "initialize":
 		var p struct {
 			ProtocolVersion string `json:"protocolVersion"`
@@ -204,11 +246,7 @@ func (h *Tools) handle(m message) (any, *rpcError) {
 		if err := json.Unmarshal(m.Params, &p); err != nil || p.ProtocolVersion == "" {
 			return nil, &rpcError{-32602, "initialize needs a protocolVersion"}
 		}
-		caps := map[string]any{"tools": map[string]any{}}
-		if h.cfg.Hooks.BeforeTool || h.cfg.Hooks.AfterTool {
-			caps["experimental"] = map[string]any{hosttools.HooksCapability: h.cfg.Hooks}
-		}
-		return map[string]any{"protocolVersion": hosttools.ProtocolVersion, "capabilities": caps, "serverInfo": map[string]any{"name": "refhost", "version": "1.0.0"}}, nil
+		return map[string]any{"protocolVersion": "2025-06-18", "capabilities": h.capabilities(), "serverInfo": map[string]any{"name": "refhost", "version": "1.0.0"}}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
@@ -244,6 +282,15 @@ func (h *Tools) handle(m message) (any, *rpcError) {
 			return hosttools.BeforeToolResult{Decision: hosttools.DecisionAllow}, nil
 		}
 		return h.cfg.Decide(p), nil
+	case hosttools.MethodAfterTool:
+		if !h.cfg.Hooks.AfterTool {
+			break
+		}
+		var p hosttools.AfterToolParams
+		if err := json.Unmarshal(m.Params, &p); err != nil || p.Call.ID == "" {
+			return nil, &rpcError{-32602, "hooks/afterTool needs a call with an id"}
+		}
+		return map[string]any{}, nil
 	}
 	return nil, &rpcError{-32601, "method not found: " + m.Method}
 }

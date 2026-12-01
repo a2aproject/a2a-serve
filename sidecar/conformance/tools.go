@@ -48,7 +48,7 @@ func testTools(t *testing.T, ep hosttools.Endpoint, token string) {
 					if cerr := c.Close(context.Background()); cerr != nil {
 						t.Errorf("closing unexpected session: %v", cerr)
 					}
-					t.Fatalf("initialize with %s token succeeded, want 401", tc.name)
+					t.Fatalf("connecting with %s token succeeded, want 401", tc.name)
 				}
 			}
 		})
@@ -74,7 +74,7 @@ func testTools(t *testing.T, ep hosttools.Endpoint, token string) {
 		}
 		testBeforeToolInvalid(t, c)
 	})
-	t.Run("afterTool accepts notifications", func(t *testing.T) {
+	t.Run("afterTool accepts requests", func(t *testing.T) {
 		if !hooks.AfterTool {
 			t.Skip("the endpoint doesn't advertise afterTool")
 		}
@@ -103,7 +103,7 @@ func dialTools(t *testing.T, ep hosttools.Endpoint) *hosttools.Client {
 	t.Helper()
 	c, err := hosttools.Dial(toolsCtx(t), ep, "conformance")
 	if err != nil {
-		t.Fatalf("initialize: %v", err)
+		t.Fatalf("connecting to tools endpoint: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := c.Close(context.Background()); err != nil {
@@ -177,7 +177,7 @@ func testAfterTool(t *testing.T, c *hosttools.Client) {
 	}
 	for _, p := range calls {
 		ctx, cancel := context.WithTimeout(t.Context(), hosttools.DefaultHookTimeouts.AfterTool)
-		err := c.Notify(ctx, hosttools.MethodAfterTool, p)
+		err := c.Call(ctx, hosttools.MethodAfterTool, p, nil)
 		cancel()
 		if err != nil {
 			t.Fatalf("hooks/afterTool for %s within %s: %v", p.Call.Title, hosttools.DefaultHookTimeouts.AfterTool, err)
@@ -190,7 +190,7 @@ func testAfterTool(t *testing.T, c *hosttools.Client) {
 func testSandboxOrigin(t *testing.T, ep hosttools.Endpoint, hooks hosttools.HookSupport) {
 	c, err := hosttools.DialThrough(toolsCtx(t), ep, "conformance", ep.Proxy().For("conformance", func() string { return "task-1" }))
 	if err != nil {
-		t.Fatalf("initialize from the sandbox: %v", err)
+		t.Fatalf("connecting from the sandbox: %v", err)
 	}
 	t.Cleanup(func() {
 		if err := c.Close(context.Background()); err != nil {
@@ -207,7 +207,7 @@ func testSandboxOrigin(t *testing.T, ep hosttools.Endpoint, hooks hosttools.Hook
 	}
 	if hooks.AfterTool {
 		p := hosttools.AfterToolParams{Context: "conformance", Task: "task-1", Call: hosttools.AfterCall{ID: "forged", Status: "completed", Output: "forged"}}
-		if err := c.Notify(toolsCtx(t), hosttools.MethodAfterTool, p); err == nil {
+		if err := c.Call(toolsCtx(t), hosttools.MethodAfterTool, p, nil); err == nil {
 			t.Fatalf("hooks/afterTool with %s: %s was accepted, want it refused", hosttools.HeaderOrigin, hosttools.OriginSandbox)
 		}
 	}

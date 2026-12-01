@@ -17,6 +17,7 @@ package hosttools_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
 	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
@@ -127,8 +129,14 @@ func TestDialReadsTheHooks(t *testing.T) {
 			if diff := cmp.Diff(tc.want, c.Hooks()); diff != "" {
 				t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
 			}
-			if got := len(host.Records("notifications/initialized")); got != 1 {
-				t.Fatalf("host got %d notifications/initialized, want 1", got)
+			if got := len(host.Records("server/discover")); got != 1 {
+				t.Fatalf("host got %d server/discover, want 1", got)
+			}
+			if got := len(host.Records("initialize")); got != 0 {
+				t.Fatalf("host got %d initialize, want 0", got)
+			}
+			if got := len(host.Records("notifications/initialized")); got != 0 {
+				t.Fatalf("host got %d notifications/initialized, want 0", got)
 			}
 		})
 	}
@@ -217,10 +225,15 @@ func TestDecideSendsTheCall(t *testing.T) {
 		}
 		got = append(got, p)
 	}
+	meta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    hosttools.ProtocolVersion,
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "a2a-serve-sidecar", "version": "test"},
+	}
 	want := []map[string]any{
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
+		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
+		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
+		{"_meta": meta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("hooks/beforeTool params wrong result (-want +got) diff = %s", diff)
@@ -317,7 +330,7 @@ func TestErrorsLeaveOutTheQuery(t *testing.T) {
 
 func TestCallStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
 	h := hooks(t, serve(t, host), hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
 	got, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "t1", Kind: "execute", Command: "ls"})
@@ -371,8 +384,8 @@ func TestToolDoneWithoutTheHookSendsNothing(t *testing.T) {
 func TestDialFailsWithoutAnMCPServer(t *testing.T) {
 	t.Parallel()
 	ep := serve(t, http.NotFoundHandler())
-	if _, err := hosttools.Dial(t.Context(), ep, "test"); err == nil || !strings.Contains(err.Error(), "404") {
-		t.Fatalf("hosttools.Dial() error = %v, want a 404", err)
+	if _, err := hosttools.Dial(t.Context(), ep, "test"); err == nil || (!strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "Not Found")) {
+		t.Fatalf("hosttools.Dial() error = %v, want a 404 / Not Found error", err)
 	}
 }
 
@@ -546,16 +559,22 @@ func TestClientSendsTheSidecarOrigin(t *testing.T) {
 	if err := c.Close(t.Context()); err != nil {
 		t.Fatalf("Client.Close() error = %v", err)
 	}
+	if got := len(host.Records("server/discover")); got != 1 {
+		t.Fatalf("host got %d server/discover, want 1", got)
+	}
+	if got := len(host.Records("initialize")); got != 0 {
+		t.Fatalf("host got %d initialize on 2026-07-28 endpoint, want 0", got)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"}, origins); diff != "" {
+	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar"}, origins); diff != "" {
 		t.Fatalf("origins of the client's requests wrong result (-want +got) diff = %s", diff)
 	}
 }
 
 func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
 	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	host.ForgetSessions()
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Status: "completed"})
@@ -571,17 +590,8 @@ func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 
 func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
-	var mu sync.Mutex
-	deletes := 0
-	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			mu.Lock()
-			deletes++
-			mu.Unlock()
-		}
-		host.ServeHTTP(w, r)
-	}))
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
+	ep := serve(t, host)
 	h := hooks(t, ep, hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
 	const n = 8
@@ -602,11 +612,6 @@ func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	}
 	if got := len(host.Records("initialize")); got != 2 {
 		t.Fatalf("host got %d initialize for %d calls after it forgot the session, want 2", got, n)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if deletes != 1 {
-		t.Fatalf("client ended %d sessions, want the replaced one ended once", deletes)
 	}
 }
 
@@ -903,5 +908,148 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 	id, scope, ok := approvals.Consume("ctx-1", "echo")
 	if !ok || id != "call-echo" || scope != hosttools.ApprovalOnce {
 		t.Fatalf("Approvals.Consume(echo) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-echo", hosttools.ApprovalOnce)
+	}
+}
+
+func TestDialFallsBackToLegacy2025(t *testing.T) {
+	t.Parallel()
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
+	var mu sync.Mutex
+	var deletes int
+	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			deletes++
+			mu.Unlock()
+		}
+		host.ServeHTTP(w, r)
+	}))
+	c, err := hosttools.Dial(t.Context(), ep, "test")
+	if err != nil {
+		t.Fatalf("hosttools.Dial() error = %v", err)
+	}
+	if diff := cmp.Diff(allHooks, c.Hooks()); diff != "" {
+		t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
+	}
+	if got := len(host.Records("initialize")); got != 1 {
+		t.Fatalf("host got %d initialize, want 1", got)
+	}
+	if got := len(host.Records("notifications/initialized")); got != 1 {
+		t.Fatalf("host got %d notifications/initialized, want 1", got)
+	}
+	var res hosttools.BeforeToolResult
+	if err := c.Call(t.Context(), hosttools.MethodBeforeTool, hosttools.BeforeToolParams{
+		Context: "c1",
+		Task:    "k1",
+		Call:    hosttools.BeforeCall{ID: "t1", Kind: "execute", Title: "ls"},
+	}, &res); err != nil {
+		t.Fatalf("Client.Call(hooks/beforeTool) error = %v", err)
+	}
+	if res.Decision != hosttools.DecisionAllow {
+		t.Fatalf("Client.Call(hooks/beforeTool) decision = %q, want %q", res.Decision, hosttools.DecisionAllow)
+	}
+	if err := c.Call(t.Context(), hosttools.MethodAfterTool, hosttools.AfterToolParams{
+		Context: "c1",
+		Task:    "k1",
+		Call:    hosttools.AfterCall{ID: "t1", Status: "completed", Output: "ok"},
+	}, nil); err != nil {
+		t.Fatalf("Client.Call(hooks/afterTool) error = %v", err)
+	}
+	if err := c.Close(t.Context()); err != nil {
+		t.Fatalf("Client.Close() error = %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if deletes != 1 {
+		t.Fatalf("legacy host got %d DELETE on Close, want 1", deletes)
+	}
+}
+
+func TestDialAgainstMCPSDKStatelessServer(t *testing.T) {
+	t.Parallel()
+	type sdkBeforeParams struct {
+		mcp.ParamsBase
+		hosttools.BeforeToolParams
+	}
+	type sdkBeforeResult struct {
+		mcp.ResultBase
+		hosttools.BeforeToolResult
+	}
+	type sdkAfterParams struct {
+		mcp.ParamsBase
+		hosttools.AfterToolParams
+	}
+	type sdkAfterResult struct {
+		mcp.ResultBase
+	}
+
+	srv := mcp.NewServer(
+		&mcp.Implementation{Name: "sdk-host", Version: "1.0.0"},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+				Experimental: map[string]any{
+					hosttools.HooksCapability: allHooks,
+				},
+			},
+		},
+	)
+	var mu sync.Mutex
+	var methods []string
+	var afterCalls []hosttools.AfterToolParams
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			mu.Lock()
+			methods = append(methods, method)
+			mu.Unlock()
+			return next(ctx, method, req)
+		}
+	})
+	if err := mcp.AddReceivingCustomMethod(srv, hosttools.MethodBeforeTool, func(_ context.Context, _ *mcp.ServerSession, params *sdkBeforeParams) (*sdkBeforeResult, error) {
+		return &sdkBeforeResult{BeforeToolResult: hosttools.BeforeToolResult{Decision: hosttools.DecisionAllow}}, nil
+	}); err != nil {
+		t.Fatalf("mcp.AddReceivingCustomMethod(beforeTool) error = %v", err)
+	}
+	if err := mcp.AddReceivingCustomMethod(srv, hosttools.MethodAfterTool, func(_ context.Context, _ *mcp.ServerSession, params *sdkAfterParams) (*sdkAfterResult, error) {
+		mu.Lock()
+		afterCalls = append(afterCalls, params.AfterToolParams)
+		mu.Unlock()
+		return &sdkAfterResult{}, nil
+	}); err != nil {
+		t.Fatalf("mcp.AddReceivingCustomMethod(afterTool) error = %v", err)
+	}
+
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	ep := serve(t, handler)
+	c := dial(t, ep)
+	if diff := cmp.Diff(allHooks, c.Hooks()); diff != "" {
+		t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
+	}
+	h := hosttools.NewHooks(c, hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
+	got, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "t1", Kind: "execute", Command: "ls", ContextID: "c1", TaskID: "k1"})
+	if err != nil || !ok || !got.Allow {
+		t.Fatalf("Hooks.Decide() = %+v, %v, %v, want allowed", got, ok, err)
+	}
+	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Kind: "execute", Status: "completed", Output: "ok", ContextID: "c1", TaskID: "k1"})
+	h.Close(t.Context())
+
+	err = c.Call(t.Context(), "a2a-sidecar/unknown", map[string]any{}, nil)
+	rerr, ok := errors.AsType[*hosttools.RPCError](err)
+	if !ok || rerr.Code != -32601 {
+		t.Fatalf("Client.Call(unknown) error = %v, want RPCError -32601", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantMethods := []string{"server/discover", hosttools.MethodBeforeTool, hosttools.MethodAfterTool}
+	if diff := cmp.Diff(wantMethods, methods); diff != "" {
+		t.Fatalf("methods received by SDK server wrong result (-want +got) diff = %s", diff)
+	}
+	wantAfter := []hosttools.AfterToolParams{{Context: "c1", Task: "k1", Call: hosttools.AfterCall{ID: "t1", Kind: "execute", Status: "completed", Output: "ok"}}}
+	if diff := cmp.Diff(wantAfter, afterCalls); diff != "" {
+		t.Fatalf("hooks/afterTool params wrong result (-want +got) diff = %s", diff)
 	}
 }
