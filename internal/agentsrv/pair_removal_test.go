@@ -97,7 +97,7 @@ func processRuns(pid int) bool {
 	if err != nil {
 		return false
 	}
-	return p.Signal(syscall.Signal(0)) == nil
+	return !errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone)
 }
 
 func harnessSocketDirs(t *testing.T, ts *testServer) []string {
