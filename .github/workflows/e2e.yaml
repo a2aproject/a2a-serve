@@ -26,6 +26,8 @@ on:
       - 'README.md'
       - 'CONTRIBUTING.md'
 
+  merge_group:
+
   workflow_dispatch:
 
 concurrency:
