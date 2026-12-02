@@ -174,7 +174,7 @@ func TestScheduleChatVocabulary(t *testing.T) {
 	if len(all) != 1 || all[0].Name != "brief" || all[0].Thread != "same" {
 		t.Fatalf("a2a-serve schedule list -o jsonl = %+v, want brief in the same thread", all)
 	}
-	coder.mustFail("owner has no chat on telegram", "schedule", "add", "x", "--cron", "@daily", "--prompt", "p", "--chat", "telegram:owner")
+	coder.mustFail("--chat telegram needs the telegram messenger", "schedule", "add", "x", "--cron", "@daily", "--prompt", "p", "--chat", "telegram:owner")
 	coder.mustFail("unknown flag: --deliver", "schedule", "add", "x", "--cron", "@daily", "--prompt", "p", "--deliver", "telegram")
 	coder.mustFail("--owner-chat discord needs the discord messenger", "config", "set", "--owner-chat", "discord")
 }

@@ -199,3 +199,39 @@ func TestResolveUserUnknownHints(t *testing.T) {
 		})
 	}
 }
+
+func TestAddScheduleChatNeedsTheMessenger(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		has     bool
+		chat    string
+		wantErr string
+	}{
+		{name: "missing messenger", chat: "telegram:local", wantErr: "--chat telegram needs the telegram messenger: add it first, see `a2a-serve messenger add telegram --help`"},
+		{name: "messenger present", has: true, chat: "telegram:local"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			ctx := context.Background()
+			if err := s.PutLink(ctx, store.Link{Messenger: "telegram", Identity: "telegram:1", Pairing: auth.LocalPairing, Conv: "dm1"}, ""); err != nil {
+				t.Fatalf("PutLink() error = %v", err)
+			}
+			m := Service{Store: s, HasMessenger: func(string) bool { return tc.has }}
+
+			_, err := m.Add(ctx, schedule.Request{Name: "brief", Cron: "@daily", Prompt: "brief me", As: auth.LocalPairing, Chat: tc.chat}, auth.Owner(), "")
+
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Add() error = %v, want nil", err)
+				}
+				return
+			}
+			if got := agenterr.Text(err); got != tc.wantErr || !agenterr.IsRequest(err) {
+				t.Fatalf("Add() error = %q, want a request error %q", got, tc.wantErr)
+			}
+		})
+	}
+}

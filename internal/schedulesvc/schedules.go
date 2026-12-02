@@ -43,6 +43,9 @@ type Service struct {
 	Limits Limits
 	// Removed is called with the name of a removed schedule. Optional.
 	Removed func(name string)
+	// HasMessenger reports whether the agent has the messenger kind. Add
+	// refuses --chat on a messenger it doesn't have. Nil skips that check.
+	HasMessenger func(kind string) bool
 }
 
 // Limits bound the schedules of a user.
@@ -124,6 +127,9 @@ func (m Service) Add(ctx context.Context, req schedule.Request, by auth.Principa
 	}
 	if req.Chat != "" {
 		ch, who, _ := strings.Cut(req.Chat, ":")
+		if err := m.checkMessenger(ch); err != nil {
+			return store.Schedule{}, err
+		}
 		s.DeliverMessenger, s.DeliverUser = ch, s.UserID
 		if who != "" {
 			if s.DeliverUser, err = ResolveUser(ctx, m.Store, who); err != nil {
@@ -220,4 +226,13 @@ func unknownUser(who string) error {
 		return err
 	}
 	return agenterr.WithHint(err, agenterr.HintPairInvite, name)
+}
+
+// checkMessenger refuses --chat on a messenger the agent doesn't have, so
+// that the hint names a command that works.
+func (m Service) checkMessenger(kind string) error {
+	if m.HasMessenger == nil || m.HasMessenger(kind) {
+		return nil
+	}
+	return agenterr.Invalidf("--chat %s needs the %s messenger: add it first, see `a2a-serve messenger add %s --help`", kind, kind, kind)
 }
