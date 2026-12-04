@@ -177,7 +177,7 @@ func hostPort(host string) string {
 // a body over the limit as an error of p. The bodies of guests are charged
 // to bodies, the budget of the listener.
 func (s *Server) a2aRoute(kind string, p a2aProtocol, bodies *guestBodies, h http.Handler) http.Handler {
-	limit := jsonhttp.Limit{Max: jsonhttp.MaxBody, Idle: jsonhttp.ReadIdleTimeout, TooLarge: p.tooLarge}
+	limit := jsonhttp.Limit{Max: jsonhttp.MaxBody, Idle: s.timings.BodyIdleTimeout, TooLarge: p.tooLarge}
 	return jsonhttp.RequireJSON(limit.Handler(s.authenticate(kind, bodies.handler(p, p.readBody(h)))))
 }
 

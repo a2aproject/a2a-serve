@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -236,4 +238,51 @@ func TestLookupsOfUnknownKeysFail(t *testing.T) {
 	if _, ok := r.StartedWith("user:gone"); ok {
 		t.Fatalf("Runner.StartedWith() of a key no pool knows = true, want false")
 	}
+}
+
+// meetingCloser is a process whose Close returns once all the processes of
+// its meeting are closing, or fails after a minute.
+type meetingCloser struct{ m *meeting }
+
+type meeting struct {
+	wg  sync.WaitGroup
+	all chan struct{}
+}
+
+func newMeeting(n int) *meeting {
+	m := &meeting{all: make(chan struct{})}
+	m.wg.Add(n)
+	go func() {
+		m.wg.Wait()
+		close(m.all)
+	}()
+	return m
+}
+
+func (c meetingCloser) Close() error {
+	c.m.wg.Done()
+	select {
+	case <-c.m.all:
+		return nil
+	case <-time.After(time.Minute):
+		return errors.New("closed while the other processes waited")
+	}
+}
+
+func TestProcsStopClosesTheProcessesTogether(t *testing.T) {
+	t.Parallel()
+	u := &procs{max: testMax}
+	m := newMeeting(testMax)
+	var keys []string
+	for i := range testMax {
+		u.started(u.get(userKey(i)), meetingCloser{m: m}, nil)
+		keys = append(keys, userKey(i))
+	}
+
+	release, err := u.stop(keys...)
+
+	if err != nil {
+		t.Fatalf("procs.stop() error = %v", err)
+	}
+	release()
 }

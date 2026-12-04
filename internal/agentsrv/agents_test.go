@@ -417,30 +417,26 @@ func TestStopDoesNotWaitForRemoteResult(t *testing.T) {
 		answered <- reply{res, err}
 	}()
 	coderClient := coder.client(coder.pair("me", auth.RoleOwner))
-	deadline := time.Now().Add(20 * time.Second)
 	for working := false; !working; time.Sleep(20 * time.Millisecond) {
+		select {
+		case got := <-answered:
+			t.Fatalf("SendMessage() of the approval = %v, %v before coder continued the task, want it to wait for coder", got.res, got.err)
+		default:
+		}
 		res, err := coderClient.ListTasks(context.Background(), &a2a.ListTasksRequest{})
 		if err != nil {
 			t.Fatalf("ListTasks() error = %v", err)
 		}
 		working = slices.ContainsFunc(res.Tasks, func(task *a2a.Task) bool { return task.Status.State == a2a.TaskStateWorking })
-		if !working && time.Now().After(deadline) {
-			t.Fatalf("coder has no working task, want the one that continues after the approval")
-		}
 	}
 
-	start := time.Now()
 	assistant.stop()
 
-	if took := time.Since(start); took > closeTimeout/2 {
-		t.Fatalf("Stop() took %s with a task waiting for a remote result, want less than %s", took, closeTimeout/2)
-	}
-	var got reply
-	select {
-	case got = <-answered:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("SendMessage() of the approval returned nothing after the server stopped")
-	}
+	// The stopped server ended the request of the approval. A stop that
+	// waited for the remote result would end the wait only when the close
+	// timeout cuts the request, which fails it with an error; the stop
+	// itself fails the task with the stopped message.
+	got := <-answered
 	if got.err != nil {
 		t.Fatalf("SendMessage() of the approval error = %v", got.err)
 	}

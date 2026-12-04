@@ -43,6 +43,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/googleauth"
 	"github.com/a2aproject/a2a-serve/internal/httpserver"
 	"github.com/a2aproject/a2a-serve/internal/jsonhttp"
+	"github.com/a2aproject/a2a-serve/internal/messenger/messengertest"
 	"github.com/a2aproject/a2a-serve/internal/network"
 )
 
@@ -506,6 +507,18 @@ func startRequest(t *testing.T, u, method, path string, header http.Header) *htt
 	return resp
 }
 
+// holdPost starts an A2A request with header on a new connection to u whose
+// body never comes, and returns once the server waits for it.
+func holdPost(t *testing.T, u string, header http.Header) {
+	t.Helper()
+	header = header.Clone()
+	maps.Copy(header, http.Header{"Content-Type": {"application/json"}, "Content-Length": {"100"}, "Expect": {"100-continue"}})
+	resp := startRequest(t, u, http.MethodPost, "/", header)
+	if resp.StatusCode != http.StatusContinue {
+		t.Fatalf("POST / waiting for its body status = %d, want %d", resp.StatusCode, http.StatusContinue)
+	}
+}
+
 // holdPair starts a pairing request on a new connection to u whose body
 // never comes, and returns once the server waits for it.
 func holdPair(t *testing.T, u string) {
@@ -606,36 +619,55 @@ func TestStalledDownloadsLeavePairingRoom(t *testing.T) {
 
 func TestDownloadsOverTheClientLimitWait(t *testing.T) {
 	t.Parallel()
-	const wait = 200 * time.Millisecond
-	ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = wait }})
+	t.Run("refused after the wait", func(t *testing.T) {
+		t.Parallel()
+		const wait = 200 * time.Millisecond
+		ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = wait }})
+		holdDownloads(t, ts.localURL())
+
+		start := time.Now()
+		resp := responseHead(t, sendRequest(t, ts.localURL(), "/download/a2a-serve"))
+		answered := time.Since(start)
+
+		if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+			t.Fatalf("GET /download/a2a-serve over the client's limit = %d with Retry-After %q, want %d with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), http.StatusServiceUnavailable)
+		}
+		if answered < wait {
+			t.Fatalf("GET /download/a2a-serve over the client's limit answered after %v, want it to wait %v", answered, wait)
+		}
+	})
+	t.Run("served once a download ends", func(t *testing.T) {
+		t.Parallel()
+		// The server sees a download end only once a write to its closed
+		// connection fails, which a loaded host may delay for long.
+		ts := startServer(t, serverOpts{timings: func(tm *Timings) { tm.DownloadWait = time.Hour }})
+		held := holdDownloads(t, ts.localURL())
+
+		waiting := sendRequest(t, ts.localURL(), "/download/a2a-serve")
+		if err := held[0].Close(); err != nil {
+			t.Fatal(err)
+		}
+		served := responseHead(t, waiting)
+
+		if served.StatusCode != http.StatusOK {
+			t.Fatalf("GET /download/a2a-serve once a download of the client ended status = %d, want %d", served.StatusCode, http.StatusOK)
+		}
+	})
+}
+
+// holdDownloads starts as many downloads as one client may make from u, and
+// returns their connections, which read nothing past the head.
+func holdDownloads(t *testing.T, u string) []net.Conn {
+	t.Helper()
 	var held []net.Conn
 	for range maxDownloadsPerClient {
-		conn := sendRequest(t, ts.localURL(), "/download/a2a-serve")
+		conn := sendRequest(t, u, "/download/a2a-serve")
 		if resp := responseHead(t, conn); resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET /download/a2a-serve status = %d, want %d", resp.StatusCode, http.StatusOK)
 		}
 		held = append(held, conn)
 	}
-
-	start := time.Now()
-	refused := sendRequest(t, ts.localURL(), "/download/a2a-serve")
-	resp := responseHead(t, refused)
-	answered := time.Since(start)
-	waiting := sendRequest(t, ts.localURL(), "/download/a2a-serve")
-	if err := held[0].Close(); err != nil {
-		t.Fatal(err)
-	}
-	served := responseHead(t, waiting)
-
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Fatalf("GET /download/a2a-serve over the client's limit = %d with Retry-After %q, want %d with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), http.StatusServiceUnavailable)
-	}
-	if answered < wait {
-		t.Fatalf("GET /download/a2a-serve over the client's limit answered after %v, want it to wait %v", answered, wait)
-	}
-	if served.StatusCode != http.StatusOK {
-		t.Fatalf("GET /download/a2a-serve once a download of the client ended status = %d, want %d", served.StatusCode, http.StatusOK)
-	}
+	return held
 }
 
 // responseHead reads the head of the response on conn.
@@ -653,7 +685,9 @@ func responseHead(t *testing.T, conn net.Conn) *http.Response {
 
 func TestMembersAndGuestsLeaveRequestsToTheOwner(t *testing.T) {
 	t.Parallel()
-	ts := startPublicServer(t, nil)
+	ts := startServer(t, serverOpts{public: publicNet(), messenger: messengertest.NewMessenger("fake"), timings: func(tm *Timings) { tm.BodyIdleTimeout = time.Hour }, configure: func(c *agentdir.Config) {
+		c.Policy.PublicAllowIncoming = agentdir.AccessAnyone
+	}})
 	jsonType := http.Header{"Content-Type": {"application/json"}}
 	bearer := func(name, role string) http.Header {
 		return http.Header{"Authorization": {"Bearer " + ts.pair(name, role)}}
@@ -680,15 +714,11 @@ func TestMembersAndGuestsLeaveRequestsToTheOwner(t *testing.T) {
 			t.Parallel()
 			for _, caller := range tc.callers {
 				for range tc.each {
-					stallPost(t, tc.url, "/", caller)
+					holdPost(t, tc.url, caller)
 				}
 			}
-			// Until all stalled requests reach the server, more may get in too.
-			var refused *http.Response
-			var body string
-			for deadline := time.Now().Add(time.Minute); refused == nil && time.Now().Before(deadline); {
-				refused, body = stalledResponse(t, stallPost(t, tc.url, "/", tc.over), time.Second)
-			}
+
+			refused, body := stalledResponse(t, stallPost(t, tc.url, "/", tc.over), time.Minute)
 
 			if refused == nil || refused.StatusCode != http.StatusServiceUnavailable {
 				t.Fatalf("POST / over the stalled requests of %s = %v, want status %d", tc.name, refused, http.StatusServiceUnavailable)

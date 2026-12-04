@@ -404,21 +404,28 @@ func (u *procs) stop(keys ...string) (release func(), err error) {
 			a.startMu.Unlock()
 		}
 	}
-	var errs []error
 	for _, key := range keys {
 		a := u.get(key)
 		a.startMu.Lock()
 		held = append(held, a)
+	}
+	// Each process can take seconds to exit, so they stop together.
+	errs := make([]error, len(held))
+	var wg sync.WaitGroup
+	for i, a := range held {
 		u.mu.Lock()
 		proc := a.proc
 		u.mu.Unlock()
 		if proc == nil {
 			continue
 		}
-		if err := proc.Close(); err != nil {
-			errs = append(errs, fmt.Errorf("stopping the agent process %s: %w", key, err))
-		}
+		wg.Go(func() {
+			if err := proc.Close(); err != nil {
+				errs[i] = fmt.Errorf("stopping the agent process %s: %w", keys[i], err)
+			}
+		})
 	}
+	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		release()
 		return nil, err
