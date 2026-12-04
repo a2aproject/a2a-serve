@@ -26,6 +26,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/egressrules"
+	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
 	"github.com/a2aproject/a2a-serve/internal/sidecar/refhost"
 )
 
@@ -147,6 +148,73 @@ func TestParseModelKey(t *testing.T) {
 			}
 			if provider != tc.wantProvider || key != tc.wantKey {
 				t.Fatalf("refhost.ParseModelKey(%q) = %q, %q, want %q, %q", tc.arg, provider, key, tc.wantProvider, tc.wantKey)
+			}
+		})
+	}
+}
+
+func TestToolsStateless2026Validation(t *testing.T) {
+	t.Parallel()
+	meta := `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}`
+	tests := []struct {
+		name       string
+		legacyOnly bool
+		method     string
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "server/discover succeeds statelessly",
+			method:     "server/discover",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + meta + `}}`,
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "missing Mcp-Method rejected",
+			method:     "",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + meta + `}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "missing SEP-2575 _meta rejected",
+			method:     "server/discover",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "unknown method returns 404",
+			method:     "unknown/method",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"unknown/method","params":{` + meta + `}}`,
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "legacy-only refuses stateless discover without session",
+			legacyOnly: true,
+			method:     "server/discover",
+			body:       `{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{` + meta + `}}`,
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := refhost.NewTools(refhost.ToolsConfig{
+				Hooks:      hosttools.HookSupport{BeforeTool: true, AfterTool: true},
+				LegacyOnly: tc.legacyOnly,
+			})
+			req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Mcp-Protocol-Version", hosttools.ProtocolVersion)
+			if tc.method != "" {
+				req.Header.Set("Mcp-Method", tc.method)
+			}
+			rec := httptest.NewRecorder()
+
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("Tools.ServeHTTP() status = %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body)
 			}
 		})
 	}
