@@ -20,7 +20,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -89,7 +88,7 @@ on the old host before taking over.
 			// Installed after the key prompt, which Ctrl-C still interrupts.
 			// A closed SSH session sends SIGHUP, which would otherwise leave
 			// the plaintext secrets of a partial restore behind.
-			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			ctx, stop := signal.NotifyContext(ctx, restoreSignals...)
 			defer stop()
 			dest, err := backup.Open(args[0], nil)
 			if err != nil {

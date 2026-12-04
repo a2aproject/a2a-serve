@@ -21,7 +21,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -53,7 +52,11 @@ func TestLocalAgentProcessesDontOutliveAgent(t *testing.T) {
 		t.Fatalf("parsing the PID of the orphan %q: %v", data, err)
 	}
 	t.Cleanup(func() {
-		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		p, err := os.FindProcess(pid)
+		if err != nil {
+			return
+		}
+		if err := p.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
 			t.Errorf("killing the orphan: %v", err)
 		}
 	})

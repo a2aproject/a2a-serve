@@ -22,7 +22,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -210,7 +209,7 @@ esac
 		}
 	}
 
-	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+	if err := cmd.Process.Signal(hangupSignal); err != nil {
 		t.Fatalf("hanging up the restore: %v", err)
 	}
 	waited := make(chan error, 1)
