@@ -2,7 +2,6 @@ package adksidecar
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -275,7 +274,11 @@ func NewBackend(cfg BackendConfig) (*A2AServeBackend, error) {
 		func(r *http.Request) *mcp.Server {
 			return b.mcpServerFor(r.PathValue("name"))
 		},
-		&mcp.StreamableHTTPOptions{JSONResponse: true},
+		&mcp.StreamableHTTPOptions{
+			Stateless:           true,
+			JSONResponse:        true,
+			MaxRequestBodyBytes: maxMCPBody,
+		},
 	)
 	b.handler = b.buildHandler()
 	return b, nil
@@ -345,6 +348,20 @@ func (b *A2AServeBackend) newAgentMCPLocked(agentName string) (*agentMCP, error)
 			},
 		},
 	)
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if strings.HasPrefix(method, "hooks/") {
+				var origin string
+				if extra := req.GetExtra(); extra != nil && extra.Header != nil {
+					origin = extra.Header.Get(HeaderOrigin)
+				}
+				if origin != OriginSidecar {
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidRequest, Message: "hooks are restricted to a2a-serve-sidecar"}
+				}
+			}
+			return next(ctx, method, req)
+		}
+	})
 	if err := mcp.AddReceivingCustomMethod(srv, MethodBeforeTool, func(ctx context.Context, ss *mcp.ServerSession, params *BeforeToolParams) (*BeforeToolResult, error) {
 		return b.handleBeforeTool(ctx, ss, agentName, params)
 	}); err != nil {
@@ -711,7 +728,7 @@ func (b *A2AServeBackend) stopSidecar(m *managedSidecar) {
 
 func (b *A2AServeBackend) buildHandler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/a/{name}/mcp", b.serveMCP)
+	mux.Handle("/a/{name}/mcp", b.mcpHandler)
 	mux.HandleFunc("/a/{name}/model", b.serveModel)
 	mux.Handle("/workspace/", http.StripPrefix("/workspace", b.workspace.Handler()))
 
@@ -724,87 +741,6 @@ func (b *A2AServeBackend) buildHandler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-}
-
-func (b *A2AServeBackend) serveMCP(w http.ResponseWriter, r *http.Request) {
-	if b.mcpServerFor(r.PathValue("name")) == nil {
-		http.Error(w, "unknown agent", http.StatusNotFound)
-		return
-	}
-	if r.Method != http.MethodPost {
-		b.mcpHandler.ServeHTTP(w, r)
-		return
-	}
-
-	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxMCPBody))
-	if err != nil {
-		http.Error(w, "MCP request body too large or unreadable", http.StatusRequestEntityTooLarge)
-		return
-	}
-
-	var envelope map[string]json.RawMessage
-	var method string
-	if json.Unmarshal(rawBody, &envelope) == nil && envelope != nil {
-		if rawMethod, ok := envelope["method"]; ok {
-			if err := json.Unmarshal(rawMethod, &method); err != nil {
-				method = ""
-			}
-		}
-	}
-
-	if strings.HasPrefix(method, "hooks/") && r.Header.Get(HeaderOrigin) != OriginSidecar {
-		http.Error(w, "hooks are restricted to a2a-serve-sidecar", http.StatusForbidden)
-		return
-	}
-
-	// go-sdk v1.8's AddReceivingCustomMethod requires a JSON-RPC id, while
-	// hooks/afterTool is sent as a notification without an id. Inject a synthetic
-	// id so the request flows through session validation and the registered
-	// custom method handler, then translate a 200 OK back to 202 Accepted.
-	_, hasID := envelope["id"]
-	if method == MethodAfterTool && !hasID && envelope != nil {
-		envelope["id"] = json.RawMessage(`"__after_tool_notification__"`)
-		rewritten, err := json.Marshal(envelope)
-		if err != nil {
-			http.Error(w, "re-encoding hooks/afterTool notification", http.StatusInternalServerError)
-			return
-		}
-		r.Body = io.NopCloser(bytes.NewReader(rewritten))
-		r.ContentLength = int64(len(rewritten))
-		rec := newStatusBuffer()
-		b.mcpHandler.ServeHTTP(rec, r)
-		if rec.status == http.StatusOK {
-			w.WriteHeader(http.StatusAccepted)
-			return
-		}
-		rec.writeTo(w)
-		return
-	}
-
-	r.Body = io.NopCloser(bytes.NewReader(rawBody))
-	r.ContentLength = int64(len(rawBody))
-	if hasID && method != "" {
-		rec := newStatusBuffer()
-		b.mcpHandler.ServeHTTP(rec, r)
-		if rec.status == http.StatusBadRequest && strings.Contains(rec.body.String(), "JSON RPC not handled") {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      envelope["id"],
-				"error": map[string]any{
-					"code":    jsonrpc.CodeMethodNotFound,
-					"message": strings.TrimSpace(rec.body.String()),
-				},
-			}); err != nil {
-				slog.Debug("writing JSON-RPC method not found error", "error", err)
-			}
-			return
-		}
-		rec.writeTo(w)
-		return
-	}
-	b.mcpHandler.ServeHTTP(w, r)
 }
 
 func (b *A2AServeBackend) callADKTool(_ context.Context, req *mcp.CallToolRequest, agentName, toolName string, args map[string]any) (*mcp.CallToolResult, any, error) {
@@ -1603,33 +1539,6 @@ func mergeTextParts(parts []*genai.Part) []*genai.Part {
 
 func isPlainTextPart(p *genai.Part) bool {
 	return p.FunctionCall == nil && p.FunctionResponse == nil && p.InlineData == nil && p.FileData == nil && p.ExecutableCode == nil && p.CodeExecutionResult == nil
-}
-
-type statusBuffer struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-}
-
-func newStatusBuffer() *statusBuffer {
-	return &statusBuffer{
-		header: make(http.Header),
-		status: http.StatusOK,
-	}
-}
-
-func (s *statusBuffer) Header() http.Header         { return s.header }
-func (s *statusBuffer) WriteHeader(code int)        { s.status = code }
-func (s *statusBuffer) Write(p []byte) (int, error) { return s.body.Write(p) }
-
-func (s *statusBuffer) writeTo(w http.ResponseWriter) {
-	for k, vals := range s.header {
-		w.Header()[k] = slices.Clone(vals)
-	}
-	w.WriteHeader(s.status)
-	if _, err := w.Write(s.body.Bytes()); err != nil {
-		slog.Debug("forwarding buffered MCP response", "error", err)
-	}
 }
 
 func randomToken() (string, error) {

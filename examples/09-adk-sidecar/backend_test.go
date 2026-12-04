@@ -262,47 +262,39 @@ func TestMCPToolsAndHooks(t *testing.T) {
 	toolsURL := backend.ToolsURL("coder")
 	status, hdrs, body := postJSON(t, toolsURL, baseHeaders(map[string]string{
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
+		"Mcp-Protocol-Version":  "2026-07-28",
+		"Mcp-Method":            "server/discover",
 	}), map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
-		"method":  "initialize",
+		"method":  "server/discover",
 		"params": map[string]any{
-			"protocolVersion": "2025-06-18",
-			"capabilities":    map[string]any{},
-			"clientInfo":      map[string]any{"name": "test", "version": "1.0"},
+			"_meta": map[string]any{
+				"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+				"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+				"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "test", "version": "1.0"},
+			},
 		},
 	})
 	if status != http.StatusOK {
-		t.Fatalf("initialize status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
+		t.Fatalf("server/discover status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 	}
-	sid := hdrs.Get("Mcp-Session-Id")
-	if sid == "" {
-		t.Fatalf("initialize missing Mcp-Session-Id header")
+	if sid := hdrs.Get("Mcp-Session-Id"); sid != "" {
+		t.Fatalf("server/discover returned unexpected Mcp-Session-Id %q on stateless endpoint", sid)
 	}
-	initJSON := decodeJSONMap(t, body)
-	caps := initJSON["result"].(map[string]any)["capabilities"].(map[string]any)
+	discoverJSON := decodeJSONMap(t, body)
+	caps := discoverJSON["result"].(map[string]any)["capabilities"].(map[string]any)
 	exp := caps["experimental"].(map[string]any)
 	gotHooks := exp[adksidecar.HooksCapability]
 	wantHooks := map[string]any{"beforeTool": true, "afterTool": true}
 	if diff := cmp.Diff(wantHooks, gotHooks); diff != "" {
-		t.Fatalf("initialize experimental hooks wrong result (-want +got) diff = %s", diff)
+		t.Fatalf("server/discover experimental hooks wrong result (-want +got) diff = %s", diff)
 	}
 
 	sessionHeaders := func(extra map[string]string) map[string]string {
 		h := baseHeaders(extra)
-		h["Mcp-Session-Id"] = sid
 		h["Mcp-Protocol-Version"] = "2025-06-18"
 		return h
-	}
-
-	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
-		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
-	}), map[string]any{
-		"jsonrpc": "2.0",
-		"method":  "notifications/initialized",
-	})
-	if status != http.StatusAccepted {
-		t.Fatalf("notifications/initialized status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
 	}
 
 	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
@@ -379,7 +371,7 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		t.Fatalf("get_deployment_policy require_canary = %v, want true", reqCanary)
 	}
 
-	status, _, _ = postJSON(t, toolsURL, sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, sessionHeaders(map[string]string{
 		adksidecar.HeaderOrigin: "sandbox",
 	}), map[string]any{
 		"jsonrpc": "2.0",
@@ -387,8 +379,8 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		"method":  "hooks/beforeTool",
 		"params":  map[string]any{"context": "c", "task": "t", "call": map[string]any{"id": "1", "kind": "execute", "command": "ls"}},
 	})
-	if status != http.StatusForbidden {
-		t.Fatalf("spoofed hooks/beforeTool status = %d, want %d", status, http.StatusForbidden)
+	if errObj, _ := decodeJSONMap(t, body)["error"].(map[string]any); errObj == nil {
+		t.Fatalf("spoofed hooks/beforeTool status = %d body = %s, want JSON-RPC error", status, string(body))
 	}
 
 	beforeCases := []struct {
@@ -438,31 +430,54 @@ func TestMCPToolsAndHooks(t *testing.T) {
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	}), map[string]any{
 		"jsonrpc": "2.0",
+		"id":      7,
 		"method":  "hooks/afterTool",
 		"params":  map[string]any{"context": "ctx-1", "task": "task-1", "call": map[string]any{"id": "1", "status": "completed"}},
 	})
-	if status != http.StatusAccepted {
-		t.Fatalf("hooks/afterTool notification status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
+	if status != http.StatusOK {
+		t.Fatalf("hooks/afterTool status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 	}
 
-	badSessionHeaders := sessionHeaders(map[string]string{
+	status, _, body = postJSON(t, toolsURL, baseHeaders(map[string]string{
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
-	})
-	badSessionHeaders["Mcp-Session-Id"] = "nonexistent-session"
-	status, _, _ = postJSON(t, toolsURL, badSessionHeaders, map[string]any{
+		"Mcp-Protocol-Version":  "2026-07-28",
+		"Mcp-Method":            "hooks/afterTool",
+	}), map[string]any{
 		"jsonrpc": "2.0",
+		"id":      8,
 		"method":  "hooks/afterTool",
-		"params":  map[string]any{"context": "ctx-1", "task": "task-1", "call": map[string]any{"id": "1", "status": "completed"}},
+		"params": map[string]any{
+			"_meta": map[string]any{
+				"io.modelcontextprotocol/protocolVersion":    "2026-07-28",
+				"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+			},
+			"context": "ctx-1",
+			"task":    "task-1",
+			"call":    map[string]any{"id": "1", "status": "completed"},
+		},
 	})
-	if status != http.StatusNotFound {
-		t.Fatalf("hooks/afterTool unknown session status = %d, want %d", status, http.StatusNotFound)
+	if status != http.StatusOK {
+		t.Fatalf("hooks/afterTool 2026-07-28 status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 	}
 
-	if got := len(backend.HookEvents()); got != 5 {
-		t.Fatalf("len(Backend.HookEvents()) = %d, want 5", got)
+	status, _, body = postJSON(t, toolsURL, baseHeaders(map[string]string{
+		adksidecar.HeaderOrigin: "sandbox",
+		"Mcp-Protocol-Version":  "2025-03-26",
+	}), []map[string]any{{
+		"jsonrpc": "2.0",
+		"id":      99,
+		"method":  "hooks/beforeTool",
+		"params":  map[string]any{"context": "ctx-1", "task": "task-1", "call": map[string]any{"id": "batch-forged", "mcp": "host.deploy_service"}},
+	}})
+	if status == http.StatusOK && !strings.Contains(string(body), `"error"`) {
+		t.Fatalf("batched hooks/beforeTool from sandbox status = %d body = %s, want error", status, string(body))
 	}
-	if got := len(guardrail.ToolResults()); got != 2 {
-		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want 2", got)
+
+	if got := len(backend.HookEvents()); got != 6 {
+		t.Fatalf("len(Backend.HookEvents()) = %d, want 6", got)
+	}
+	if got := len(guardrail.ToolResults()); got != 3 {
+		t.Fatalf("len(GuardrailPlugin.ToolResults()) = %d, want 3", got)
 	}
 	if got := guardrail.ToolResults()[0].Tool; got != "get_deployment_policy" {
 		t.Fatalf("GuardrailPlugin.ToolResults()[0].Tool = %q, want %q", got, "get_deployment_policy")
@@ -526,7 +541,7 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 			}
 			return h
 		}
-		status, hdrs, body := postJSON(t, u, base(map[string]string{
+		status, _, body := postJSON(t, u, base(map[string]string{
 			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 		}), map[string]any{
 			"jsonrpc": "2.0",
@@ -541,13 +556,8 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("POST %s initialize status = %d, want %d (body=%s)", u, status, http.StatusOK, string(body))
 		}
-		sid := hdrs.Get("Mcp-Session-Id")
-		if sid == "" {
-			t.Fatalf("POST %s initialize missing Mcp-Session-Id", u)
-		}
 		sessionHdrs := func(extra map[string]string) map[string]string {
 			h := base(extra)
-			h["Mcp-Session-Id"] = sid
 			h["Mcp-Protocol-Version"] = "2025-06-18"
 			return h
 		}
@@ -568,8 +578,8 @@ func TestPerAgentMCPToolIsolation(t *testing.T) {
 		"Content-Type":         "application/json",
 		adksidecar.HeaderToken: backend.HostToken(),
 	}, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{}})
-	if status != http.StatusNotFound {
-		t.Fatalf("POST /a/unknown/mcp status = %d, want %d", status, http.StatusNotFound)
+	if status != http.StatusBadRequest {
+		t.Fatalf("POST /a/unknown/mcp status = %d, want %d", status, http.StatusBadRequest)
 	}
 
 	coderURL, coderHdrs := initMCP("coder")
@@ -767,7 +777,7 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 		adksidecar.HeaderToken:  backend.HostToken(),
 		adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 	}
-	status, hdrs, body := postJSON(t, toolsURL, baseHdrs, map[string]any{
+	status, _, body := postJSON(t, toolsURL, baseHdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "initialize",
@@ -786,7 +796,6 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 			"Content-Type":          "application/json",
 			adksidecar.HeaderToken:  backend.HostToken(),
 			adksidecar.HeaderOrigin: origin,
-			"Mcp-Session-Id":        hdrs.Get("Mcp-Session-Id"),
 			"Mcp-Protocol-Version":  "2025-06-18",
 		}
 		if ctxID != "" {
@@ -862,6 +871,7 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 
 	status, _, body = postJSON(t, toolsURL, sessionHdrs(adksidecar.OriginSidecar, ""), map[string]any{
 		"jsonrpc": "2.0",
+		"id":      40,
 		"method":  "hooks/afterTool",
 		"params": map[string]any{
 			"context": "ctx-cb",
@@ -869,8 +879,8 @@ func TestHostToolCallbacksAndNoTitleMatching(t *testing.T) {
 			"call":    map[string]any{"id": "m-1", "kind": "other", "title": "host_echo", "mcp": "host.echo", "status": "completed"},
 		},
 	})
-	if status != http.StatusAccepted {
-		t.Fatalf("hooks/afterTool host.echo status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
+	if status != http.StatusOK {
+		t.Fatalf("hooks/afterTool host.echo status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 	}
 
 	// Short-circuit in BeforeToolCallback skips tool execution and returns callback result.
@@ -940,7 +950,7 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 			adksidecar.HeaderToken:  token,
 			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 		}
-		status, hdrs, body := postJSON(t, toolsURL, base, map[string]any{
+		status, _, body := postJSON(t, toolsURL, base, map[string]any{
 			"jsonrpc": "2.0",
 			"id":      1,
 			"method":  "initialize",
@@ -953,13 +963,11 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("initialize status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 		}
-		sid := hdrs.Get("Mcp-Session-Id")
 		sessionHdrs := func(extra map[string]string) map[string]string {
 			h := map[string]string{
 				"Accept":               "application/json, text/event-stream",
 				"Content-Type":         "application/json",
 				adksidecar.HeaderToken: token,
-				"Mcp-Session-Id":       sid,
 				"Mcp-Protocol-Version": "2025-06-18",
 			}
 			for k, v := range extra {
@@ -1169,6 +1177,7 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 			adksidecar.HeaderOrigin: adksidecar.OriginSidecar,
 		}), map[string]any{
 			"jsonrpc": "2.0",
+			"id":      32,
 			"method":  "hooks/afterTool",
 			"params": map[string]any{
 				"context": "ctx-1",
@@ -1176,8 +1185,8 @@ func TestSandboxedToolsCallApprovalGating(t *testing.T) {
 				"call":    map[string]any{"id": "deploy-rejected-after", "kind": "other", "mcp": "host.deploy_service", "status": "failed"},
 			},
 		})
-		if status != http.StatusAccepted {
-			t.Fatalf("hooks/afterTool rejected-after status = %d, want %d (body=%s)", status, http.StatusAccepted, string(body))
+		if status != http.StatusOK {
+			t.Fatalf("hooks/afterTool rejected-after status = %d, want %d (body=%s)", status, http.StatusOK, string(body))
 		}
 		status, _, body = postJSON(t, coderURL, coderHdrs(map[string]string{
 			adksidecar.HeaderOrigin:   "sandbox",

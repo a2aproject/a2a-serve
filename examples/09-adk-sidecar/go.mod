@@ -9,7 +9,7 @@ require (
 	github.com/a2aproject/a2a-serve v0.0.0
 	github.com/google/go-cmp v0.7.0
 	github.com/google/jsonschema-go v0.4.3
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.0
 	google.golang.org/adk/v2 v2.8.1-0.20261130164316-c605dab7a9f4
 	google.golang.org/genai v1.79.1
 )
