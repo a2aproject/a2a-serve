@@ -119,6 +119,7 @@ func TestDialReadsTheHooks(t *testing.T) {
 		{name: "after tool only", cfg: refhost.ToolsConfig{Hooks: hosttools.HookSupport{AfterTool: true}}, want: hosttools.HookSupport{AfterTool: true}},
 		{name: "none", cfg: refhost.ToolsConfig{}, want: hosttools.HookSupport{}},
 		{name: "event stream", cfg: refhost.ToolsConfig{Hooks: allHooks, Stream: true}, want: allHooks},
+		{name: "legacy 2025", cfg: refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true}, want: allHooks},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -128,8 +129,20 @@ func TestDialReadsTheHooks(t *testing.T) {
 			if diff := cmp.Diff(tc.want, c.Hooks()); diff != "" {
 				t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
 			}
-			if got := len(host.Records("notifications/initialized")); got != 1 {
-				t.Fatalf("host got %d notifications/initialized, want 1", got)
+			if tc.cfg.LegacyOnly {
+				if got := len(host.Records("notifications/initialized")); got != 1 {
+					t.Fatalf("host got %d notifications/initialized, want 1", got)
+				}
+				return
+			}
+			if got := len(host.Records("server/discover")); got != 1 {
+				t.Fatalf("host got %d server/discover, want 1", got)
+			}
+			if got := len(host.Records("initialize")); got != 0 {
+				t.Fatalf("host got %d initialize, want 0", got)
+			}
+			if got := len(host.Records("notifications/initialized")); got != 0 {
+				t.Fatalf("host got %d notifications/initialized, want 0", got)
 			}
 		})
 	}
@@ -214,10 +227,15 @@ func TestDecideSendsTheCall(t *testing.T) {
 		}
 		got = append(got, p)
 	}
+	wantMeta := map[string]any{
+		"io.modelcontextprotocol/protocolVersion":    hosttools.ProtocolVersion,
+		"io.modelcontextprotocol/clientCapabilities": map[string]any{},
+		"io.modelcontextprotocol/clientInfo":         map[string]any{"name": "a2a-serve-sidecar", "version": "test"},
+	}
 	want := []map[string]any{
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
-		{"context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
+		{"_meta": wantMeta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t1", "kind": "execute", "title": "go test", "command": "go test ./...", "mcp": nil, "input": map[string]any{"command": "go test ./..."}}},
+		{"_meta": wantMeta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t2", "kind": "other", "title": "host_echo", "command": nil, "mcp": "host.echo"}},
+		{"_meta": wantMeta, "context": "c1", "task": "k1", "call": map[string]any{"id": "t3", "kind": "edit", "title": "Edit big.txt", "command": nil, "mcp": nil}},
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("hooks/beforeTool params wrong result (-want +got) diff = %s", diff)
@@ -314,7 +332,7 @@ func TestErrorsLeaveOutTheQuery(t *testing.T) {
 
 func TestCallStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
 	h := hooks(t, serve(t, host), hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
 	got, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "t1", Kind: "execute", Command: "ls"})
@@ -527,32 +545,52 @@ func TestProxySendsTheContextAndTask(t *testing.T) {
 
 func TestClientSendsTheSidecarOrigin(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
-	var mu sync.Mutex
-	var origins []string
-	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		origins = append(origins, r.Method+" "+r.Header.Get(hosttools.HeaderOrigin))
-		mu.Unlock()
-		host.ServeHTTP(w, r)
-	}))
-	c, err := hosttools.Dial(t.Context(), ep, "test")
-	if err != nil {
-		t.Fatalf("hosttools.Dial() error = %v", err)
+	tests := []struct {
+		name       string
+		legacyOnly bool
+		want       []string
+	}{
+		{
+			name: "stateless 2026",
+			want: []string{"POST a2a-serve-sidecar"},
+		},
+		{
+			name:       "legacy 2025",
+			legacyOnly: true,
+			want:       []string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"},
+		},
 	}
-	if err := c.Close(t.Context()); err != nil {
-		t.Fatalf("Client.Close() error = %v", err)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"}, origins); diff != "" {
-		t.Fatalf("origins of the client's requests wrong result (-want +got) diff = %s", diff)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: tc.legacyOnly})
+			var mu sync.Mutex
+			var origins []string
+			ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				origins = append(origins, r.Method+" "+r.Header.Get(hosttools.HeaderOrigin))
+				mu.Unlock()
+				host.ServeHTTP(w, r)
+			}))
+			c, err := hosttools.Dial(t.Context(), ep, "test")
+			if err != nil {
+				t.Fatalf("hosttools.Dial() error = %v", err)
+			}
+			if err := c.Close(t.Context()); err != nil {
+				t.Fatalf("Client.Close() error = %v", err)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if diff := cmp.Diff(tc.want, origins); diff != "" {
+				t.Fatalf("origins of the client's requests wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }
 
 func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
 	h := hosttools.NewHooks(dial(t, serve(t, host)), hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
 	host.ForgetSessions()
 	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Status: "completed"})
@@ -568,7 +606,7 @@ func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 
 func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	t.Parallel()
-	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
+	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks, LegacyOnly: true})
 	ep := serve(t, host)
 	h := hooks(t, ep, hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
