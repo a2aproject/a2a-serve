@@ -94,6 +94,9 @@ A hook that fails denies the call: an error, an answer after the timeout, or a r
 
 The hook sees the calls that the agent asks permission for. `a2a-serve-sidecar` configures opencode to ask before every tool but those that only read the workspace, such as `read`, `grep` and `list`, and before every MCP tool. Claude Code asks before edits, web requests, MCP tools and the shell commands that its default mode asks about. Copilot asks before edits, web requests, MCP tools and the shell commands that aren't read-only, and names an MCP tool in its permission request by the tool's name alone, such as `echo`. Antigravity CLI asks before file writes, web requests, MCP tools, shell commands and reads outside the workspace.
 
+> [!NOTE]
+> TODO: Because Copilot omits the `host` server prefix in permission requests, `a2a-serve-sidecar` currently rejects Copilot's `tools/call` requests with `403` when `beforeTool` is enabled. Preserving the server prefix for Copilot is planned.
+
 ## hooks/afterTool
 
 `a2a-serve-sidecar` sends this request for each tool call that the agent reports as completed or failed:
