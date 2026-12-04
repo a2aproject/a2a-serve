@@ -173,7 +173,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	case DecisionAllow:
 		if call.MCP {
 			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
-				h.approvals.AllowOnce(call.ContextID, toolName, call.ID)
+				h.approvals.AllowOnce(call.ContextID, call.TaskID, toolName, call.ID)
 			}
 		}
 		return a2aserve.ToolDecision{Allow: true, Rule: MethodBeforeTool}, true, nil
@@ -182,7 +182,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	case DecisionAsk:
 		if call.MCP {
 			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
-				h.approvals.Ask(call.ContextID, toolName, call.ID)
+				h.approvals.Ask(call.ContextID, call.TaskID, toolName, call.ID)
 			}
 		}
 	}

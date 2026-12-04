@@ -105,7 +105,7 @@ func TestChangesArtifactStaysWithinItsLimits(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tree := fsys.Memory()
-			c := newChangesets(tree, limits, newMemory(defaultMemoryLimits, time.Now), slog.New(slog.DiscardHandler))
+			c := newChangesets(tree, limits, newMemory(defaultMemoryLimits, time.Now, nil), slog.New(slog.DiscardHandler))
 
 			art := c.artifact(context.Background(), tc.changes(t, tree))
 
@@ -129,7 +129,7 @@ func TestChangesArtifactStaysWithinItsLimits(t *testing.T) {
 func TestChangesGoOutBeforeTheFinalEventOfTheirTask(t *testing.T) {
 	t.Parallel()
 	tree := fsys.Memory()
-	store := newMemory(defaultMemoryLimits, time.Now)
+	store := newMemory(defaultMemoryLimits, time.Now, nil)
 	c := newChangesets(tree, defaultChangesLimits, store, slog.New(slog.DiscardHandler))
 	task := &a2asrv.ExecutorContext{TaskID: "task-1", ContextID: "ctx"}
 	inner := fakeExecutor(func(ctx context.Context, yield func(a2a.Event, error) bool) {
@@ -177,7 +177,7 @@ func TestChangesLeaveOutTheGitDirectory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tree := fsys.Memory()
-			store := newMemory(defaultMemoryLimits, time.Now)
+			store := newMemory(defaultMemoryLimits, time.Now, nil)
 			c := newChangesets(tree, defaultChangesLimits, store, slog.New(slog.DiscardHandler))
 			var changes []fsys.Info
 			for _, p := range tc.changes {
@@ -208,7 +208,7 @@ func TestChangesWithoutATurnAreLogged(t *testing.T) {
 	t.Parallel()
 	tree := fsys.Memory()
 	var logs bytes.Buffer
-	c := newChangesets(tree, defaultChangesLimits, newMemory(defaultMemoryLimits, time.Now), slog.New(slog.NewTextHandler(&logs, nil)))
+	c := newChangesets(tree, defaultChangesLimits, newMemory(defaultMemoryLimits, time.Now, nil), slog.New(slog.NewTextHandler(&logs, nil)))
 
 	c.synced(context.Background(), "ctx-1", []fsys.Info{write(t, tree, "late.txt", "a", 0o644), {Path: "gone.txt", Removed: true}})
 

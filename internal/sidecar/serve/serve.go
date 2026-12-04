@@ -146,7 +146,7 @@ func Start(ctx context.Context, cfg Config) (_ *Server, err error) {
 	}
 	runID := cryptoutil.RandomString(8, cryptoutil.Unambiguous)
 	tree := s.workspace.tree()
-	mem := newMemory(defaultMemoryLimits, time.Now)
+	mem := newMemory(defaultMemoryLimits, time.Now, srv.tools.forget())
 	changes := newChangesets(tree, defaultChangesLimits, mem, srv.log)
 	workspace, mainWorkspace, err := s.workspace.build(tree, stateDir, changes.synced)
 	if err != nil {
