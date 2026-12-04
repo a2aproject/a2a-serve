@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
 	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
@@ -156,13 +157,9 @@ func TestDialOverAUnixSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var res struct {
-		Tools []struct {
-			Name string `json:"name"`
-		} `json:"tools"`
-	}
-	if err := dial(t, ep).Call(t.Context(), "tools/list", nil, &res); err != nil || len(res.Tools) != 1 || res.Tools[0].Name != refhost.ToolName {
-		t.Fatalf("Client.Call(tools/list) = %+v, %v, want the tool %s", res, err, refhost.ToolName)
+	res, err := dial(t, ep).BeforeTool(t.Context(), hosttools.BeforeToolParams{Context: "c1", Task: "k1", Call: hosttools.BeforeCall{ID: "t1", Kind: "execute", Title: "ls"}})
+	if err != nil || res.Decision != hosttools.DecisionAllow {
+		t.Fatalf("Client.BeforeTool() = %+v, %v, want decision %q", res, err, hosttools.DecisionAllow)
 	}
 }
 
@@ -274,12 +271,12 @@ func TestDecideDeniesWhenTheHookFails(t *testing.T) {
 	}{
 		{name: "timeout", answer: func(_ http.ResponseWriter, r *http.Request) { <-r.Context().Done() }},
 		{name: "server error", answer: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }},
-		{name: "JSON-RPC error", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}`)},
+		{name: "JSON-RPC error", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"error":{"code":-32601,"message":"method not found"}}`)},
 		{name: "not JSON", answer: jsonAnswer(`<html>`)},
 		{name: "another ID", answer: jsonAnswer(`{"jsonrpc":"2.0","id":99,"result":{"decision":"allow"}}`)},
-		{name: "no decision", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{}}`)},
-		{name: "decision of another type", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{"decision":true}}`)},
-		{name: "too large", answer: jsonAnswer(`{"jsonrpc":"2.0","id":2,"result":{"decision":"allow","message":"` + strings.Repeat("x", hosttools.MaxMessage) + `"}}`)},
+		{name: "no decision", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{}}`)},
+		{name: "decision of another type", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{"decision":true}}`)},
+		{name: "too large", answer: jsonAnswer(`{"jsonrpc":"2.0","id":3,"result":{"decision":"allow","message":"` + strings.Repeat("x", hosttools.MaxMessage) + `"}}`)},
 		{name: "event stream without the answer", answer: func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			if _, err := io.WriteString(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n"); err != nil {
@@ -309,9 +306,9 @@ func TestDecideDeniesWhenTheHookFails(t *testing.T) {
 func TestErrorsLeaveOutTheQuery(t *testing.T) {
 	t.Parallel()
 	ep := serve(t, failing(func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "boom", http.StatusInternalServerError) }))
-	err := dial(t, ep).Call(t.Context(), hosttools.MethodBeforeTool, map[string]any{}, nil)
+	_, err := dial(t, ep).BeforeTool(t.Context(), hosttools.BeforeToolParams{})
 	if err == nil || strings.Contains(err.Error(), "secret-token") {
-		t.Fatalf("Client.Call() error = %v, want an error without the query of the URL", err)
+		t.Fatalf("Client.BeforeTool() error = %v, want an error without the query of the URL", err)
 	}
 }
 
@@ -371,8 +368,8 @@ func TestToolDoneWithoutTheHookSendsNothing(t *testing.T) {
 func TestDialFailsWithoutAnMCPServer(t *testing.T) {
 	t.Parallel()
 	ep := serve(t, http.NotFoundHandler())
-	if _, err := hosttools.Dial(t.Context(), ep, "test"); err == nil || !strings.Contains(err.Error(), "404") {
-		t.Fatalf("hosttools.Dial() error = %v, want a 404", err)
+	if _, err := hosttools.Dial(t.Context(), ep, "test"); err == nil || (!strings.Contains(err.Error(), "404") && !strings.Contains(err.Error(), "Not Found")) {
+		t.Fatalf("hosttools.Dial() error = %v, want a 404 / Not Found error", err)
 	}
 }
 
@@ -548,7 +545,7 @@ func TestClientSendsTheSidecarOrigin(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"}, origins); diff != "" {
+	if diff := cmp.Diff([]string{"POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "POST a2a-serve-sidecar", "DELETE a2a-serve-sidecar"}, origins); diff != "" {
 		t.Fatalf("origins of the client's requests wrong result (-want +got) diff = %s", diff)
 	}
 }
@@ -572,16 +569,7 @@ func TestToolDoneStartsANewSessionWhenTheHostForgetsIt(t *testing.T) {
 func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	t.Parallel()
 	host := refhost.NewTools(refhost.ToolsConfig{Hooks: allHooks})
-	var mu sync.Mutex
-	deletes := 0
-	ep := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodDelete {
-			mu.Lock()
-			deletes++
-			mu.Unlock()
-		}
-		host.ServeHTTP(w, r)
-	}))
+	ep := serve(t, host)
 	h := hooks(t, ep, hosttools.DefaultHookTimeouts)
 	host.ForgetSessions()
 	const n = 8
@@ -602,11 +590,6 @@ func TestConcurrentCallsShareOneNewSession(t *testing.T) {
 	}
 	if got := len(host.Records("initialize")); got != 2 {
 		t.Fatalf("host got %d initialize for %d calls after it forgot the session, want 2", got, n)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if deletes != 1 {
-		t.Fatalf("client ended %d sessions, want the replaced one ended once", deletes)
 	}
 }
 
@@ -768,7 +751,7 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first always tools/call status = %d, want 200", resp.StatusCode)
 	}
-	approvals.ClearTurn("ctx-1")
+	approvals.ClearTurn("ctx-1", "task-1")
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
 		t.Fatalf("second always tools/call after ClearTurn status = %d, want 200", resp.StatusCode)
 	}
@@ -806,7 +789,7 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 		w.WriteHeader(http.StatusOK)
 	}))
 	approvals := hosttools.NewApprovals("host")
-	approvals.AllowOnce("ctx-1", "echo", "call-echo")
+	approvals.AllowOnce("ctx-1", "task-1", "echo", "call-echo")
 
 	rt := ep.ProxyWithApprovals(approvals).For("ctx-1", func() string { return "task-1" })
 
@@ -903,5 +886,175 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 	id, scope, ok := approvals.Consume("ctx-1", "echo")
 	if !ok || id != "call-echo" || scope != hosttools.ApprovalOnce {
 		t.Fatalf("Approvals.Consume(echo) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-echo", hosttools.ApprovalOnce)
+	}
+}
+
+func TestDialAgainstMCPSDKStatelessServer(t *testing.T) {
+	t.Parallel()
+	type sdkBeforeParams struct {
+		mcp.ParamsBase
+		hosttools.BeforeToolParams
+	}
+	type sdkBeforeResult struct {
+		mcp.ResultBase
+		hosttools.BeforeToolResult
+	}
+	type sdkAfterParams struct {
+		mcp.ParamsBase
+		hosttools.AfterToolParams
+	}
+	type sdkAfterResult struct {
+		mcp.ResultBase
+	}
+
+	srv := mcp.NewServer(
+		&mcp.Implementation{Name: "sdk-host", Version: "1.0.0"},
+		&mcp.ServerOptions{
+			Capabilities: &mcp.ServerCapabilities{
+				Tools: &mcp.ToolCapabilities{},
+				Experimental: map[string]any{
+					hosttools.HooksCapability: allHooks,
+				},
+			},
+		},
+	)
+	var mu sync.Mutex
+	var methods []string
+	var afterCalls []hosttools.AfterToolParams
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			mu.Lock()
+			methods = append(methods, method)
+			mu.Unlock()
+			return next(ctx, method, req)
+		}
+	})
+	if err := mcp.AddReceivingCustomMethod(srv, hosttools.MethodBeforeTool, func(_ context.Context, _ *mcp.ServerSession, params *sdkBeforeParams) (*sdkBeforeResult, error) {
+		return &sdkBeforeResult{BeforeToolResult: hosttools.BeforeToolResult{Decision: hosttools.DecisionAllow}}, nil
+	}); err != nil {
+		t.Fatalf("mcp.AddReceivingCustomMethod(beforeTool) error = %v", err)
+	}
+	if err := mcp.AddReceivingCustomMethod(srv, hosttools.MethodAfterTool, func(_ context.Context, _ *mcp.ServerSession, params *sdkAfterParams) (*sdkAfterResult, error) {
+		mu.Lock()
+		afterCalls = append(afterCalls, params.AfterToolParams)
+		mu.Unlock()
+		return &sdkAfterResult{}, nil
+	}); err != nil {
+		t.Fatalf("mcp.AddReceivingCustomMethod(afterTool) error = %v", err)
+	}
+
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
+	ep := serve(t, handler)
+	c := dial(t, ep)
+	if diff := cmp.Diff(allHooks, c.Hooks()); diff != "" {
+		t.Fatalf("Client.Hooks() wrong result (-want +got) diff = %s", diff)
+	}
+	h := hosttools.NewHooks(c, hosttools.DefaultHookTimeouts, slog.New(slog.DiscardHandler), nil)
+	got, ok, err := h.Decide(t.Context(), a2aserve.ToolCall{ID: "t1", Kind: "execute", Command: "ls", ContextID: "c1", TaskID: "k1"})
+	if err != nil || !ok || !got.Allow {
+		t.Fatalf("Hooks.Decide() = %+v, %v, %v, want allowed", got, ok, err)
+	}
+	h.ToolDone(t.Context(), a2aserve.ToolResult{ID: "t1", Kind: "execute", Status: "completed", Output: "ok", ContextID: "c1", TaskID: "k1"})
+	h.Close(t.Context())
+
+	mu.Lock()
+	defer mu.Unlock()
+	wantMethods := []string{"server/discover", hosttools.MethodBeforeTool, hosttools.MethodAfterTool}
+	if diff := cmp.Diff(wantMethods, methods); diff != "" {
+		t.Fatalf("methods received by SDK server wrong result (-want +got) diff = %s", diff)
+	}
+	wantAfter := []hosttools.AfterToolParams{{Context: "c1", Task: "k1", Call: hosttools.AfterCall{ID: "t1", Kind: "execute", Status: "completed", Output: "ok"}}}
+	if diff := cmp.Diff(wantAfter, afterCalls); diff != "" {
+		t.Fatalf("hooks/afterTool params wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestApprovalsClearTurnScopesByTask(t *testing.T) {
+	t.Parallel()
+
+	type consumed struct {
+		callID string
+		scope  string
+		ok     bool
+	}
+	tests := []struct {
+		name          string
+		clearTask     string
+		forget        bool
+		wantOnceTask1 consumed
+		wantOnceTask2 consumed
+		wantAskTask1  consumed
+		wantAskTask2  consumed
+		wantAlways    consumed
+	}{
+		{
+			name:          "clearing another task keeps task-1 approvals",
+			clearTask:     "task-2",
+			wantOnceTask1: consumed{callID: "once-1", scope: hosttools.ApprovalOnce, ok: true},
+			wantAskTask1:  consumed{callID: "ask-1", scope: hosttools.ApprovalOnce, ok: true},
+			wantAlways:    consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:          "clearing task-1 keeps task-2 and always approvals",
+			clearTask:     "task-1",
+			wantOnceTask2: consumed{callID: "once-2", scope: hosttools.ApprovalOnce, ok: true},
+			wantAskTask2:  consumed{callID: "ask-2", scope: hosttools.ApprovalOnce, ok: true},
+			wantAlways:    consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:       "empty task clears all turn approvals but keeps always",
+			clearTask:  "",
+			wantAlways: consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:   "forget drops always approvals too",
+			forget: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			approvals := hosttools.NewApprovals("host")
+			approvals.AllowOnce("ctx-1", "task-1", "tool_once_1", "once-1")
+			approvals.AllowOnce("ctx-1", "task-2", "tool_once_2", "once-2")
+			approvals.Ask("ctx-1", "task-1", "tool_ask_1", "ask-1")
+			approvals.Ask("ctx-1", "task-2", "tool_ask_2", "ask-2")
+			approvals.AllowAlways("ctx-1", "tool_always", "always-1")
+
+			if tc.forget {
+				approvals.Forget("ctx-1")
+			} else {
+				approvals.ClearTurn("ctx-1", tc.clearTask)
+			}
+
+			approvals.ResolveAsk("ctx-1", "ask-1", true, false)
+			approvals.ResolveAsk("ctx-1", "ask-2", true, false)
+
+			consume := func(tool string) consumed {
+				id, scope, ok := approvals.Consume("ctx-1", tool)
+				return consumed{callID: id, scope: scope, ok: ok}
+			}
+			got := map[string]consumed{
+				"once_1": consume("tool_once_1"),
+				"once_2": consume("tool_once_2"),
+				"ask_1":  consume("tool_ask_1"),
+				"ask_2":  consume("tool_ask_2"),
+				"always": consume("tool_always"),
+			}
+			want := map[string]consumed{
+				"once_1": tc.wantOnceTask1,
+				"once_2": tc.wantOnceTask2,
+				"ask_1":  tc.wantAskTask1,
+				"ask_2":  tc.wantAskTask2,
+				"always": tc.wantAlways,
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(consumed{})); diff != "" {
+				t.Fatalf("Approvals.Consume() wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }

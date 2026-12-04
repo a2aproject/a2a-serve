@@ -208,7 +208,7 @@ func (h *Tools) handle(m message) (any, *rpcError) {
 		if h.cfg.Hooks.BeforeTool || h.cfg.Hooks.AfterTool {
 			caps["experimental"] = map[string]any{hosttools.HooksCapability: h.cfg.Hooks}
 		}
-		return map[string]any{"protocolVersion": hosttools.ProtocolVersion, "capabilities": caps, "serverInfo": map[string]any{"name": "refhost", "version": "1.0.0"}}, nil
+		return map[string]any{"protocolVersion": "2025-06-18", "capabilities": caps, "serverInfo": map[string]any{"name": "refhost", "version": "1.0.0"}}, nil
 	case "ping":
 		return map[string]any{}, nil
 	case "tools/list":
@@ -244,6 +244,15 @@ func (h *Tools) handle(m message) (any, *rpcError) {
 			return hosttools.BeforeToolResult{Decision: hosttools.DecisionAllow}, nil
 		}
 		return h.cfg.Decide(p), nil
+	case hosttools.MethodAfterTool:
+		if !h.cfg.Hooks.AfterTool {
+			break
+		}
+		var p hosttools.AfterToolParams
+		if err := json.Unmarshal(m.Params, &p); err != nil || p.Call.ID == "" {
+			return nil, &rpcError{-32602, "hooks/afterTool needs a call with an id"}
+		}
+		return map[string]any{}, nil
 	}
 	return nil, &rpcError{-32601, "method not found: " + m.Method}
 }

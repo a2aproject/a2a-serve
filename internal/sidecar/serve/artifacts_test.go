@@ -57,7 +57,7 @@ func TestMemoryAddsAnArtifactToItsTaskOnceTheTaskEnds(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			m := newMemory(defaultMemoryLimits, time.Now)
+			m := newMemory(defaultMemoryLimits, time.Now, nil)
 			task := &a2a.Task{ID: "t1", ContextID: "c", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
 			if _, err := m.Create(ctx, task); err != nil {
 				t.Fatalf("memory.Create() error = %v", err)
@@ -94,7 +94,7 @@ func TestMemoryBoundsTheArtifactsThatWait(t *testing.T) {
 	ctx := context.Background()
 	limits := defaultMemoryLimits
 	limits.WaitingArtifactBytes = 250
-	m := newMemory(limits, time.Now)
+	m := newMemory(limits, time.Now, nil)
 	for _, id := range []a2a.TaskID{"t1", "t2", "t3"} {
 		if _, err := m.Create(ctx, &a2a.Task{ID: id, ContextID: "c", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}); err != nil {
 			t.Fatalf("memory.Create() error = %v", err)

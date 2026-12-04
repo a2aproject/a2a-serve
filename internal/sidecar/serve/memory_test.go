@@ -27,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
+	"github.com/a2aproject/a2a-serve/internal/sidecar/hosttools"
 )
 
 // fakeClock is a clock that the test moves.
@@ -203,9 +204,9 @@ func TestMemoryForgets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-			m := newMemory(limits, clock.now)
+			m := newMemory(limits, clock.now, nil)
 			if tc.limits != (memoryLimits{}) {
-				m = newMemory(tc.limits, clock.now)
+				m = newMemory(tc.limits, clock.now, nil)
 			}
 
 			run(t, m, clock, tc.steps)
@@ -225,7 +226,7 @@ func TestMemoryStoresTasks(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	m := newMemory(defaultMemoryLimits, clock.now)
+	m := newMemory(defaultMemoryLimits, clock.now, nil)
 	task := &a2a.Task{ID: "t1", ContextID: "c", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
 	if _, err := m.Create(ctx, task); err != nil {
 		t.Fatalf("memory.Create() error = %v", err)
@@ -259,7 +260,7 @@ func TestMemoryListsNewestFirst(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	m := newMemory(defaultMemoryLimits, clock.now)
+	m := newMemory(defaultMemoryLimits, clock.now, nil)
 	run(t, m, clock, []step{
 		{context: "a", task: "t1", state: a2a.TaskStateCompleted},
 		{wait: time.Second, context: "b", task: "t2", state: a2a.TaskStateWorking},
@@ -292,5 +293,61 @@ func TestMemoryListsNewestFirst(t *testing.T) {
 	}
 	if second.NextPageToken != "" || first.TotalSize != 3 {
 		t.Fatalf("memory.List() total = %d, last page token = %q, want 3 and none", first.TotalSize, second.NextPageToken)
+	}
+}
+
+func TestMemoryForgetsEvictedApprovals(t *testing.T) {
+	t.Parallel()
+	completed, working := a2a.TaskStateCompleted, a2a.TaskStateWorking
+	tests := []struct {
+		name   string
+		limits memoryLimits
+		steps  []step
+	}{
+		{
+			name:   "idle conversation",
+			limits: memoryLimits{Idle: 5 * time.Minute, Contexts: 10, TasksPerContext: 10, Bytes: 1 << 20},
+			steps: []step{
+				{context: "ctx-old", task: "t1", state: completed},
+				{wait: 6 * time.Minute, context: "ctx-live", task: "t2", state: completed},
+			},
+		},
+		{
+			name:   "context limit",
+			limits: memoryLimits{Idle: time.Hour, Contexts: 1, TasksPerContext: 10, Bytes: 1 << 20},
+			steps: []step{
+				{context: "ctx-old", task: "t1", state: completed},
+				{wait: time.Second, context: "ctx-live", task: "t2", state: completed},
+			},
+		},
+		{
+			name:   "size limit",
+			limits: memoryLimits{Idle: time.Hour, Contexts: 10, TasksPerContext: 10, Bytes: 800},
+			steps: []step{
+				{context: "ctx-old", task: "t1", state: completed, text: strings.Repeat("x", 250)},
+				{wait: time.Second, context: "ctx-mid", task: "t2", state: completed, text: strings.Repeat("x", 250)},
+				{wait: time.Second, context: "ctx-live", task: "t3", state: working, text: strings.Repeat("x", 250)},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			clock := &fakeClock{t: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+			approvals := hosttools.NewApprovals(ToolsServer)
+			approvals.AllowAlways("ctx-old", "deploy_service", "call-old")
+			approvals.AllowAlways("ctx-live", "deploy_service", "call-live")
+			m := newMemory(tc.limits, clock.now, approvals.Forget)
+
+			run(t, m, clock, tc.steps)
+
+			if id, scope, ok := approvals.Consume("ctx-old", "deploy_service"); ok {
+				t.Fatalf("Approvals.Consume(ctx-old) = (%q, %q, true), want false after eviction", id, scope)
+			}
+			if id, scope, ok := approvals.Consume("ctx-live", "deploy_service"); !ok || id != "call-live" || scope != hosttools.ApprovalAlways {
+				t.Fatalf("Approvals.Consume(ctx-live) = (%q, %q, %v), want (%q, %q, true)", id, scope, ok, "call-live", hosttools.ApprovalAlways)
+			}
+		})
 	}
 }

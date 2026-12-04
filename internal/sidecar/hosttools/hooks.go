@@ -54,7 +54,7 @@ const (
 	maxDecisionMessage = 1 << 10
 	// maxBeforeInput bounds the JSON-encoded call.input sent in hooks/beforeTool.
 	maxBeforeInput = 64 << 10
-	// afterToolQueue bounds the afterTool notifications that wait to be
+	// afterToolQueue bounds the afterTool requests that wait to be
 	// sent; more are dropped.
 	afterToolQueue = 64
 )
@@ -159,8 +159,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 			params.Call.Input = call.Input
 		}
 	}
-	var res BeforeToolResult
-	err := h.c.Call(ctx, MethodBeforeTool, params, &res)
+	res, err := h.c.BeforeTool(ctx, params)
 	if err == nil && res.Decision != DecisionAllow && res.Decision != DecisionDeny && res.Decision != DecisionAsk {
 		err = fmt.Errorf("the tools endpoint answered %s with the decision %q, want allow, deny or ask", MethodBeforeTool, truncate(res.Decision, 64))
 	}
@@ -174,7 +173,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	case DecisionAllow:
 		if call.MCP {
 			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
-				h.approvals.AllowOnce(call.ContextID, toolName, call.ID)
+				h.approvals.AllowOnce(call.ContextID, call.TaskID, toolName, call.ID)
 			}
 		}
 		return a2aserve.ToolDecision{Allow: true, Rule: MethodBeforeTool}, true, nil
@@ -183,7 +182,7 @@ func (h *Hooks) Decide(ctx context.Context, call a2aserve.ToolCall) (a2aserve.To
 	case DecisionAsk:
 		if call.MCP {
 			if toolName, ok := h.approvals.HostTool(call.Tool); ok {
-				h.approvals.Ask(call.ContextID, toolName, call.ID)
+				h.approvals.Ask(call.ContextID, call.TaskID, toolName, call.ID)
 			}
 		}
 	}
@@ -227,14 +226,14 @@ func (h *Hooks) sendAfterTool(ctx context.Context) {
 			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, h.timeouts.AfterTool)
-		if err := h.c.Notify(sctx, MethodAfterTool, p); err != nil {
+		if err := h.c.AfterTool(sctx, p); err != nil {
 			h.log.Warn("sending the host's afterTool hook", "context", p.Context, "call", p.Call.ID, "error", err)
 		}
 		cancel()
 	}
 }
 
-// Close sends the queued afterTool notifications until ctx ends, then
+// Close sends the queued afterTool hooks until ctx ends, then
 // drops the rest.
 func (h *Hooks) Close(ctx context.Context) {
 	h.mu.Lock()

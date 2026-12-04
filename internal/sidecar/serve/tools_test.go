@@ -118,7 +118,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("plain text once", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-once")
+		approvals.Ask("ctx-1", "task-1", "deploy_service", "call-once")
 		ht := &hostTools{approvals: approvals}
 		var consumedID, consumedScope string
 		var consumedOK bool
@@ -152,7 +152,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("structured always persists first call ID across turns", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-first")
+		approvals.Ask("ctx-1", "task-1", "deploy_service", "call-first")
 		ht := &hostTools{approvals: approvals}
 		exec := ht.middleware(nil)(fakeApprovalExecutor{
 			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -187,7 +187,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Run("reject grants nothing", func(t *testing.T) {
 		t.Parallel()
 		approvals := hosttools.NewApprovals(ToolsServer)
-		approvals.Ask("ctx-1", "deploy_service", "call-reject")
+		approvals.Ask("ctx-1", "task-1", "deploy_service", "call-reject")
 		ht := &hostTools{approvals: approvals}
 		var consumedOK bool
 		exec := ht.middleware(nil)(fakeApprovalExecutor{
@@ -211,6 +211,56 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 		}
 		if consumedOK {
 			t.Fatalf("Approvals.Consume() after reject = true, want false")
+		}
+	})
+
+	t.Run("unrelated task failure and cancel keep paused task approval", func(t *testing.T) {
+		t.Parallel()
+		approvals := hosttools.NewApprovals(ToolsServer)
+		approvals.Ask("ctx-1", "task-1", "deploy_service", "call-paused")
+		ht := &hostTools{approvals: approvals}
+		var consumedID, consumedScope string
+		var consumedOK bool
+		exec := ht.middleware(nil)(fakeApprovalExecutor{
+			onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+				return func(yield func(a2a.Event, error) bool) {
+					if execCtx.TaskID == "task-2" {
+						yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, nil), nil)
+						return
+					}
+					consumedID, consumedScope, consumedOK = approvals.Consume("ctx-1", "deploy_service")
+					yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+				}
+			},
+		})
+		otherTask := &a2asrv.ExecutorContext{
+			TaskID:    "task-2",
+			ContextID: "ctx-1",
+			Message:   a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello")),
+		}
+		for _, err := range exec.Execute(t.Context(), otherTask) {
+			if err != nil {
+				t.Fatalf("Execute(task-2) error = %v", err)
+			}
+		}
+		for _, err := range exec.Cancel(t.Context(), otherTask) {
+			if err != nil {
+				t.Fatalf("Cancel(task-2) error = %v", err)
+			}
+		}
+		resumeTask1 := &a2asrv.ExecutorContext{
+			TaskID:     "task-1",
+			ContextID:  "ctx-1",
+			StoredTask: permissionTask("call-paused"),
+			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("once")),
+		}
+		for _, err := range exec.Execute(t.Context(), resumeTask1) {
+			if err != nil {
+				t.Fatalf("Execute(task-1) error = %v", err)
+			}
+		}
+		if !consumedOK || consumedID != "call-paused" || consumedScope != hosttools.ApprovalOnce {
+			t.Fatalf("Approvals.Consume() = (%q, %q, %v), want (%q, %q, true)", consumedID, consumedScope, consumedOK, "call-paused", hosttools.ApprovalOnce)
 		}
 	})
 }
