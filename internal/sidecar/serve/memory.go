@@ -59,8 +59,9 @@ const sweepInterval = time.Minute
 // limits.Idle, or earlier, oldest first, to stay within its limits. It
 // never forgets a task that runs or waits for an answer.
 type memory struct {
-	limits memoryLimits
-	now    func() time.Time
+	limits   memoryLimits
+	now      func() time.Time
+	onForget func(contextID string)
 
 	mu       sync.Mutex
 	tasks    map[a2a.TaskID]*storedTask
@@ -92,8 +93,8 @@ type conversation struct {
 
 var _ taskstore.Store = (*memory)(nil)
 
-func newMemory(limits memoryLimits, now func() time.Time) *memory {
-	return &memory{limits: limits, now: now, tasks: map[a2a.TaskID]*storedTask{}, contexts: map[string]*conversation{}, swept: now(), waiting: map[a2a.TaskID]waitingArtifact{}}
+func newMemory(limits memoryLimits, now func() time.Time, onForget func(string)) *memory {
+	return &memory{limits: limits, now: now, onForget: onForget, tasks: map[a2a.TaskID]*storedTask{}, contexts: map[string]*conversation{}, swept: now(), waiting: map[a2a.TaskID]waitingArtifact{}}
 }
 
 // Create implements [taskstore.Store].
@@ -339,6 +340,9 @@ func (m *memory) dropConversation(contextID string) {
 		m.dropTask(id)
 	}
 	delete(m.contexts, contextID)
+	if m.onForget != nil {
+		m.onForget(contextID)
+	}
 }
 
 func (m *memory) dropTask(id a2a.TaskID) {

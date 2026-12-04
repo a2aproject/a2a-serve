@@ -28,19 +28,29 @@ const (
 	maxApprovalsPerCtx = 256
 )
 
+type pendingApproval struct {
+	tool   string
+	taskID string
+}
+
+type onceApproval struct {
+	callID string
+	taskID string
+}
+
 type contextApprovals struct {
-	// pending maps callID -> toolName for calls waiting on user approval (decision "ask").
-	pending map[string]string
-	// once maps toolName -> FIFO queue of single-use approved callIDs.
-	once map[string][]string
+	// pending maps callID -> tool & task for calls waiting on user approval (decision "ask").
+	pending map[string]pendingApproval
+	// once maps toolName -> FIFO queue of single-use approved calls.
+	once map[string][]onceApproval
 	// always maps toolName -> first callID approved with "always" for this context.
 	always map[string]string
 }
 
 func newContextApprovals() *contextApprovals {
 	return &contextApprovals{
-		pending: map[string]string{},
-		once:    map[string][]string{},
+		pending: map[string]pendingApproval{},
+		once:    map[string][]onceApproval{},
 		always:  map[string]string{},
 	}
 }
@@ -92,7 +102,7 @@ func (a *Approvals) entryLocked(contextID string) *contextApprovals {
 }
 
 // AllowOnce grants one tools/call for toolName in contextID carrying callID.
-func (a *Approvals) AllowOnce(contextID, toolName, callID string) {
+func (a *Approvals) AllowOnce(contextID, taskID, toolName, callID string) {
 	if a == nil || toolName == "" || callID == "" {
 		return
 	}
@@ -103,7 +113,7 @@ func (a *Approvals) AllowOnce(contextID, toolName, callID string) {
 	if len(q) >= maxApprovalsPerCtx {
 		q = q[1:]
 	}
-	e.once[toolName] = append(q, callID)
+	e.once[toolName] = append(q, onceApproval{callID: callID, taskID: taskID})
 }
 
 // AllowAlways grants tools/call for toolName in contextID for the rest of the
@@ -125,7 +135,7 @@ func (a *Approvals) AllowAlways(contextID, toolName, callID string) {
 
 // Ask records a host tool call that hooks/beforeTool answered with "ask",
 // waiting for the caller's reply.
-func (a *Approvals) Ask(contextID, toolName, callID string) {
+func (a *Approvals) Ask(contextID, taskID, toolName, callID string) {
 	if a == nil || toolName == "" || callID == "" {
 		return
 	}
@@ -135,7 +145,7 @@ func (a *Approvals) Ask(contextID, toolName, callID string) {
 	if len(e.pending) >= maxApprovalsPerCtx {
 		clear(e.pending)
 	}
-	e.pending[callID] = toolName
+	e.pending[callID] = pendingApproval{tool: toolName, taskID: taskID}
 }
 
 // ResolveAsk records the caller's reply to a pending "ask" call identified by
@@ -151,7 +161,7 @@ func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 	if e == nil {
 		return
 	}
-	toolName, ok := e.pending[callID]
+	p, ok := e.pending[callID]
 	if !ok {
 		return
 	}
@@ -160,16 +170,16 @@ func (a *Approvals) ResolveAsk(contextID, callID string, allow, always bool) {
 		return
 	}
 	if always {
-		if _, exists := e.always[toolName]; !exists && len(e.always) < maxApprovalsPerCtx {
-			e.always[toolName] = callID
+		if _, exists := e.always[p.tool]; !exists && len(e.always) < maxApprovalsPerCtx {
+			e.always[p.tool] = callID
 		}
 		return
 	}
-	q := e.once[toolName]
+	q := e.once[p.tool]
 	if len(q) >= maxApprovalsPerCtx {
 		q = q[1:]
 	}
-	e.once[toolName] = append(q, callID)
+	e.once[p.tool] = append(q, onceApproval{callID: callID, taskID: p.taskID})
 }
 
 // Consume claims an approval for toolName in contextID and returns its call ID
@@ -187,7 +197,7 @@ func (a *Approvals) Consume(contextID, toolName string) (callID, scope string, o
 		return "", "", false
 	}
 	if q := e.once[toolName]; len(q) > 0 {
-		id := q[0]
+		id := q[0].callID
 		if len(q) == 1 {
 			delete(e.once, toolName)
 		} else {
@@ -201,10 +211,11 @@ func (a *Approvals) Consume(contextID, toolName string) (callID, scope string, o
 	return "", "", false
 }
 
-// ClearTurn forgets unused single-use and pending approvals for contextID once
-// a turn ends without pausing for input, while keeping session-wide "always"
-// approvals intact.
-func (a *Approvals) ClearTurn(contextID string) {
+// ClearTurn forgets unused single-use and pending approvals for taskID in
+// contextID once a turn ends without pausing for input, while keeping
+// session-wide "always" approvals and other tasks' approvals intact. An empty
+// taskID clears all single-use and pending approvals for contextID.
+func (a *Approvals) ClearTurn(contextID, taskID string) {
 	if a == nil {
 		return
 	}
@@ -214,9 +225,25 @@ func (a *Approvals) ClearTurn(contextID string) {
 	if e == nil {
 		return
 	}
-	clear(e.once)
-	clear(e.pending)
-	if len(e.always) == 0 {
+	if taskID == "" {
+		clear(e.once)
+		clear(e.pending)
+	} else {
+		for callID, p := range e.pending {
+			if p.taskID == taskID {
+				delete(e.pending, callID)
+			}
+		}
+		for tool, q := range e.once {
+			q = slices.DeleteFunc(q, func(o onceApproval) bool { return o.taskID == taskID })
+			if len(q) == 0 {
+				delete(e.once, tool)
+			} else {
+				e.once[tool] = q
+			}
+		}
+	}
+	if len(e.once) == 0 && len(e.pending) == 0 && len(e.always) == 0 {
 		delete(a.contexts, contextID)
 		a.order = slices.DeleteFunc(a.order, func(id string) bool { return id == contextID })
 	}

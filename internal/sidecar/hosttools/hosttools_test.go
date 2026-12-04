@@ -751,7 +751,7 @@ func TestProxyWithApprovalsGatesToolsCall(t *testing.T) {
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first always tools/call status = %d, want 200", resp.StatusCode)
 	}
-	approvals.ClearTurn("ctx-1")
+	approvals.ClearTurn("ctx-1", "task-1")
 	if resp := post(callBody, sid); resp.StatusCode != http.StatusOK {
 		t.Fatalf("second always tools/call after ClearTurn status = %d, want 200", resp.StatusCode)
 	}
@@ -789,7 +789,7 @@ func TestProxyWithApprovalsRejectsAmbiguousJSONAndMultiContentEncoding(t *testin
 		w.WriteHeader(http.StatusOK)
 	}))
 	approvals := hosttools.NewApprovals("host")
-	approvals.AllowOnce("ctx-1", "echo", "call-echo")
+	approvals.AllowOnce("ctx-1", "task-1", "echo", "call-echo")
 
 	rt := ep.ProxyWithApprovals(approvals).For("ctx-1", func() string { return "task-1" })
 
@@ -969,5 +969,92 @@ func TestDialAgainstMCPSDKStatelessServer(t *testing.T) {
 	wantAfter := []hosttools.AfterToolParams{{Context: "c1", Task: "k1", Call: hosttools.AfterCall{ID: "t1", Kind: "execute", Status: "completed", Output: "ok"}}}
 	if diff := cmp.Diff(wantAfter, afterCalls); diff != "" {
 		t.Fatalf("hooks/afterTool params wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestApprovalsClearTurnScopesByTask(t *testing.T) {
+	t.Parallel()
+
+	type consumed struct {
+		callID string
+		scope  string
+		ok     bool
+	}
+	tests := []struct {
+		name          string
+		clearTask     string
+		forget        bool
+		wantOnceTask1 consumed
+		wantOnceTask2 consumed
+		wantAskTask1  consumed
+		wantAskTask2  consumed
+		wantAlways    consumed
+	}{
+		{
+			name:          "clearing another task keeps task-1 approvals",
+			clearTask:     "task-2",
+			wantOnceTask1: consumed{callID: "once-1", scope: hosttools.ApprovalOnce, ok: true},
+			wantAskTask1:  consumed{callID: "ask-1", scope: hosttools.ApprovalOnce, ok: true},
+			wantAlways:    consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:          "clearing task-1 keeps task-2 and always approvals",
+			clearTask:     "task-1",
+			wantOnceTask2: consumed{callID: "once-2", scope: hosttools.ApprovalOnce, ok: true},
+			wantAskTask2:  consumed{callID: "ask-2", scope: hosttools.ApprovalOnce, ok: true},
+			wantAlways:    consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:       "empty task clears all turn approvals but keeps always",
+			clearTask:  "",
+			wantAlways: consumed{callID: "always-1", scope: hosttools.ApprovalAlways, ok: true},
+		},
+		{
+			name:   "forget drops always approvals too",
+			forget: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			approvals := hosttools.NewApprovals("host")
+			approvals.AllowOnce("ctx-1", "task-1", "tool_once_1", "once-1")
+			approvals.AllowOnce("ctx-1", "task-2", "tool_once_2", "once-2")
+			approvals.Ask("ctx-1", "task-1", "tool_ask_1", "ask-1")
+			approvals.Ask("ctx-1", "task-2", "tool_ask_2", "ask-2")
+			approvals.AllowAlways("ctx-1", "tool_always", "always-1")
+
+			if tc.forget {
+				approvals.Forget("ctx-1")
+			} else {
+				approvals.ClearTurn("ctx-1", tc.clearTask)
+			}
+
+			approvals.ResolveAsk("ctx-1", "ask-1", true, false)
+			approvals.ResolveAsk("ctx-1", "ask-2", true, false)
+
+			consume := func(tool string) consumed {
+				id, scope, ok := approvals.Consume("ctx-1", tool)
+				return consumed{callID: id, scope: scope, ok: ok}
+			}
+			got := map[string]consumed{
+				"once_1": consume("tool_once_1"),
+				"once_2": consume("tool_once_2"),
+				"ask_1":  consume("tool_ask_1"),
+				"ask_2":  consume("tool_ask_2"),
+				"always": consume("tool_always"),
+			}
+			want := map[string]consumed{
+				"once_1": tc.wantOnceTask1,
+				"once_2": tc.wantOnceTask2,
+				"ask_1":  tc.wantAskTask1,
+				"ask_2":  tc.wantAskTask2,
+				"always": tc.wantAlways,
+			}
+			if diff := cmp.Diff(want, got, cmp.AllowUnexported(consumed{})); diff != "" {
+				t.Fatalf("Approvals.Consume() wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }

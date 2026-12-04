@@ -141,6 +141,15 @@ func (t *hostTools) toolDone() func(context.Context, a2aserve.ToolResult) {
 	return t.hooks.ToolDone
 }
 
+// forget returns a callback that drops session-scoped host tool approvals when
+// a conversation is evicted, or nil when approvals aren't tracked.
+func (t *hostTools) forget() func(string) {
+	if t == nil || t.approvals == nil {
+		return nil
+	}
+	return t.approvals.Forget
+}
+
 // middleware returns inner wrapped so user approval replies to input-required
 // tasks resolve pending host tool asks, and completed turns clear unused
 // single-use grants.
@@ -187,7 +196,7 @@ func (m *toolApprovalMiddleware) Execute(ctx context.Context, execCtx *a2asrv.Ex
 		paused := false
 		defer func() {
 			if !paused {
-				m.approvals.ClearTurn(execCtx.ContextID)
+				m.approvals.ClearTurn(execCtx.ContextID, string(execCtx.TaskID))
 			}
 		}()
 		for ev, err := range m.next.Execute(ctx, execCtx) {
@@ -203,7 +212,7 @@ func (m *toolApprovalMiddleware) Execute(ctx context.Context, execCtx *a2asrv.Ex
 
 func (m *toolApprovalMiddleware) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		defer m.approvals.ClearTurn(execCtx.ContextID)
+		defer m.approvals.ClearTurn(execCtx.ContextID, string(execCtx.TaskID))
 		for ev, err := range m.next.Cancel(ctx, execCtx) {
 			if !yield(ev, err) {
 				return
