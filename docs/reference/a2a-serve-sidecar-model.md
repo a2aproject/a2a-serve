@@ -11,6 +11,9 @@ When `--model-endpoint` is set, `a2a-serve-sidecar` intercepts HTTPS requests to
 
 `--model-endpoint` takes an `http://host:port[/path]` or `unix:///path` URL and needs `--sandbox docker`, `gvisor` or `bwrap`. Over loopback `http://`, `a2a-serve-sidecar` sends the host's run-scoped token in `A2A-Sidecar-Token`; see [Loopback authentication](a2a-serve-sidecar.md#loopback-authentication).
 
+> [!NOTE]
+> TODO: Support for additional model providers (such as OpenAI, OpenRouter and Vertex) and `--sandbox local` is planned.
+
 ## Request
 
 For every Gemini (`:generateContent`, `:streamGenerateContent`) or Anthropic (`/v1/messages`) inference call, `a2a-serve-sidecar` sends `POST` to `--model-endpoint` with `Content-Type: application/json`.
