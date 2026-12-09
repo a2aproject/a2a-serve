@@ -4,12 +4,17 @@ People on an email allowlist can call the agent with no pairing code. On the pub
 
 ```sh
 a2a-serve config set --allow-email mom@example.com,'*@example.com'
-a2a-serve config set --google-client-id env:GOOGLE_CLIENT_ID \
-  --google-client-secret env:GOOGLE_CLIENT_SECRET
-a2a send -a https://coder.example.com "hi"      # signs in once
+a2a send --oauth auto -a https://coder.example.com "hi"   # signs in once
 ```
 
-Add `<agent-url>/oauth/callback` to the authorized redirect URIs of your Google app. Use the URL people call, usually the public one.
+By default, sign-in uses the A2A project's shared Google app through OpenID Connect and exchanges the Google ID token for an agent token. To sign people in through your own Google app, pass its client ID and secret:
+
+```sh
+a2a-serve config set --google-client-id env:GOOGLE_CLIENT_ID \
+  --google-client-secret env:GOOGLE_CLIENT_SECRET
+```
+
+When using your own Google app, add `<agent-url>/oauth/callback` to its authorized redirect URIs. Use the URL people call, usually the public one.
 
 `*@example.com` admits everyone of the example.com Google Workspace, and anyone who can send verified mail for that domain counts as any of its addresses. Tailnet and relay logins match only full addresses.
 
@@ -17,4 +22,4 @@ People who sign in are [members](identities.md#roles). Removing an email from th
 
 Only the public URL (Funnel or a relay) serves sign-in. On the local URL and the private network, people use pairings or their network identity.
 
-Not in this version: providers other than Google, and sign-in without your own Google app.
+Not in this version: providers other than Google.

@@ -219,3 +219,49 @@ func TestSignInOnlyOnPublicURL(t *testing.T) {
 		})
 	}
 }
+
+func TestGoogleSignInSharedApp(t *testing.T) {
+	t.Parallel()
+	g := googletest.New(t, googletest.Account{Email: "alice@gmail.com", Verified: true})
+	endpoints := g.Endpoints()
+	ts := startServer(t, serverOpts{
+		google:         &endpoints,
+		sharedClientID: googleauth.SharedClientID,
+		public:         publicNet(),
+		configure: func(c *agentdir.Config) {
+			c.Policy = agentdir.PolicyConfig{AllowEmails: []string{"alice@gmail.com"}}
+		},
+	})
+	ctx := context.Background()
+
+	var card a2a.AgentCard
+	getJSON(t, ts.publicURL()+"/.well-known/agent-card.json", &card)
+	scheme, ok := card.SecuritySchemes["google"].(a2a.OpenIDConnectSecurityScheme)
+	if !ok || scheme.OpenIDConnectURL != googleauth.OpenIDConfiguration {
+		t.Fatalf("public card google scheme = %#v, want OpenIDConnectSecurityScheme(%q)", card.SecuritySchemes["google"], googleauth.OpenIDConfiguration)
+	}
+
+	idToken := g.IDToken(googleauth.SharedClientID, googleauth.URLBinding(ts.publicURL()))
+	status, tok := postToken(t, ts, url.Values{
+		"grant_type":         {oauth.GrantTokenExchange},
+		"subject_token":      {idToken},
+		"subject_token_type": {oauth.TokenTypeIDToken},
+	})
+	if status != http.StatusOK || !strings.HasPrefix(tok["access_token"], "a2p_") {
+		t.Fatalf("token exchange = %d %v, want 200 with a2p_ access_token", status, tok)
+	}
+
+	c := ts.client(tok["access_token"])
+	task := send(t, c, userText("hello", "", ""))
+	wantResult(t, task, a2a.TaskStateCompleted, "Hello from fakeacp.")
+
+	if err := ts.srv.rt.Update(func(cfg *agentdir.Config) error {
+		cfg.Policy.AllowEmails = []string{"other@gmail.com"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: userText("hello", "", "")}); err == nil {
+		t.Fatalf("SendMessage() after removing email from allowlist error = nil, want error")
+	}
+}
