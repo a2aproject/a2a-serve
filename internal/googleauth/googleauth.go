@@ -57,9 +57,8 @@ var Google = Endpoints{
 const OpenIDConfiguration = "https://accounts.google.com/.well-known/openid-configuration"
 
 // SharedClientID is the client ID of the Google app the A2A project owns,
-// which a2a CLI signs in with for agents whose owner registered none. Empty
-// until the app is registered, which turns the token exchange off.
-const SharedClientID = ""
+// which a2a CLI signs in with for agents whose owner registered none.
+const SharedClientID = "750314719426-it85mim7bugo6q5uuol9is17d7rlrcvu.apps.googleusercontent.com"
 
 // AuthCodeURL returns the URL of Google's sign-in page for a request with
 // PKCE, asking for the email of the account.
