@@ -4,6 +4,10 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
+  # The title is checked on the pull request. The job still has to report in
+  # the merge queue because the check is required.
+  merge_group:
+
 permissions: {}
 
 jobs:
@@ -11,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - name: Check the title follows Conventional Commits
+      if: github.event_name == 'pull_request'
       env:
         TITLE: ${{ github.event.pull_request.title }}
       run: |
