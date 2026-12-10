@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -190,16 +191,16 @@ func TestMarkScanRechecksProcessesThatStayInExec(t *testing.T) {
 				time.Sleep(100 * time.Millisecond)
 				proc.started(pid, tt.env...)
 			}()
-			s := markScan{proc: proc.dir, signal: proc.signal, environWait: 10 * time.Millisecond, startWait: 10 * time.Second}
+			s := markScan{proc: proc.dir, environWait: 10 * time.Millisecond}
 
-			err := s.kill(append([]byte(mark.Env()), 0))
+			err := newKiller(s.find, proc.signal, 10*time.Second).kill(append([]byte(mark.Env()), 0))
 			<-done
 
 			if err != nil {
-				t.Fatalf("markScan.kill() error = %v", err)
+				t.Fatalf("killer.kill() error = %v", err)
 			}
 			if diff := cmp.Diff(tt.wantSignaled, proc.signaledPIDs()); diff != "" {
-				t.Fatalf("markScan.kill() signaled wrong processes (-want +got) diff = %s", diff)
+				t.Fatalf("killer.kill() signaled wrong processes (-want +got) diff = %s", diff)
 			}
 		})
 	}
@@ -209,11 +210,83 @@ func TestMarkScanFailsForProcessThatNeverLeavesExec(t *testing.T) {
 	t.Parallel()
 	proc := newFakeProc(t)
 	proc.starting(4194305)
-	s := markScan{proc: proc.dir, signal: proc.signal, environWait: 10 * time.Millisecond, startWait: 50 * time.Millisecond}
+	s := markScan{proc: proc.dir, environWait: 10 * time.Millisecond}
 
-	err := s.kill(append([]byte(NewProcessMark().Env()), 0))
+	err := newKiller(s.find, proc.signal, 50*time.Millisecond).kill(append([]byte(NewProcessMark().Env()), 0))
 
 	if !errors.Is(err, errStarting) {
-		t.Fatalf("markScan.kill() error = %v, want %v", err, errStarting)
+		t.Fatalf("killer.kill() error = %v, want %v", err, errStarting)
 	}
+}
+
+func TestKillerSharesScansOfKillsThatOverlap(t *testing.T) {
+	t.Parallel()
+	const first = 4194305
+	proc := newFakeProc(t)
+	firstMark := NewProcessMark()
+	proc.starting(first)
+	proc.started(first, firstMark.Env())
+	var marks []ProcessMark
+	var want []int
+	for pid := first + 1; pid <= first+5; pid++ {
+		m := NewProcessMark()
+		proc.starting(pid)
+		proc.started(pid, m.Env())
+		marks = append(marks, m)
+		want = append(want, pid)
+	}
+	s := markScan{proc: proc.dir, environWait: 10 * time.Millisecond}
+	scanning, release := make(chan struct{}), make(chan struct{})
+	var mu sync.Mutex
+	scans := 0
+	find := func(envs [][]byte) ([][]int, []error, error) {
+		mu.Lock()
+		scans++
+		n := scans
+		mu.Unlock()
+		if n == 1 {
+			close(scanning)
+			<-release
+		}
+		return s.find(envs)
+	}
+	k := newKiller(find, proc.signal, time.Second)
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- k.kill(append([]byte(firstMark.Env()), 0)) }()
+	<-scanning
+	errs := make(chan error, len(marks))
+	for _, m := range marks {
+		go func() { errs <- k.kill(append([]byte(m.Env()), 0)) }()
+	}
+	for k.pendingKills() < len(marks) {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+
+	if err := <-firstDone; err != nil {
+		t.Fatalf("killer.kill() error = %v", err)
+	}
+	for range marks {
+		if err := <-errs; err != nil {
+			t.Fatalf("killer.kill() error = %v", err)
+		}
+	}
+	got := proc.signaledPIDs()
+	slices.Sort(got)
+	if diff := cmp.Diff(append([]int{first}, want...), got); diff != "" {
+		t.Fatalf("killer.kill() signaled wrong processes (-want +got) diff = %s", diff)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	// The first scan finds the first process, the second the others, and
+	// the third finds none left.
+	if scans != 3 {
+		t.Fatalf("killer.kill() of %d kills that overlap scanned %d times, want 3", len(marks)+1, scans)
+	}
+}
+
+func (k *killer) pendingKills() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return len(k.pending)
 }

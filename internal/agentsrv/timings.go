@@ -88,6 +88,9 @@ type Timings struct {
 	// how long a client that doesn't read holds its request.
 	ResponseTimeout time.Duration
 	IdleTimeout     time.Duration
+	// BodyIdleTimeout bounds the wait for more of the body of an A2A
+	// request.
+	BodyIdleTimeout time.Duration
 	// CardRefresh replaces --contact-refresh, the time between refreshes
 	// of the cards of contacts and peers, when set.
 	CardRefresh time.Duration
@@ -124,5 +127,6 @@ func (t Timings) withDefaults() Timings {
 	t.DownloadWait = cmp.Or(t.DownloadWait, 30*time.Second)
 	t.ResponseTimeout = cmp.Or(t.ResponseTimeout, 10*time.Minute)
 	t.IdleTimeout = cmp.Or(t.IdleTimeout, time.Minute)
+	t.BodyIdleTimeout = cmp.Or(t.BodyIdleTimeout, jsonhttp.ReadIdleTimeout)
 	return t
 }

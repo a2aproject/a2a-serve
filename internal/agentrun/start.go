@@ -178,7 +178,17 @@ func (r *Runner) startPool(ctx context.Context, name string) (a2asrv.AgentExecut
 	if err != nil {
 		return nil, nil, fmt.Errorf("preparing %s: %w", cmp.Or(r.cfg.Options.PoolLabels[name], "the agent processes of the pool "+name), err)
 	}
-	return r.turns.guard(r.stalls.guard(r.toolsDone.guard(acp))), func(context.Context) error { return acp.Close() }, nil
+	return r.turns.guard(r.stalls.guard(r.toolsDone.guard(acp))), func(context.Context) error {
+		// The executor closes its agent processes one after another, which
+		// takes long for a pool of many, so they stop together first. Their
+		// starts are released before, since the executor waits for agents
+		// that start.
+		release, err := procs.stop(slices.Collect(maps.Keys(procs.running()))...)
+		if err == nil {
+			release()
+		}
+		return errors.Join(err, acp.Close())
+	}, nil
 }
 
 // countedTurn counts each turn in the agent process of its conversation
