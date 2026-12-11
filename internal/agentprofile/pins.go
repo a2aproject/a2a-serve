@@ -131,7 +131,7 @@ func PrepareHome(spec Spec) error {
 func checkPaths(spec Spec) error {
 	var roots []writableRoot
 	paths := slices.Clone(spec.Hidden)
-	for _, m := range spec.Mounts {
+	for _, m := range hostMounts(spec) {
 		paths = append(paths, m.Src)
 		if !m.ReadOnly {
 			roots = append(roots, writableRoot{src: m.Src, resolved: fsutil.ResolvePath(m.Src)})

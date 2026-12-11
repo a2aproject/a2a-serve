@@ -32,14 +32,15 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/projectfiles"
 )
 
-// fakeCallers describes the processes of fixed keys, and admits every
-// turn, as admit does if set.
+// fakeCallers describes the processes of fixed keys, gives every new
+// conversation key, and admits every turn, as admit does if set.
 type fakeCallers struct {
+	key   string
 	envs  map[string]Environment
 	admit func(ctx context.Context, key string, execCtx *a2asrv.ExecutorContext) (func(), error)
 }
 
-func (c fakeCallers) Key(context.Context, string) (string, error) { return "", nil }
+func (c fakeCallers) Key(context.Context, string) (string, error) { return c.key, nil }
 
 func (c fakeCallers) Environment(_ context.Context, key string) (Environment, error) {
 	env, ok := c.envs[key]

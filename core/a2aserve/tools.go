@@ -138,3 +138,26 @@ func decideTools(ds []ToolDecider) agentrun.DecideTool {
 		return agentrun.Decision{}, false, nil
 	}
 }
+
+// asksCommands reports whether the agent asks before every shell command
+// so that ds see it, since some agents run read-only commands, and those a
+// skill allows, without asking. A decider other than ToolRules may decide
+// any command, and ToolRules only while it denies some.
+func asksCommands(ds []ToolDecider) bool {
+	for _, d := range ds {
+		switch d := d.(type) {
+		case nil:
+		case ToolRules:
+			if toolrules.DeniesCommands(d.Deny) {
+				return true
+			}
+		case *ToolRules:
+			if d != nil && toolrules.DeniesCommands(d.Deny) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}

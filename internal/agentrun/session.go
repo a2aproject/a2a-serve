@@ -58,7 +58,7 @@ func (r *Runner) sessionParams(ctx context.Context, execCtx *a2asrv.ExecutorCont
 	// follows the rules and gets the MCP servers added since the agent
 	// process started.
 	if r.rt.isolated() {
-		if _, err := r.policies.write(r.cfg.Profile, r.askCommands(), key != "", names); err != nil {
+		if _, err := r.policies.write(r.cfg.Profile, r.askCommands(), env.process().LockHome, names); err != nil {
 			return a2aacp.SessionParams{}, err
 		}
 	}
@@ -67,9 +67,10 @@ func (r *Runner) sessionParams(ctx context.Context, execCtx *a2asrv.ExecutorCont
 
 // sessionMCP returns the params of a session in the workspace ws of a
 // process with env, with the MCP servers it gets: those of env, then those
-// of the workspace. It returns the names of the servers.
-func (r *Runner) sessionMCP(ctx context.Context, ws string, env Environment) (a2aacp.SessionParams, []string, error) {
-	params := a2aacp.SessionParams{Cwd: ws}
+// of the workspace. It returns the names of the servers, which tool calls
+// may come from.
+func (r *Runner) sessionMCP(ctx context.Context, ws workspacePaths, env Environment) (a2aacp.SessionParams, []string, error) {
+	params := a2aacp.SessionParams{Cwd: ws.seen}
 	var names []string
 	for _, srv := range env.MCPServers {
 		if err := checkCallerMCP(srv, names); err != nil {
@@ -82,8 +83,7 @@ func (r *Runner) sessionMCP(ctx context.Context, ws string, env Environment) (a2
 		params.MCPServers = append(params.MCPServers, raw)
 		names = append(names, srv.Name)
 	}
-	r.callerMCP.add(names...)
-	found := r.workspaceMCP(ctx, ws, env)
+	found := r.workspaceMCP(ctx, ws.dir, env)
 	vars := env.process().MCPVars
 	if vars == nil {
 		vars = projectfiles.EnvVars(env.Env, nil)
@@ -117,17 +117,18 @@ func (r *Runner) sessionMCP(ctx context.Context, ws string, env Environment) (a2
 		}
 		params.MCPServers = append(params.MCPServers, raw)
 	}
+	r.callerMCP.add(names...)
 	return params, names, nil
 }
 
 // workspaceMCP returns the MCP servers of the .mcp.json that sessions of
-// a process with env get, in the workspace ws.
-func (r *Runner) workspaceMCP(ctx context.Context, ws string, env Environment) []projectfiles.MCPServer {
+// a process with env get, in the workspace whose host directory is dir.
+func (r *Runner) workspaceMCP(ctx context.Context, dir string, env Environment) []projectfiles.MCPServer {
 	proc := env.process()
 	if proc.NoMCP {
 		return nil
 	}
-	src := ws
+	src := dir
 	if proc.MCPDir != "" {
 		src = proc.MCPDir
 	}
@@ -160,10 +161,14 @@ func checkCallerMCP(srv projectfiles.MCPServer, taken []string) error {
 
 // toolServerNames returns the names of the MCP servers that tool calls
 // may come from: those of the workspace of the agent's settings, and
-// those that sessions got from Environments.
+// those that sessions got.
 func (r *Runner) toolServerNames() []string {
 	return append(r.mcpServerNames(), r.callerMCP.list()...)
 }
+
+// ToolServers returns the names of the MCP servers that tool calls may
+// come from.
+func (r *Runner) ToolServers() []string { return r.toolServerNames() }
 
 // nameSet is a set of names that only grows, as sessions with them may
 // live as long as the runner.

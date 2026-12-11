@@ -784,6 +784,53 @@ func TestPrepareDockerWorkspaceAtAContainerPath(t *testing.T) {
 	}
 }
 
+func TestPrepareDockerWorkspaceSrcChecks(t *testing.T) {
+	sandboxtest.FakeDocker(t, runningDocker)
+	tests := []struct {
+		name string
+		// setup returns the workspace source and the extra mounts, with
+		// outside a directory out of every mount.
+		setup   func(t *testing.T, outside string) (string, []Mount)
+		wantErr string
+	}{
+		{
+			name: "source through a symlink in a writable mount",
+			setup: func(t *testing.T, outside string) (string, []Mount) {
+				data := t.TempDir()
+				link := symlink(t, outside, filepath.Join(data, "link"))
+				return link, []Mount{{Src: data, Dst: "/data"}}
+			},
+			wantErr: "goes through the symlink",
+		},
+		{
+			name: "symlinked .mcp.json",
+			setup: func(t *testing.T, outside string) (string, []Mount) {
+				src := t.TempDir()
+				symlink(t, filepath.Join(outside, "mcp.json"), filepath.Join(src, projectfiles.MCPFile))
+				return src, nil
+			},
+			wantErr: "is a symlink",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			src, extra := tc.setup(t, t.TempDir())
+			_, err := Prepare(context.Background(), Spec{
+				Profile:      claude{},
+				Base:         sandboxrt.Spec{Name: "a2a-test"},
+				Mounts:       append([]Mount{{Src: "/a2a-test-workspace", Dst: "/a2a-test-workspace"}}, extra...),
+				WorkspaceSrc: src,
+				Home:         t.TempDir(),
+				Backend:      sandboxrt.NewDocker(sandboxrt.DockerConfig{EnvDir: t.TempDir()}),
+				MCPMask:      filepath.Join(t.TempDir(), "mcp-mask.json"),
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Prepare() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestPrepareDockerRefusesServedWithoutBoundary(t *testing.T) {
 	sandboxtest.FakeDocker(t, runningDocker)
 	ws := t.TempDir()
