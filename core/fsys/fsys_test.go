@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -361,6 +362,8 @@ func TestRename(t *testing.T) {
 		{name: "file over a directory", from: "a.txt", to: "dir", wantErr: true},
 		{name: "directory into itself", from: "dir", to: "dir/sub/x", wantErr: true},
 		{name: "missing", from: "missing", to: "x", wantErr: true},
+		{name: "file to itself", from: "a.txt", to: "a.txt", want: map[string]string{"a.txt": "a"}},
+		{name: "directory to itself", from: "dir", to: "dir", want: map[string]string{"dir/c.txt": "c"}},
 	}
 	forEach(t, func(t *testing.T, newFS func(int) fsys.FS) {
 		for _, tc := range tests {
@@ -607,6 +610,48 @@ func TestDirSeesOutsideChanges(t *testing.T) {
 	}
 	if diff := cmp.Diff([]entry{{Path: "outside.txt", Size: 1}}, entries(got), cmpopts.IgnoreFields(entry{}, "Mode")); diff != "" {
 		t.Fatalf("FS.Changes() wrong changes (-want +got) diff = %s", diff)
+	}
+}
+
+func TestDirChangesSurvivesDirectoriesRemovedWhileItLooks(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	f := fsys.NewDir(root, 100, 100_000, time.Hour)
+	_, cursor := changes(t, f, "")
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			for i := range 20 {
+				if err := os.MkdirAll(filepath.Join(root, "a", strconv.Itoa(i), "b", "c"), 0o755); err != nil {
+					t.Errorf("os.MkdirAll() error = %v", err)
+					return
+				}
+			}
+			if err := os.RemoveAll(filepath.Join(root, "a")); err != nil {
+				t.Errorf("os.RemoveAll() error = %v", err)
+				return
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		ctx, cancel := context.WithTimeout(context.Background(), 0)
+		_, next, err := f.Changes(ctx, cursor)
+		cancel()
+		if err != nil {
+			t.Fatalf("FS.Changes() while directories go error = %v", err)
+		}
+		cursor = next
 	}
 }
 

@@ -314,6 +314,9 @@ func (m *masked) OpenRange(ctx context.Context, p string, offset, length int64) 
 	case private:
 		return fsys.OpenRange(ctx, m.privateTree, p, offset, length)
 	case fixed:
+		if offset < 0 {
+			return nil, &fs.PathError{Op: "open", Path: p, Err: fmt.Errorf("%w: negative offset", fs.ErrInvalid)}
+		}
 		if _, err := m.tree.Stat(ctx, p); err != nil {
 			return nil, err
 		}
@@ -504,19 +507,26 @@ func (m *masked) checkRemovable(ctx context.Context, p string) error {
 	return nil
 }
 
+// Changes waits past the changes that it leaves out, as the tree waits
+// when nothing changed.
 func (m *masked) Changes(ctx context.Context, cursor string) ([]fsys.Info, string, error) {
-	changes, next, err := m.tree.Changes(ctx, cursor)
-	out := changes[:0]
-	for _, c := range changes {
-		switch m.classify(c.Path).kind {
-		case plain:
-			out = append(out, c)
-		case fixed:
-			if !c.Removed {
-				c = m.fixedInfo(c)
+	for {
+		changes, next, err := m.tree.Changes(ctx, cursor)
+		out := changes[:0]
+		for _, c := range changes {
+			switch m.classify(c.Path).kind {
+			case plain:
+				out = append(out, c)
+			case fixed:
+				if !c.Removed {
+					c = m.fixedInfo(c)
+				}
+				out = append(out, c)
 			}
-			out = append(out, c)
 		}
+		if err != nil || len(out) > 0 || len(changes) == 0 || cursor == "" || ctx.Err() != nil {
+			return out, next, err
+		}
+		cursor = next
 	}
-	return out, next, err
 }

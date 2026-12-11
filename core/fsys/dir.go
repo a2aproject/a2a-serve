@@ -486,9 +486,14 @@ func (d *dir) compare() error {
 	})
 }
 
-// walk adds the entries under the directory p to into.
+// walk adds the entries under the directory p to into. A directory below
+// the root that goes while it looks, which Remove and Rename don't wait
+// for, has no entries; the next comparison sees it gone.
 func (d *dir) walk(r hostRoot, p string, into map[string]Info) error {
 	entries, err := readDir(r, p)
+	if p != "." && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDir)) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}

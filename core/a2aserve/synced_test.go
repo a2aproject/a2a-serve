@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,10 +235,11 @@ func TestTurnSyncedKeepsTheTreesVersionOnConflict(t *testing.T) {
 		name      string
 		treeEdit  func(t *testing.T, tree fsys.FS)
 		localEdit func(t *testing.T, local fsys.FS)
-		// betweenTurns makes both edits before BeforeTurn.
-		betweenTurns bool
-		want         map[string]string
-		wantPaths    []string
+		// betweenTurns makes both edits before BeforeTurn, and resync
+		// makes that BeforeTurn find the tree's feed past its cursor.
+		betweenTurns, resync bool
+		want                 map[string]string
+		wantPaths            []string
 	}{
 		{
 			name:         "both change a file between turns",
@@ -299,6 +301,54 @@ func TestTurnSyncedKeepsTheTreesVersionOnConflict(t *testing.T) {
 			wantPaths: []string{"f.txt"},
 		},
 		{
+			name:         "tree removes a directory the agent added to across a resync",
+			treeEdit:     func(t *testing.T, tree fsys.FS) { remove(t, tree, "d") },
+			localEdit:    func(t *testing.T, local fsys.FS) { put(t, local, "d/mine.txt", "mine", 0o644) },
+			betweenTurns: true,
+			resync:       true,
+			want:         map[string]string{"f.txt": "-rw-r--r-- base"},
+			wantPaths:    []string{"d"},
+		},
+		{
+			name:         "tree removes what the agent changed across a resync",
+			treeEdit:     func(t *testing.T, tree fsys.FS) { remove(t, tree, "f.txt") },
+			localEdit:    func(t *testing.T, local fsys.FS) { put(t, local, "f.txt", "mine", 0o644) },
+			betweenTurns: true,
+			resync:       true,
+			want:         map[string]string{"d": "dir", "d/a.txt": "-rw-r--r-- a"},
+			wantPaths:    []string{"f.txt"},
+		},
+		{
+			name: "tree replaces a file the agent changed with a directory between turns",
+			treeEdit: func(t *testing.T, tree fsys.FS) {
+				remove(t, tree, "f.txt")
+				put(t, tree, "f.txt/new.txt", "theirs", 0o644)
+			},
+			localEdit:    func(t *testing.T, local fsys.FS) { put(t, local, "f.txt", "mine", 0o644) },
+			betweenTurns: true,
+			want:         map[string]string{"f.txt": "dir", "f.txt/new.txt": "-rw-r--r-- theirs", "d": "dir", "d/a.txt": "-rw-r--r-- a"},
+			wantPaths:    []string{"f.txt"},
+		},
+		{
+			name: "tree replaces a file the agent changed with a directory across a resync",
+			treeEdit: func(t *testing.T, tree fsys.FS) {
+				remove(t, tree, "f.txt")
+				put(t, tree, "f.txt/new.txt", "theirs", 0o644)
+			},
+			localEdit:    func(t *testing.T, local fsys.FS) { put(t, local, "f.txt", "mine", 0o644) },
+			betweenTurns: true,
+			resync:       true,
+			want:         map[string]string{"f.txt": "dir", "f.txt/new.txt": "-rw-r--r-- theirs", "d": "dir", "d/a.txt": "-rw-r--r-- a"},
+			wantPaths:    []string{"f.txt"},
+		},
+		{
+			name:      "agent removes a directory the tree changed a file in",
+			treeEdit:  func(t *testing.T, tree fsys.FS) { put(t, tree, "d/a.txt", "theirs", 0o644) },
+			localEdit: func(t *testing.T, local fsys.FS) { remove(t, local, "d") },
+			want:      map[string]string{"f.txt": "-rw-r--r-- base", "d": "dir", "d/a.txt": "-rw-r--r-- theirs"},
+			wantPaths: []string{"d/a.txt"},
+		},
+		{
 			name:      "both create a file",
 			treeEdit:  func(t *testing.T, tree fsys.FS) { put(t, tree, "new.txt", "theirs", 0o644) },
 			localEdit: func(t *testing.T, local fsys.FS) { put(t, local, "new.txt", "mine", 0o755) },
@@ -338,7 +388,7 @@ func TestTurnSyncedKeepsTheTreesVersionOnConflict(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tree := fsys.Memory()
+			tree := &resyncTree{FS: fsys.Memory()}
 			put(t, tree, "f.txt", "base", 0o644)
 			put(t, tree, "d/a.txt", "a", 0o644)
 			att, local := attachSynced(t, tree, t.TempDir(), "a")
@@ -350,6 +400,7 @@ func TestTurnSyncedKeepsTheTreesVersionOnConflict(t *testing.T) {
 			}
 			tc.localEdit(t, local)
 			tc.treeEdit(t, tree)
+			tree.resync.Store(tc.resync)
 			if tc.betweenTurns {
 				if err := att.BeforeTurn(ctx); err != nil {
 					t.Fatalf("BeforeTurn() error = %v", err)
@@ -382,6 +433,24 @@ func TestTurnSyncedKeepsTheTreesVersionOnConflict(t *testing.T) {
 			}
 		})
 	}
+}
+
+// resyncTree is a tree whose next Changes fails with fsys.ErrResync once
+// resync is set, as when its feed no longer reaches the cursor.
+type resyncTree struct {
+	fsys.FS
+	resync atomic.Bool
+}
+
+func (r *resyncTree) Changes(ctx context.Context, cursor string) ([]fsys.Info, string, error) {
+	if cursor == "" || !r.resync.Swap(false) {
+		return r.FS.Changes(ctx, cursor)
+	}
+	_, next, err := r.FS.Changes(ctx, "")
+	if err != nil {
+		return nil, "", err
+	}
+	return nil, next, fmt.Errorf("%w: %q", fsys.ErrResync, cursor)
 }
 
 func TestTurnSyncedTakesIdenticalChangesWithoutConflict(t *testing.T) {
@@ -756,6 +825,138 @@ func TestTurnSyncedRemovesBeforeItWritesToAFullTree(t *testing.T) {
 	}
 	if err := att.Release(); err != nil {
 		t.Fatalf("Release() error = %v", err)
+	}
+}
+
+func TestTurnSyncedRetriesAFullTreeAfterAConflict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tree := fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 6})
+	put(t, tree, "old.txt", "0123", 0o644)
+	put(t, tree, "d/a.txt", "a", 0o644)
+	att, local := attachSynced(t, tree, t.TempDir(), "a")
+	if err := att.BeforeTurn(ctx); err != nil {
+		t.Fatalf("BeforeTurn() error = %v", err)
+	}
+	put(t, local, "d/mine.txt", "m", 0o644)
+	remove(t, local, "old.txt")
+	put(t, local, "new.txt", "01234", 0o644)
+	remove(t, tree, "d")
+
+	err := att.AfterTurn(ctx)
+
+	conflict, ok := errors.AsType[*a2aserve.SyncConflictError](err)
+	if !ok || errors.Is(err, fsys.ErrFull) || errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("AfterTurn() error = %v, want only a SyncConflictError", err)
+	}
+	if diff := cmp.Diff([]string{"d"}, conflict.Paths); diff != "" {
+		t.Fatalf("AfterTurn() wrong conflicts (-want +got) diff = %s", diff)
+	}
+	want := map[string]string{"new.txt": "-rw-r--r-- 01234"}
+	if diff := cmp.Diff(want, snapshot(t, tree)); diff != "" {
+		t.Fatalf("tree after the turn wrong entries (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(want, snapshot(t, local)); diff != "" {
+		t.Fatalf("directory after the turn wrong entries (-want +got) diff = %s", diff)
+	}
+	if err := att.Release(); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+}
+
+func TestTurnSyncedStoresWhatAFullTreeTook(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tree, root := fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 6}), t.TempDir()
+	att, local := attachSynced(t, tree, root, "a")
+	if err := att.BeforeTurn(ctx); err != nil {
+		t.Fatalf("BeforeTurn() error = %v", err)
+	}
+	put(t, local, "a.txt", "a", 0o644)
+	put(t, local, "big.txt", "0123456789", 0o644)
+	if err := att.AfterTurn(ctx); !errors.Is(err, fsys.ErrFull) {
+		t.Fatalf("AfterTurn() error = %v, want %v", err, fsys.ErrFull)
+	}
+	remove(t, local, "big.txt")
+	put(t, tree, "a.txt", "b", 0o644)
+
+	att, local = attachSynced(t, tree, root, "a")
+	if err := att.BeforeTurn(ctx); err != nil {
+		t.Fatalf("BeforeTurn() after the next Attach() error = %v", err)
+	}
+	if err := att.AfterTurn(ctx); err != nil {
+		t.Fatalf("AfterTurn() after the next Attach() error = %v, want nil", err)
+	}
+
+	want := map[string]string{"a.txt": "-rw-r--r-- b"}
+	if diff := cmp.Diff(want, snapshot(t, local)); diff != "" {
+		t.Fatalf("directory after the next Attach() wrong entries (-want +got) diff = %s", diff)
+	}
+	if err := att.Release(); err != nil {
+		t.Fatalf("Release() error = %v", err)
+	}
+}
+
+func TestTurnSyncedKeepsTheAgentDirectoriesOfTheTree(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		localEdit func(t *testing.T, local fsys.FS)
+		wantPaths []string
+		wantLocal map[string]string
+	}{
+		{
+			name:      "agent removes the directory",
+			localEdit: func(t *testing.T, local fsys.FS) { remove(t, local, "d") },
+			wantLocal: map[string]string{},
+		},
+		{
+			name: "agent replaces the directory with a file",
+			localEdit: func(t *testing.T, local fsys.FS) {
+				remove(t, local, "d")
+				put(t, local, "d", "mine", 0o644)
+			},
+			wantPaths: []string{"d"},
+			wantLocal: map[string]string{"d": "dir", "d/x.txt": "-rw-r--r-- x", "d/e": "dir"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			tree := fsys.Memory()
+			put(t, tree, "d/x.txt", "x", 0o644)
+			put(t, tree, "d/e/.a2a/config.yaml", "config", 0o644)
+			att, local := attachSynced(t, tree, t.TempDir(), "a")
+			if err := att.BeforeTurn(ctx); err != nil {
+				t.Fatalf("BeforeTurn() error = %v", err)
+			}
+			tc.localEdit(t, local)
+
+			err := att.AfterTurn(ctx)
+
+			var gotPaths []string
+			if conflict, ok := errors.AsType[*a2aserve.SyncConflictError](err); ok {
+				gotPaths = conflict.Paths
+			} else if err != nil {
+				t.Fatalf("AfterTurn() error = %v", err)
+			}
+			if diff := cmp.Diff(tc.wantPaths, gotPaths); diff != "" {
+				t.Fatalf("AfterTurn() wrong conflicts (-want +got) diff = %s", diff)
+			}
+			if got := snapshot(t, tree)["d/e/.a2a/config.yaml"]; got != "-rw-r--r-- config" {
+				t.Fatalf("tree d/e/.a2a/config.yaml after the turn = %q, want it kept", got)
+			}
+			if got, ok := snapshot(t, tree)["d/x.txt"]; ok == (tc.wantPaths == nil) {
+				t.Fatalf("tree d/x.txt after the turn = %q, want it only where the agent's change conflicts", got)
+			}
+			if diff := cmp.Diff(tc.wantLocal, snapshot(t, local)); diff != "" {
+				t.Fatalf("directory after the turn wrong entries (-want +got) diff = %s", diff)
+			}
+			if err := att.Release(); err != nil {
+				t.Fatalf("Release() error = %v", err)
+			}
+		})
 	}
 }
 

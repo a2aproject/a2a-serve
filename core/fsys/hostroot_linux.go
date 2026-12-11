@@ -189,6 +189,9 @@ func (r *fdRoot) Rename(oldname, newname string) error {
 	return r.at("rename", oldname, func(from int, oldBase string) error {
 		return r.at("rename", newname, func(to int, newBase string) error {
 			var st unix.Stat_t
+			if filepath.Clean(oldname) == filepath.Clean(newname) {
+				return unix.Fstatat(from, oldBase, &st, unix.AT_SYMLINK_NOFOLLOW)
+			}
 			if err := unix.Fstatat(to, newBase, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR {
 				return unix.EEXIST
 			}
