@@ -536,6 +536,7 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 			Bus:         s.bus,
 			Unattended:  s.unattended,
 			Budget:      s.budget,
+			GuestFiles:  chat.NewGuestFiles(chat.MaxGuestFiles, chat.MaxGuestFilesPerGuest, chat.GuestFilesWait),
 			Posted:      posted,
 			Config:      s.rt.Config,
 			TurnsEnded:  s.waitTurns,

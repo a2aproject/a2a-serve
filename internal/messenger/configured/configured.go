@@ -58,9 +58,10 @@ func All(cfg *agentdir.Config, secrets agentdir.Secrets, opts Options) ([]messen
 }
 
 // Validate checks the credentials of the messenger of kind configured in cfg,
-// such as a bot token, without starting it.
-func Validate(ctx context.Context, cfg *agentdir.Config, secrets agentdir.Secrets, kind string) error {
-	ch, err := New(cfg, secrets, kind, Options{})
+// such as a bot token, without starting it. saveSecret, like
+// [Options.SaveSecret], stores a secret that the check replaced.
+func Validate(ctx context.Context, cfg *agentdir.Config, secrets agentdir.Secrets, kind string, saveSecret func(name, value string) error) error {
+	ch, err := New(cfg, secrets, kind, Options{SaveSecret: saveSecret})
 	if err != nil {
 		return agenterr.Invalid(err)
 	}

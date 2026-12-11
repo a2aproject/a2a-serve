@@ -103,6 +103,7 @@ func (c *openAIClient) Transcribe(ctx context.Context, a Audio) (string, error) 
 		return "", err
 	}
 	var body bytes.Buffer
+	body.Grow(len(a.Data) + 1<<10)
 	w := multipart.NewWriter(&body)
 	fw, err := w.CreateFormFile("file", "audio."+ext)
 	if err != nil {

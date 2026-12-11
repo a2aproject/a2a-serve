@@ -411,6 +411,43 @@ func TestAddMessenger(t *testing.T) {
 	}
 }
 
+// rotatingMessenger is a messenger whose credentials check replaces a
+// secret, as an OAuth provider that rotates refresh tokens does.
+type rotatingMessenger struct {
+	fakeMessenger
+	rotate func() error
+}
+
+func (c *rotatingMessenger) Validate(context.Context) error { return c.rotate() }
+
+func TestAddMessengerKeepsRotatedSecret(t *testing.T) {
+	t.Parallel()
+	rt, d := newAgentRuntime(t, &agentdir.Config{Name: "coder", Harness: "opencode"})
+	hooks := Hooks{
+		NewMessenger: func(_ *agentdir.Config, _ agentdir.Secrets, kind string) (messenger.Messenger, error) {
+			return &rotatingMessenger{
+				fakeMessenger: fakeMessenger{kind: kind},
+				rotate:        func() error { return rt.ReplaceSecret("TELEGRAM_TOKEN", "tok-2") },
+			}, nil
+		},
+	}
+	s, _ := newServiceWith(t, rt, hooks)
+	req := controlapi.MessengerRequest{Kind: agentdir.MessengerTelegram, Token: "secret:TELEGRAM_TOKEN", Secrets: agentdir.Secrets{"TELEGRAM_TOKEN": "tok-1"}}
+
+	if _, err := s.AddMessenger(context.Background(), req); err != nil {
+		t.Fatalf("AddMessenger() error = %v", err)
+	}
+
+	secrets, err := d.LoadSecrets()
+	if err != nil {
+		t.Fatalf("LoadSecrets() error = %v", err)
+	}
+	got := []string{secrets["TELEGRAM_TOKEN"], rt.Secrets()["TELEGRAM_TOKEN"]}
+	if diff := cmp.Diff([]string{"tok-2", "tok-2"}, got); diff != "" {
+		t.Fatalf("AddMessenger() secrets in the file and the runtime wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestDeleteMessenger(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

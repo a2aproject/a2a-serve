@@ -53,6 +53,11 @@ const (
 	// maxConvs bounds the conversations kept; the least recently active
 	// ones are forgotten.
 	maxConvs = 200
+	// maxCatchUps bounds the conversations that catch up at once after a
+	// reconnect.
+	maxCatchUps = 4
+	// interactionPrefix starts the message IDs of interactions.
+	interactionPrefix = "int:"
 )
 
 // Messenger is a Discord bot.
@@ -88,6 +93,9 @@ type Messenger struct {
 	catching map[string]uint64
 	// catchUps counts the catch-ups started.
 	catchUps uint64
+	// catchUpSlots holds a place for each conversation reading its missed
+	// messages.
+	catchUpSlots chan struct{}
 
 	// cursorMu serializes updates of the last message seen of conversations.
 	cursorMu sync.Mutex
@@ -97,6 +105,8 @@ var (
 	_ messenger.Messenger = (*Messenger)(nil)
 	_ messenger.Describer = (*Messenger)(nil)
 	_ messenger.Validator = (*Messenger)(nil)
+	_ messenger.Linker    = (*Messenger)(nil)
+	_ messenger.Admitter  = (*Messenger)(nil)
 )
 
 // noMentions keeps agent output from pinging users, roles or @everyone.
@@ -112,7 +122,7 @@ func newMessenger(token string, kv messenger.KV, commands []messenger.Command, c
 	return &Messenger{
 		token: token, kv: kv, commands: commands, queue: newOrderedQueue(),
 		threadRetry: 500 * time.Millisecond, catchUpRetry: catchUpRetry,
-		catching: map[string]uint64{},
+		catching: map[string]uint64{}, catchUpSlots: make(chan struct{}, maxCatchUps),
 	}
 }
 
@@ -126,10 +136,13 @@ func (c *Messenger) Caps() messenger.Caps {
 
 // connect creates the session once it succeeds; failures are retried on the
 // next call, so that a brief outage doesn't break the messenger for good.
+// It checks the token outside the lock, so that a slow check doesn't hold
+// up other callers; concurrent calls may each check it.
 func (c *Messenger) connect() error {
 	c.connMu.Lock()
-	defer c.connMu.Unlock()
-	if c.s != nil {
+	connected := c.s != nil
+	c.connMu.Unlock()
+	if connected {
 		return nil
 	}
 	s, err := discordgo.New("Bot " + c.token)
@@ -149,7 +162,11 @@ func (c *Messenger) connect() error {
 	s.AddHandler(c.onDisconnect)
 	s.AddHandler(c.onMessage)
 	s.AddHandler(c.onInteraction)
-	c.s, c.me = s, me
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.s == nil {
+		c.s, c.me = s, me
+	}
 	return nil
 }
 
@@ -382,18 +399,7 @@ func permanent(err error) bool {
 // couldn't read the messages or tell what kind of channel conv is, and
 // errStopped if the messenger stopped first.
 func (c *Messenger) catchUp(s restAPI, st *discordgo.State, conv, last string) error {
-	msgs, skipped, err := missed(s, conv, last)
-	if err != nil {
-		return err
-	}
-	if skipped > 0 {
-		slog.Warn("discord: catching up on the newest missed messages only; older ones are skipped",
-			"messenger", conv, "read", len(msgs), "skipped_at_least", skipped)
-	}
-	if len(msgs) == 0 {
-		return nil
-	}
-	direct, err := isDirect(s, st, conv)
+	msgs, direct, err := c.readMissed(s, st, conv, last)
 	if err != nil {
 		return err
 	}
@@ -408,6 +414,37 @@ func (c *Messenger) catchUp(s restAPI, st *discordgo.State, conv, last string) e
 }
 
 var errStopped = errors.New("discord: stopped")
+
+// readMissed returns the messages of conv after last, and whether conv is a
+// direct message channel. It waits for a catch-up slot, so that a reconnect
+// doesn't send a request for every conversation at once.
+func (c *Messenger) readMissed(s restAPI, st *discordgo.State, conv, last string) ([]*discordgo.Message, bool, error) {
+	c.mu.Lock()
+	ctx := c.ctx
+	c.mu.Unlock()
+	select {
+	case c.catchUpSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false, errStopped
+	}
+	defer func() { <-c.catchUpSlots }()
+	msgs, skipped, err := missed(s, conv, last)
+	if err != nil {
+		return nil, false, err
+	}
+	if skipped > 0 {
+		slog.Warn("discord: catching up on the newest missed messages only; older ones are skipped",
+			"messenger", conv, "read", len(msgs), "skipped_at_least", skipped)
+	}
+	if len(msgs) == 0 {
+		return nil, false, nil
+	}
+	direct, err := isDirect(s, st, conv)
+	if err != nil {
+		return nil, false, err
+	}
+	return msgs, direct, nil
+}
 
 // missed returns the newest messages of conv after last, up to
 // maxCatchUpMessages, oldest first. If older ones are left unread, it also
@@ -494,9 +531,20 @@ func newer(msgID string) func(old string, ok bool) bool {
 // trackSent starts the catch-up cursor of a conversation with a message the
 // bot sent. It never moves a cursor: messages that arrived while the bot was
 // disconnected are older than its replies and must still be caught up on.
+// It tracks only conversations that a sender who was let in started, so
+// that replies to strangers don't push others out.
 func (c *Messenger) trackSent(conv, msgID string) {
+	if !c.tracked(conv) {
+		return
+	}
 	c.setCursor(conv, msgID, func(_ string, ok bool) bool { return !ok })
 	c.remember(conv)
+}
+
+func (c *Messenger) tracked(conv string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Contains(c.convs, conv)
 }
 
 func (c *Messenger) setCursor(conv, msgID string, replace func(old string, ok bool) bool) {
@@ -623,8 +671,35 @@ func (c *Messenger) handleMessage(s threadStarter, m *discordgo.Message, direct 
 	if !c.deliver(in) {
 		return false
 	}
-	c.trackInbound(m.ChannelID, m.ID)
+	// A conversation is tracked once a sender in it is let in, so that
+	// strangers can't push the conversations of others out. Once tracked,
+	// every message moves its cursor, so that catching up doesn't deliver
+	// refused messages again.
+	if c.tracked(m.ChannelID) {
+		c.trackInbound(m.ChannelID, m.ID)
+	}
 	return true
+}
+
+// Admitted implements [messenger.Admitter]: it tracks the conversation of a
+// message whose sender was let in.
+func (c *Messenger) Admitted(_ context.Context, in messenger.Inbound) {
+	if strings.HasPrefix(in.MessageID, interactionPrefix) {
+		return
+	}
+	c.trackInbound(string(in.Conv), in.MessageID)
+}
+
+// Linked implements [messenger.Linker]: it tracks the conversation of a
+// join message, which skipped [messenger.Inbound.Prepare]. A slash command
+// has no message to move the cursor to.
+func (c *Messenger) Linked(_ context.Context, in messenger.Inbound) error {
+	if strings.HasPrefix(in.MessageID, interactionPrefix) {
+		c.remember(string(in.Conv))
+		return nil
+	}
+	c.trackInbound(string(in.Conv), in.MessageID)
+	return nil
 }
 
 // startThread starts the thread of a conversation under m, trying again a
@@ -715,7 +790,7 @@ func (c *Messenger) onInteraction(s *discordgo.Session, i *discordgo.Interaction
 	}
 	in := messenger.Inbound{
 		Messenger: c.Name(),
-		MessageID: "int:" + i.ID,
+		MessageID: interactionPrefix + i.ID,
 		Identity:  "discord:" + user.ID,
 		Name:      user.Username,
 		Conv:      messenger.ConvKey(i.ChannelID),

@@ -15,6 +15,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -58,7 +59,9 @@ type ChatTurns struct {
 	budget     Budget
 	// downloads holds a place for each message being prepared.
 	downloads chan struct{}
-	config    func() *agentdir.Config
+	// guestFiles limits the attachments that guests' messages hold.
+	guestFiles *GuestFiles
+	config     func() *agentdir.Config
 	// turnsEnded returns once the turns that a stop ended stored their
 	// final events.
 	turnsEnded func(context.Context)
@@ -85,6 +88,9 @@ type ChatTurnsDeps struct {
 	// Budget is the budget of guests, which is checked before
 	// their attachments are downloaded.
 	Budget Budget
+	// GuestFiles limits the attachments that guests' messages hold while
+	// they wait for and run their turns.
+	GuestFiles *GuestFiles
 	// Posted are the turns posted into contexts, waiting to be sent.
 	Posted *PostedTurns
 	// Config returns the current config of the agent.
@@ -130,6 +136,7 @@ func NewChatTurns(deps ChatTurnsDeps) *ChatTurns {
 		unattended: deps.Unattended,
 		budget:     deps.Budget,
 		downloads:  make(chan struct{}, maxDownloads),
+		guestFiles: deps.GuestFiles,
 		posted:     deps.Posted,
 		config:     deps.Config,
 		turnsEnded: deps.TurnsEnded,
@@ -285,10 +292,24 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 	if !c.firstSeen(ctx, in) {
 		return
 	}
+	if a, ok := ch.(messenger.Admitter); ok {
+		a.Admitted(ctx, in)
+	}
 	arrivedIn := in.Conv
 	if in.Prepare != nil && !c.prepare(ctx, ch, &in, p) {
 		return
 	}
+	releaseFiles, ok := c.takeGuestFiles(ctx, ch, &in, p)
+	if !ok {
+		return
+	}
+	// The files are given back when the turn that took the message ends.
+	ownFiles := true
+	defer func() {
+		if ownFiles {
+			releaseFiles()
+		}
+	}()
 	// A message that started a conversation of its own, such as a Discord
 	// thread, waits in that conversation's line from now on.
 	if in.Conv != arrivedIn {
@@ -321,10 +342,16 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 		return
 	}
 
-	batch := c.queue.waitTurn(t, &waitingMessage{in: in, p: p})
+	batch := c.queue.waitTurn(t, &waitingMessage{in: in, p: p, releaseFiles: releaseFiles})
 	if batch == nil {
+		ownFiles = false
 		return
 	}
+	defer func() {
+		for _, m := range batch[1:] {
+			m.releaseFiles()
+		}
+	}()
 	last := batch[len(batch)-1].in
 	if ctx.Err() != nil {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.stopGrace())
@@ -364,6 +391,9 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 type waitingMessage struct {
 	in messenger.Inbound
 	p  auth.Principal
+	// releaseFiles gives back what the message's attachments hold of the
+	// guests' budget, or does nothing.
+	releaseFiles func()
 }
 
 // joins reports whether next may reach the agent in the same turn as m:
@@ -418,6 +448,44 @@ func (c *ChatTurns) prepare(ctx context.Context, ch messenger.Messenger, in *mes
 	}
 	c.reply(ctx, ch, *in, notice)
 	return in.Text != "" || len(in.Files) > 0
+}
+
+// takeGuestFiles charges the attachments of a guest's message to the
+// budget of guests' files, file by file. It drops the files that don't fit,
+// and tells the sender. It reports false if nothing of the message is left.
+func (c *ChatTurns) takeGuestFiles(ctx context.Context, ch messenger.Messenger, in *messenger.Inbound, p auth.Principal) (func(), bool) {
+	if p.Role != auth.RoleGuest || len(in.Files) == 0 {
+		return func() {}, true
+	}
+	var releases []func()
+	var kept []messenger.File
+	var dropped []string
+	for _, f := range in.Files {
+		release, err := c.guestFiles.take(ctx, in.Messenger+"\x00"+in.Identity, int64(len(f.Data)))
+		if err != nil {
+			dropped = append(dropped, cmp.Or(f.Name, "file"))
+			continue
+		}
+		releases = append(releases, release)
+		kept = append(kept, f)
+	}
+	in.Files = kept
+	release := func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+	if len(dropped) == 0 {
+		return release, true
+	}
+	over := (&messenger.TooLargeError{Limit: c.guestFiles.perGuest}).Over()
+	notice := "⚠ The agent doesn't see " + strings.Join(dropped, ", ") + ": guests' attachments are " + over + " per guest, or the server holds too many of them right now. Send them again once the agent answers."
+	c.reply(ctx, ch, *in, notice)
+	if in.Text == "" && len(in.Files) == 0 {
+		release()
+		return nil, false
+	}
+	return release, true
 }
 
 // canContinue reports whether p's message continues the task: p started it

@@ -101,6 +101,8 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Guest tasks running at once | 2, for the public URL and for each messenger |
 | Attachments of guest tasks | 1 GiB in all. Past that, the oldest finished guest tasks show `[attachment unavailable]`. |
 | Guest request bodies the public URL holds at once | 64 MiB. A request past that waits up to 30 seconds, then fails with 503. |
+| Attachments of guest messages in chats | 32 MiB for one guest's waiting and running messages, and 64 MiB for all guests across messengers. A guest's first waiting message waits up to 30 seconds for room. The agent gets the message without the files that don't fit, and the guest is told which ones. |
+| Guest messages in one turn | 10. Later messages start the next turn, which counts as a new guest task. |
 
 ## Messengers
 
@@ -117,6 +119,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Size of a recording | 25 MiB, 14 MiB with `gemini`, and the attachment size of the messenger |
 | Length of a recording | 5 minutes |
 | Formats of a recording | Ogg Opus, MP3 and WAV. Owners can send other formats, which aren't measured. |
+| ID3 tag of an MP3 recording | 1 MiB. Only owners can send an MP3 with a larger tag. |
 | Recordings in one message | 10 |
 | Call of the speech service | 60 seconds |
 | Speech calls of one person | 60 an hour, transcriptions and voice replies together. Guests share 60 an hour, for the public URL and for each messenger. Owners have no limit. |

@@ -443,10 +443,16 @@ func (s *Service) addMessenger(ctx context.Context, req controlapi.MessengerRequ
 	if err != nil {
 		return nil, agenterr.Invalid(err)
 	}
+	before := s.deps.Runtime.Secrets()
 	if err := messenger.Validate(ctx, ch); err != nil {
 		return nil, err
 	}
-	if err := s.deps.Runtime.SaveSecrets(req.Secrets); err != nil {
+	// The check may have replaced a secret, such as a rotated OAuth refresh
+	// token, which the request's value must not overwrite.
+	toSave := maps.Clone(req.Secrets)
+	after := s.deps.Runtime.Secrets()
+	maps.DeleteFunc(toSave, func(name, _ string) bool { return after[name] != before[name] })
+	if err := s.deps.Runtime.SaveSecrets(toSave); err != nil {
 		return nil, err
 	}
 	if err := s.deps.Runtime.Update(func(c *agentdir.Config) error { return c.SetMessenger(req.Kind, req.Token, req.Email) }); err != nil {
@@ -462,7 +468,7 @@ func (s *Service) newMessenger(cfg *agentdir.Config, secrets agentdir.Secrets, k
 	if s.deps.Hooks.NewMessenger != nil {
 		return s.deps.Hooks.NewMessenger(cfg, secrets, kind)
 	}
-	return configured.New(cfg, secrets, kind, configured.Options{})
+	return configured.New(cfg, secrets, kind, configured.Options{SaveSecret: s.deps.Runtime.ReplaceSecret})
 }
 
 // DeleteMessenger removes a messenger from the config with the histories

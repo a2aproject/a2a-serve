@@ -67,6 +67,13 @@ type Linker interface {
 	Linked(ctx context.Context, in Inbound) error
 }
 
+// Admitter is a messenger that keeps state only for senders who were let in.
+type Admitter interface {
+	// Admitted tells the messenger that the sender of in was let in, before
+	// [Inbound.Prepare] runs.
+	Admitted(ctx context.Context, in Inbound)
+}
+
 // Validate checks the credentials of ch if it is a [Validator].
 func Validate(ctx context.Context, ch Messenger) error {
 	if v, ok := ch.(Validator); ok {

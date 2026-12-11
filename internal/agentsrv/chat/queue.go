@@ -18,6 +18,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/a2aproject/a2a-serve/internal/auth"
 	"github.com/a2aproject/a2a-serve/internal/messenger"
 )
 
@@ -88,6 +89,11 @@ func (q *ConversationQueue) move(t *convTicket, ch string, conv messenger.ConvKe
 	return next
 }
 
+// maxGuestBatch is the most messages of a guest that reach the agent in one
+// turn. The rest start the next turn, which counts against the guests'
+// budget of tasks. The budget of guests' files bounds their bytes.
+const maxGuestBatch = 10
+
 // waitTurn waits for the turn of t with message m. It returns m and the
 // messages waiting right behind it that m joins, which leave the line, so
 // that messages that arrived during a turn reach the agent in one turn. It
@@ -110,6 +116,9 @@ func (q *ConversationQueue) waitTurn(t *convTicket, m *waitingMessage) []*waitin
 	}
 	end := 1
 	for end < len(line) && line[end].msg != nil && m.joins(line[end].msg) {
+		if m.p.Role == auth.RoleGuest && len(batch) >= maxGuestBatch {
+			break
+		}
 		next := line[end]
 		batch = append(batch, next.msg)
 		next.msg, next.taken = nil, true

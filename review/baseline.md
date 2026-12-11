@@ -59,6 +59,8 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 - **Antigravity CLI's slash commands over ACP aren't limited to the owner** (from the agy profile). Unlike Copilot, it runs no client commands from a prompt over ACP: the commands it offers are skills, such as `/goal` and `/schedule`, which a caller can also ask for in plain words, and `/permissions` or `/add-dir` reach the model as text.
 - **The memory limit of the private configuration folders of a live workspace applies per process** (from the fix of #701: `internal/fsysmask/fsysmask.go`). Each process of a pool gets its own 1 GiB, so a pool of N processes can hold N GiB outside the containers' memory limits. Live workspaces come from `a2aserve.Live` and `a2a-serve-sidecar --workspace-sync live`, which runs one process, and the pools of the server cap their processes. An embedder that runs many processes on a live workspace sets `LiveOptions.PrivateDirsOnDisk`.
 
+- **Discord looks up whether a guild channel is the bot's thread before it checks for a mention** (from #709: `handleMessage` in `internal/messenger/discord/discord.go`). Messages without a mention in the bot's own threads are handled, so the lookup is needed for every message without a mention, and checking the mention first saves nothing. It is one key-value read per message, and Discord's rate limits bound the messages.
+
 ### Correctness
 
 - **A first request right after a restart can have its new task failed by `FailUnfinished`** (`internal/agentsrv/nodes/nodes.go:141-152`). The window is narrow and the impact is low.

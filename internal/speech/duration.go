@@ -127,8 +127,11 @@ func opusSamples(packet []byte) (uint64, bool) {
 // the server doesn't count.
 func mp3Duration(data []byte) (time.Duration, bool) {
 	off := 0
-	if len(data) >= 10 && bytes.HasPrefix(data, []byte("ID3")) {
-		off = 10 + (int(data[6]&0x7F)<<21 | int(data[7]&0x7F)<<14 | int(data[8]&0x7F)<<7 | int(data[9]&0x7F))
+	if bytes.HasPrefix(data, []byte("ID3")) {
+		var ok bool
+		if off, ok = id3v2Size(data); !ok {
+			return 0, false
+		}
 	}
 	for off < len(data) && data[off] == 0 {
 		off++
@@ -155,6 +158,35 @@ func mp3Duration(data []byte) (time.Duration, bool) {
 		off += length
 	}
 	return total, frames > 0
+}
+
+// maxID3v2Tag is the largest ID3v2 tag that starts MP3 data. The server
+// doesn't count the frames inside a tag, which a decoder that reads the tag
+// differently could play.
+const maxID3v2Tag = 1 << 20
+
+// id3v2Size returns the size of the ID3v2 tag that starts data, with its
+// header and footer. It reports false for a header that decoders read
+// differently, which could hide frames from the count.
+func id3v2Size(data []byte) (int, bool) {
+	if len(data) < 10 || data[3] == 0xFF || data[4] == 0xFF {
+		return 0, false
+	}
+	size := 0
+	for _, b := range data[6:10] {
+		if b&0x80 != 0 {
+			return 0, false
+		}
+		size = size<<7 | int(b)
+	}
+	size += 10
+	if data[3] == 4 && data[5]&0x10 != 0 {
+		size += 10
+	}
+	if size > maxID3v2Tag {
+		return 0, false
+	}
+	return size, true
 }
 
 // maxAPETag is the largest APE tag that ends MP3 data. Decoders play the
@@ -267,8 +299,11 @@ func wavDuration(data []byte) (time.Duration, bool) {
 				}
 				format = binary.LittleEndian.Uint16(data[body+24:])
 			}
-			rate, align := binary.LittleEndian.Uint32(data[body+4:]), binary.LittleEndian.Uint16(data[body+12:])
-			if !wavFormats[format] || rate < 1000 || rate > 384000 || align == 0 || align > 64 {
+			channels, rate := binary.LittleEndian.Uint16(data[body+2:]), binary.LittleEndian.Uint32(data[body+4:])
+			align, bits := binary.LittleEndian.Uint16(data[body+12:]), binary.LittleEndian.Uint16(data[body+14:])
+			// Decoders read samples by channels and bits, so a block align
+			// that doesn't match them would shorten the count.
+			if !wavFormats[format] || rate < 1000 || rate > 384000 || align == 0 || align > 64 || uint32(align) != uint32(channels)*((uint32(bits)+7)/8) {
 				return 0, false
 			}
 			byteRate = uint64(rate) * uint64(align)

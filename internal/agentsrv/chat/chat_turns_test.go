@@ -43,6 +43,8 @@ import (
 )
 
 const (
+	// testGuestFiles is the budget of guests' files in tests.
+	testGuestFiles    = 1 << 10
 	agentReply        = "Hello from the agent."
 	serverStoppedText = "The server stopped before this task finished. Send the message again."
 )
@@ -268,6 +270,7 @@ func newTurnsFixtureWith(t *testing.T, policy auth.Policy, budget Budget) *turns
 		Bus:        fx.bus,
 		Unattended: unattended,
 		Budget:     budget,
+		GuestFiles: NewGuestFiles(testGuestFiles, testGuestFiles/2, 100*time.Millisecond),
 		Posted:     &PostedTurns{},
 		Config:     config,
 		TurnsEnded: sender.turnsEnded,
@@ -1288,6 +1291,109 @@ func TestChatTurnsChecksGuestBudgetBeforeDownloading(t *testing.T) {
 	default:
 	}
 	fx.sender.wantIdle(t)
+}
+
+func TestChatTurnsTellsMessengerWhoWasAdmitted(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixture(t)
+	fx.ch.Write("telegram:9", "dm9", "from a stranger")
+	fx.ch.WaitFor(t, "dm9", messengertest.HasText("I don't know you yet"))
+
+	fx.ch.Write("telegram:1", "dm1", "from the owner")
+	fx.sender.nextStream(t)
+
+	if diff := cmp.Diff([]string{"from the owner"}, fx.ch.AdmittedTexts()); diff != "" {
+		t.Fatalf("Admitted() messages wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestChatTurnsSplitsGuestBatches(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixtureWith(t, auth.Policy{Guests: []string{auth.MemberAnyone}}, fakeBudget{})
+	fx.sender.hold = make(chan struct{})
+	fx.ch.Write("telegram:9", "dm9", "first")
+	fx.sender.nextStream(t)
+	for i := range maxGuestBatch + 1 {
+		fx.ch.Write("telegram:9", "dm9", "m"+strconv.Itoa(i))
+	}
+	waitFor(t, "the messages to wait", func() bool { return waitingMessages(fx.queue, "fake", "dm9") == maxGuestBatch+1 })
+
+	close(fx.sender.hold)
+
+	var got []int
+	for range 2 {
+		got = append(got, len(fx.sender.nextStream(t).req.Message.Parts))
+	}
+	if diff := cmp.Diff([]int{maxGuestBatch, 1}, got); diff != "" {
+		t.Fatalf("SendStreamingMessage() parts per turn wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+// withFiles returns a message whose Prepare adds a file of size bytes.
+func withFiles(in messenger.Inbound, size int) messenger.Inbound {
+	in.Prepare = func(_ context.Context, in *messenger.Inbound) error {
+		in.Files = []messenger.File{{Name: "a.bin", Data: make([]byte, size)}}
+		return nil
+	}
+	return in
+}
+
+func TestChatTurnsLimitsGuestFiles(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// held are the sizes of the files of messages whose turns run, by
+		// sender.
+		held      map[string]int
+		text      string
+		size      int
+		wantParts int
+	}{
+		{name: "files of a guest within the budget", text: "look", size: testGuestFiles / 4, wantParts: 2},
+		{name: "files of a guest over their part", text: "look", size: testGuestFiles/2 + 1, wantParts: 1},
+		{name: "files of a guest whose earlier files wait", held: map[string]int{"telegram:9": testGuestFiles / 2}, text: "look", size: 1, wantParts: 1},
+		{name: "files of a guest while others hold the budget", held: map[string]int{"telegram:7": testGuestFiles / 2, "telegram:8": testGuestFiles / 2}, text: "look", size: 1, wantParts: 1},
+		{name: "only files of a guest over their part", size: testGuestFiles/2 + 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fx := newTurnsFixtureWith(t, auth.Policy{Guests: []string{auth.MemberAnyone}}, fakeBudget{})
+			fx.sender.hold = make(chan struct{})
+			defer close(fx.sender.hold)
+			for identity, size := range tc.held {
+				fx.ch.Deliver(withFiles(fx.ch.Message(identity, "dm-"+identity, "hold"), size))
+				fx.sender.nextStream(t)
+			}
+
+			fx.ch.Deliver(withFiles(fx.ch.Message("telegram:9", "dm9", tc.text), tc.size))
+
+			if tc.wantParts == 2 {
+				if got := len(fx.sender.nextStream(t).req.Message.Parts); got != 2 {
+					t.Fatalf("SendStreamingMessage() parts = %d, want the text and the file", got)
+				}
+				return
+			}
+			fx.ch.WaitFor(t, "dm9", messengertest.HasText("⚠ The agent doesn't see a.bin"))
+			if tc.wantParts == 0 {
+				fx.sender.wantIdle(t)
+				return
+			}
+			if got := len(fx.sender.nextStream(t).req.Message.Parts); got != tc.wantParts {
+				t.Fatalf("SendStreamingMessage() parts = %d, want %d", got, tc.wantParts)
+			}
+		})
+	}
+}
+
+func TestChatTurnsGivesGuestFilesBackWhenTheTurnEnds(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixtureWith(t, auth.Policy{Guests: []string{auth.MemberAnyone}}, fakeBudget{})
+	for i := range 3 {
+		fx.ch.Deliver(withFiles(fx.ch.Message("telegram:9", "dm9", "look "+strconv.Itoa(i)), testGuestFiles/2))
+		fx.sender.nextStream(t)
+		fx.ch.WaitFor(t, "dm9", messengertest.HasText(agentReply))
+	}
 }
 
 func TestChatTurnsTellsSenderWhenPreparingTheMessageFails(t *testing.T) {
