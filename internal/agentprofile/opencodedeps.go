@@ -17,8 +17,10 @@ package agentprofile
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
 	"github.com/a2aproject/a2a-serve/internal/sandboxrt"
@@ -66,13 +68,25 @@ func opencodeScratchMasks(scratch []string, lock string) ([]sandboxrt.Mask, erro
 	return masks, nil
 }
 
+// isOpencode reports whether p is opencode, with or without a command of
+// its own.
+func isOpencode(p Profile) bool {
+	if c, ok := p.(custom); ok && c.base != nil {
+		p = c.base
+	}
+	_, ok := p.(opencode)
+	return ok
+}
+
 // seedOpencodeHome gives the configuration folders of opencode in home the
-// plugin lock and a node_modules folder where they lack them, so that
+// plugin lock and a node_modules folder where they lack a lock, so that
 // opencode doesn't install the plugin package there. Only the harness
 // image has the package, where the plugins and tools of the home import it
-// from. Like [writeJSONIfMissing], it refuses symlinks that lead out of
-// home.
-func seedOpencodeHome(home string) (err error) {
+// from. Without the image (harnessImage false), it removes the lock it
+// wrote and the node_modules folder while empty, so that opencode installs
+// the package again. Like [writeJSONIfMissing], it refuses symlinks that
+// lead out of home.
+func seedOpencodeHome(home string, harnessImage bool) (err error) {
 	root, err := os.OpenRoot(home)
 	if err != nil {
 		return err
@@ -82,13 +96,19 @@ func seedOpencodeHome(home string) (err error) {
 		if fi, err := root.Lstat(dir); err != nil || !fi.IsDir() {
 			continue
 		}
-		lock := filepath.Join(dir, npmLockFile)
+		lock, modules := filepath.Join(dir, npmLockFile), filepath.Join(dir, npmModules)
+		if !harnessImage {
+			if err := unseedOpencodeDir(root, lock, modules); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := root.Lstat(lock); err == nil {
 			continue
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if err := root.Mkdir(filepath.Join(dir, npmModules), 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		if err := root.Mkdir(modules, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 		if err := fsutil.WriteRegular(root, lock, []byte(opencodePluginLock), 0o600); err != nil {
@@ -96,4 +116,31 @@ func seedOpencodeHome(home string) (err error) {
 		}
 	}
 	return nil
+}
+
+// unseedOpencodeDir removes the lock that [seedOpencodeHome] wrote, and
+// then the modules folder unless opencode or the user put packages there.
+func unseedOpencodeDir(root *os.Root, lock, modules string) error {
+	f, err := fsutil.OpenRegular(root, lock)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, fsutil.ErrNotRegular) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(len(opencodePluginLock))+1))
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if string(data) != opencodePluginLock {
+		return nil
+	}
+	if err := root.Remove(lock); err != nil {
+		return err
+	}
+	err = root.Remove(modules)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+	return err
 }

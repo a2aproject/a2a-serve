@@ -304,10 +304,8 @@ func prepareSandbox(ctx context.Context, spec Spec, ws Workspace) (*Prepared, er
 	} else if sb.Image, sb.Build, err = imageOf(spec.Base.Image, spec.Profile); err != nil {
 		return nil, err
 	}
-	// The harness image has opencode's plugin package; another image or
-	// the opencode of this machine may need to install it.
-	if _, ok := spec.Profile.(opencode); ok && sb.Build != nil {
-		if err := seedOpencodeHome(spec.Home); err != nil {
+	if isOpencode(spec.Profile) {
+		if err := seedOpencodeHome(spec.Home, sb.Build != nil); err != nil {
 			return nil, fmt.Errorf("preparing the opencode home: %w", err)
 		}
 	}

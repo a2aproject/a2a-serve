@@ -162,6 +162,42 @@ func TestMaskKeepsPrivateWrites(t *testing.T) {
 	}
 }
 
+func TestMaskSeedsPrivateDirectories(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		private func(t *testing.T) fsys.FS
+	}{
+		{name: "in memory", private: func(*testing.T) fsys.FS { return nil }},
+		{name: "on disk", private: func(t *testing.T) fsys.FS { return fsys.Dir(t.TempDir()) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tree := fsys.Memory()
+			write(t, tree, ".opencode/agent.md", "host's")
+			m := fsysmask.New(tree, fsysmask.Rules{
+				Private:      []string{".opencode"},
+				PrivateTree:  tc.private(t),
+				PrivateFiles: map[string][]byte{".opencode/package-lock.json": []byte("{}"), ".opencode/node_modules/": nil},
+			})
+			if diff := cmp.Diff([]string{".opencode/node_modules", ".opencode/package-lock.json"}, names(t, m, ".opencode")); diff != "" {
+				t.Fatalf("FS.ReadDir(.opencode) wrong result (-want +got) diff = %s", diff)
+			}
+			info, err := m.Stat(context.Background(), ".opencode/node_modules")
+			if err != nil || !info.Mode.IsDir() {
+				t.Fatalf("FS.Stat(.opencode/node_modules) = %v, %v, want a directory", info, err)
+			}
+			if got := read(t, m, ".opencode/package-lock.json"); got != "{}" {
+				t.Fatalf("FS.Open(.opencode/package-lock.json) = %q, want %q", got, "{}")
+			}
+			if _, err := tree.Stat(context.Background(), ".opencode/package-lock.json"); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("the tree's .opencode/package-lock.json error = %v, want %v", err, fs.ErrNotExist)
+			}
+		})
+	}
+}
+
 func TestMaskReadOnly(t *testing.T) {
 	t.Parallel()
 	_, m := newMasked(t, true)
