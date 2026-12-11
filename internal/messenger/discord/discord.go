@@ -105,6 +105,8 @@ var (
 	_ messenger.Messenger = (*Messenger)(nil)
 	_ messenger.Describer = (*Messenger)(nil)
 	_ messenger.Validator = (*Messenger)(nil)
+	_ messenger.Linker    = (*Messenger)(nil)
+	_ messenger.Admitter  = (*Messenger)(nil)
 )
 
 // noMentions keeps agent output from pinging users, roles or @everyone.
@@ -638,36 +640,54 @@ func (c *Messenger) handleMessage(s threadStarter, m *discordgo.Message, direct 
 	if ref := m.MessageReference; ref != nil && ref.Type == discordgo.MessageReferenceTypeDefault {
 		in.ReplyTo = messenger.Ref{Conv: in.Conv, ID: ref.MessageID}
 	}
-	// The conversation is tracked once its sender is allowed in, so that
-	// strangers can't push the conversations of others out.
-	in.Prepare = func(ctx context.Context, in *messenger.Inbound) error {
-		var errs []error
-		if newThread {
-			th, err := c.startThread(ctx, s, m)
-			if err != nil {
-				return &messenger.DroppedError{
-					Reason: "⚠ I couldn't start a thread for this conversation, so I ignored your message. Check that I may create threads in this messenger, then try again.",
-					Err:    err,
+	if newThread || len(m.Attachments) > 0 {
+		in.Prepare = func(ctx context.Context, in *messenger.Inbound) error {
+			var errs []error
+			if newThread {
+				th, err := c.startThread(ctx, s, m)
+				if err != nil {
+					return &messenger.DroppedError{
+						Reason: "⚠ I couldn't start a thread for this conversation, so I ignored your message. Check that I may create threads in this messenger, then try again.",
+						Err:    err,
+					}
+				}
+				in.Conv = messenger.ConvKey(th.ID)
+				c.remember(th.ID)
+				if err := c.kv.Set(ctx, threadKey(th.ID), "1"); err != nil {
+					errs = append(errs, fmt.Errorf("discord: recording thread: %w", err))
 				}
 			}
-			in.Conv = messenger.ConvKey(th.ID)
-			c.remember(th.ID)
-			if err := c.kv.Set(ctx, threadKey(th.ID), "1"); err != nil {
-				errs = append(errs, fmt.Errorf("discord: recording thread: %w", err))
+			for _, a := range m.Attachments {
+				f, err := download(ctx, a)
+				if err != nil {
+					errs = append(errs, &messenger.AttachmentError{Name: a.Filename, Err: err})
+					continue
+				}
+				in.Files = append(in.Files, f)
 			}
+			return errors.Join(errs...)
 		}
-		c.trackInbound(m.ChannelID, m.ID)
-		for _, a := range m.Attachments {
-			f, err := download(ctx, a)
-			if err != nil {
-				errs = append(errs, &messenger.AttachmentError{Name: a.Filename, Err: err})
-				continue
-			}
-			in.Files = append(in.Files, f)
-		}
-		return errors.Join(errs...)
 	}
-	return c.deliver(in)
+	if !c.deliver(in) {
+		return false
+	}
+	// A conversation is tracked once a sender in it is let in, so that
+	// strangers can't push the conversations of others out. Once tracked,
+	// every message moves its cursor, so that catching up doesn't deliver
+	// refused messages again.
+	if c.tracked(m.ChannelID) {
+		c.trackInbound(m.ChannelID, m.ID)
+	}
+	return true
+}
+
+// Admitted implements [messenger.Admitter]: it tracks the conversation of a
+// message whose sender was let in.
+func (c *Messenger) Admitted(_ context.Context, in messenger.Inbound) {
+	if strings.HasPrefix(in.MessageID, interactionPrefix) {
+		return
+	}
+	c.trackInbound(string(in.Conv), in.MessageID)
 }
 
 // Linked implements [messenger.Linker]: it tracks the conversation of a

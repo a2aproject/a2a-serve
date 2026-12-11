@@ -43,18 +43,20 @@ type Messenger struct {
 	// SendDelay is how long Send returns after the message is visible.
 	SendDelay time.Duration
 
-	mu    sync.Mutex
-	in    chan<- messenger.Inbound
-	msgs  map[string]messenger.Outbound
-	order []string
-	links []messenger.ConvKey
-	ready chan struct{}
+	mu       sync.Mutex
+	in       chan<- messenger.Inbound
+	msgs     map[string]messenger.Outbound
+	order    []string
+	links    []messenger.ConvKey
+	admitted []string
+	ready    chan struct{}
 }
 
 var (
 	_ messenger.Messenger = (*Messenger)(nil)
 	_ messenger.Describer = (*Messenger)(nil)
 	_ messenger.Linker    = (*Messenger)(nil)
+	_ messenger.Admitter  = (*Messenger)(nil)
 )
 
 // seq numbers the messages of all messengers.
@@ -98,6 +100,20 @@ func (c *Messenger) Links() []messenger.ConvKey {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.links)
+}
+
+// Admitted implements [messenger.Admitter].
+func (c *Messenger) Admitted(_ context.Context, in messenger.Inbound) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.admitted = append(c.admitted, in.Text)
+}
+
+// AdmittedTexts returns the texts of the messages whose senders were let in.
+func (c *Messenger) AdmittedTexts() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.admitted)
 }
 
 // Run implements [messenger.Messenger].

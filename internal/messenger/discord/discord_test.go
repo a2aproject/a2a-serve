@@ -486,20 +486,16 @@ func TestStrangersDontEvictConversations(t *testing.T) {
 	}
 }
 
-func TestPrepareAndLinkedTrackConversations(t *testing.T) {
+func TestAdmittedAndLinkedTrackConversations(t *testing.T) {
 	t.Parallel()
 	kv := messengertest.NewKV(nil)
 	c := New("token", kv, nil)
 	c.me = &discordgo.User{ID: botID}
 	in := make(chan messenger.Inbound, 1)
 	c.in, c.ctx = in, t.Context()
-	m := message(1001, false)
-	c.handleMessage(nil, m, true)
-	prepared := <-in
+	c.handleMessage(nil, message(1001, false), true)
 
-	if err := prepared.Prepare(t.Context(), &prepared); err != nil {
-		t.Fatalf("Prepare() error = %v", err)
-	}
+	c.Admitted(t.Context(), <-in)
 	joined := message(1002, false)
 	joined.ChannelID = "c2"
 	if err := c.Linked(t.Context(), messenger.Inbound{Conv: "c2", MessageID: joined.ID}); err != nil {
@@ -511,7 +507,22 @@ func TestPrepareAndLinkedTrackConversations(t *testing.T) {
 
 	want := map[string]string{convsKey: "c1,c2,c3", lastKey("c1"): "1001", lastKey("c2"): "1002"}
 	if diff := cmp.Diff(want, kv.All()); diff != "" {
-		t.Fatalf("Prepare() and Linked() stored conversations wrong result (-want +got) diff = %s", diff)
+		t.Fatalf("Admitted() and Linked() stored conversations wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestRefusedMessagesMoveTheCursorOfTrackedConversations(t *testing.T) {
+	t.Parallel()
+	kv := messengertest.NewKV(map[string]string{lastKey("c1"): "1000"})
+	c := New("token", kv, nil)
+	c.me = &discordgo.User{ID: botID}
+	in := make(chan messenger.Inbound, 1)
+	c.in, c.ctx, c.convs = in, t.Context(), []string{"c1"}
+
+	c.handleMessage(nil, message(1001, false), true)
+
+	if got := kv.All()[lastKey("c1")]; got != "1001" {
+		t.Fatalf("cursor = %q, want 1001", got)
 	}
 }
 

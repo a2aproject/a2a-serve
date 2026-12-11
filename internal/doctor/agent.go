@@ -684,6 +684,19 @@ func messengerChecks(ctx context.Context, env Env, d agentdir.Dir, cfg *agentdir
 				continue
 			}
 		}
+		// Refreshing an OAuth token can rotate the refresh token, which a
+		// running agent keeps in memory, so the agent's own state stands in.
+		if kind == agentdir.MessengerEmail && cfg.Messengers.Email.OAuthRefreshToken != "" {
+			if ms, ok := runningMessenger(ctx, env, d, kind); ok {
+				if ms.Error != "" {
+					r.Status, r.Message, r.Fix = StatusFail, kind+": "+ms.Error, fix
+				} else {
+					r.Status, r.Message = StatusOK, what+" valid on the running agent"
+				}
+				results = append(results, r)
+				continue
+			}
+		}
 		if err := env.ValidateMessenger(ctx, cfg, secrets, kind, saveSecret); err != nil {
 			r.Status, r.Message, r.Fix = StatusFail, kind+": "+err.Error(), fix
 		} else {
@@ -695,6 +708,21 @@ func messengerChecks(ctx context.Context, env Env, d agentdir.Dir, cfg *agentdir
 		results[i].Group = GroupMessengers
 	}
 	return results
+}
+
+// runningMessenger returns the state of the messenger of kind on the
+// running agent, and reports false when the agent doesn't run it.
+func runningMessenger(ctx context.Context, env Env, d agentdir.Dir, kind string) (controlapi.MessengerStatus, bool) {
+	st, err := env.Status(ctx, d)
+	if err != nil {
+		return controlapi.MessengerStatus{}, false
+	}
+	for _, ms := range st.Messengers {
+		if ms.Name == kind {
+			return ms, true
+		}
+	}
+	return controlapi.MessengerStatus{}, false
 }
 
 func plural(n int, one, many string) string {

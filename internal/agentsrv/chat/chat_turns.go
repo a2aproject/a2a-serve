@@ -291,6 +291,9 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 	if !c.firstSeen(ctx, in) {
 		return
 	}
+	if a, ok := ch.(messenger.Admitter); ok {
+		a.Admitted(ctx, in)
+	}
 	arrivedIn := in.Conv
 	if in.Prepare != nil && !c.prepare(ctx, ch, &in, p) {
 		return

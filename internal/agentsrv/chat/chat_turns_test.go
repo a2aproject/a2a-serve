@@ -1293,6 +1293,20 @@ func TestChatTurnsChecksGuestBudgetBeforeDownloading(t *testing.T) {
 	fx.sender.wantIdle(t)
 }
 
+func TestChatTurnsTellsMessengerWhoWasAdmitted(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixture(t)
+	fx.ch.Write("telegram:9", "dm9", "from a stranger")
+	fx.ch.WaitFor(t, "dm9", messengertest.HasText("I don't know you yet"))
+
+	fx.ch.Write("telegram:1", "dm1", "from the owner")
+	fx.sender.nextStream(t)
+
+	if diff := cmp.Diff([]string{"from the owner"}, fx.ch.AdmittedTexts()); diff != "" {
+		t.Fatalf("Admitted() messages wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestChatTurnsSplitsGuestBatches(t *testing.T) {
 	t.Parallel()
 	fx := newTurnsFixtureWith(t, auth.Policy{Guests: []string{auth.MemberAnyone}}, fakeBudget{})

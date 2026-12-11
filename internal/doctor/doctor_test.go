@@ -1213,6 +1213,45 @@ func TestMessengerChecksSaveRotatedSecrets(t *testing.T) {
 	}
 }
 
+func TestMessengerChecksUseRunningAgentForOAuth(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		messenger  controlapi.MessengerStatus
+		wantStatus Status
+	}{
+		{name: "connected", messenger: controlapi.MessengerStatus{Name: agentdir.MessengerEmail}, wantStatus: StatusOK},
+		{name: "failing", messenger: controlapi.MessengerStatus{Name: agentdir.MessengerEmail, Error: "IMAP login: authentication failed"}, wantStatus: StatusFail},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newFakeMachine(t)
+			m.status = &controlapi.Status{Messengers: []controlapi.MessengerStatus{tc.messenger}}
+			m.rotated = agentdir.Secrets{"EMAIL_OAUTH_REFRESH_TOKEN": "refresh-2"}
+			email := agentdir.EmailConfig{Address: "a@x", IMAP: "imap:993", SMTP: "smtp:465", TrustedAuthServ: "x", OAuthTokenURL: "https://login.example.com/token", OAuthClientID: "app", OAuthRefreshToken: "secret:EMAIL_OAUTH_REFRESH_TOKEN"}
+			cfg := &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: agentdir.SandboxLocal, Messengers: agentdir.MessengersConfig{Email: &email}}
+			d := newAgent(t, cfg)
+			if err := d.SaveSecrets(agentdir.Secrets{"EMAIL_OAUTH_REFRESH_TOKEN": "refresh-1"}); err != nil {
+				t.Fatalf("SaveSecrets() error = %v", err)
+			}
+
+			got := messengerChecks(t.Context(), m.Env(), d, cfg)
+
+			if len(got) != 1 || got[0].Status != tc.wantStatus {
+				t.Fatalf("messengerChecks() = %+v, want one result with status %v", got, tc.wantStatus)
+			}
+			secrets, err := d.LoadSecrets()
+			if err != nil {
+				t.Fatalf("LoadSecrets() error = %v", err)
+			}
+			if got := secrets["EMAIL_OAUTH_REFRESH_TOKEN"]; got != "refresh-1" {
+				t.Fatalf("messengerChecks() saved refresh token %q, want the running agent's refresh-1 kept", got)
+			}
+		})
+	}
+}
+
 func TestLeftoverRestoreFix(t *testing.T) {
 	t.Parallel()
 	m := newFakeMachine(t)
