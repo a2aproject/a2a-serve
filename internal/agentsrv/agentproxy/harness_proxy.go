@@ -315,11 +315,13 @@ func (ws *Watches) Follow(ctx context.Context, t contact.Turn, o contact.Outstan
 	}
 	if q != nil {
 		// A watch of a task called again keeps the state it saw last, and
-		// the question waits while the task does.
+		// the question waits while the task does. If that isn't stored,
+		// the next poll relays the question once it records the state.
 		if err := ws.store.SetWatchState(ctx, agent, string(task.ID), string(a2a.TaskStateInputRequired), time.Now()); err != nil {
 			slog.Warn("recording the state of a watched task", "agent", agent, "task", task.ID, "error", err)
+		} else {
+			ws.relay(ws.ctx, claims, agent, task, q)
 		}
-		ws.relay(ws.ctx, claims, agent, task, q)
 	}
 	ws.watch(w)
 }

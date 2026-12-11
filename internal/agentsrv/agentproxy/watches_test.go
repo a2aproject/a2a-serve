@@ -98,8 +98,8 @@ func newWatchesFixtureClients(t *testing.T, st *store.Store, remote *fakeContact
 	f := &watchesFixture{store: st, clients: clients, chat: &fakeQuestionChat{}, turns: newFakeTurnInjector(), asked: &fakeQuestionTasks{store: st}, remote: remote}
 	ctx, cancel := context.WithCancel(context.Background())
 	f.ws = NewWatches(ctx, WatchesDeps{
-		Store:   st,
-		Clients: clients,
+		Store:     st,
+		Clients:   clients,
 		Records:   approvals.NewRecords(approvals.RecordsDeps{Store: st, Chain: chain, BaseURL: func() string { return "http://assistant.test" }}),
 		Questions: storeCloser{t: t, st: st},
 		Chat:      f.chat,
@@ -849,6 +849,26 @@ func TestWatchesResumeEndsQuestionTasksOfRemovedWatches(t *testing.T) {
 	want := []endedQuestions{{ContextID: "origin", Agent: "coder", TaskID: "removed"}}
 	if diff := cmp.Diff(want, f.asked.ends()); diff != "" {
 		t.Fatalf("question tasks ended wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestWatchesResumeClosesQuestionsOfRemovedWatches(t *testing.T) {
+	t.Parallel()
+	f := newWatchesFixture(t)
+	ctx := context.Background()
+	rec := store.Question{ID: "q1", Token: "tok1", TaskID: "removed", ContextID: "remote", Contact: "coder", HitlID: "tool1"}
+	if err := f.store.PutQuestion(ctx, rec); err != nil {
+		t.Fatalf("store.PutQuestion() error = %v", err)
+	}
+
+	f.ws.Resume(ctx)
+
+	got, err := f.store.QuestionByID(ctx, "q1")
+	if err != nil {
+		t.Fatalf("store.QuestionByID() error = %v", err)
+	}
+	if !got.Closed {
+		t.Fatalf("question of a removed watch after Resume() = %+v, want it closed", got)
 	}
 }
 

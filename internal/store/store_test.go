@@ -2022,6 +2022,53 @@ func TestPruneForgetsOldRemoteQuestions(t *testing.T) {
 	}
 }
 
+func TestStaleRemoteQuestions(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ctx := context.Background()
+	for _, w := range []Watch{
+		{Contact: "peer", TaskID: "new"},
+		{Contact: "peer", TaskID: "waiting"},
+		{Contact: "peer", TaskID: "working"},
+	} {
+		if err := s.PutWatch(ctx, w); err != nil {
+			t.Fatalf("PutWatch() error = %v", err)
+		}
+	}
+	for task, state := range map[string]a2a.TaskState{"waiting": a2a.TaskStateInputRequired, "working": a2a.TaskStateWorking} {
+		if err := s.SetWatchState(ctx, "peer", task, string(state), time.Now()); err != nil {
+			t.Fatalf("SetWatchState() error = %v", err)
+		}
+	}
+	for _, q := range []Question{
+		{ID: "q-new", Token: "t1", TaskID: "new", Contact: "peer", HitlID: "h1"},
+		{ID: "q-waiting", Token: "t2", TaskID: "waiting", Contact: "peer", HitlID: "h1"},
+		{ID: "q-working", Token: "t3", TaskID: "working", Contact: "peer", HitlID: "h1"},
+		{ID: "q-unwatched", Token: "t4", TaskID: "gone", Contact: "peer", HitlID: "h1"},
+		{ID: "q-answered", Token: "t5", TaskID: "gone", Contact: "peer", HitlID: "h2"},
+		{ID: "q-closed", Token: "t6", TaskID: "gone", Contact: "peer", HitlID: "h3"},
+		{ID: "q-local", Token: "t7", TaskID: "gone"},
+	} {
+		if err := s.PutQuestion(ctx, q); err != nil {
+			t.Fatalf("PutQuestion() error = %v", err)
+		}
+	}
+	if err := s.AnswerQuestion(ctx, "q-answered", "owner", "once"); err != nil {
+		t.Fatalf("AnswerQuestion() error = %v", err)
+	}
+	if err := s.CloseQuestion(ctx, "q-closed"); err != nil {
+		t.Fatalf("CloseQuestion() error = %v", err)
+	}
+
+	got, err := s.StaleRemoteQuestions(ctx)
+	if err != nil {
+		t.Fatalf("StaleRemoteQuestions() error = %v", err)
+	}
+	if diff := cmp.Diff([]string{"q-unwatched", "q-working"}, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Fatalf("StaleRemoteQuestions() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestStaleQuestions(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)

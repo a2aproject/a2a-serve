@@ -78,9 +78,10 @@ type WatchesDeps struct {
 	Timings   Timings
 }
 
-// QuestionCloser closes the records of questions whose tasks no longer
-// wait for them, where they were asked too.
+// QuestionCloser closes questions whose tasks no longer wait for them.
 type QuestionCloser interface {
+	// Close marks the records of questions closed, also where they were
+	// asked.
 	Close(ctx context.Context, ids ...string)
 }
 
@@ -229,6 +230,14 @@ func (ws *Watches) Resume(ctx context.Context) {
 		}
 		return !errors.Is(err, store.ErrNotFound)
 	})
+	// A watch removed while the server was down leaves its questions open.
+	stale, err := ws.store.StaleRemoteQuestions(ctx)
+	if err != nil {
+		slog.Warn("listing the questions of tasks no longer watched", "error", err)
+	}
+	if len(stale) > 0 {
+		ws.closer.Close(ctx, stale...)
+	}
 	for _, w := range all {
 		ws.watch(w)
 	}

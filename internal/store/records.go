@@ -608,6 +608,15 @@ func (s *Store) StaleQuestions(ctx context.Context) ([]string, error) {
 		AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.scope = '' AND t.id = q.task_id AND t.state = ?)`, string(a2a.TaskStateInputRequired))
 }
 
+// StaleRemoteQuestions returns the IDs of the open, unanswered questions of
+// remote agents' tasks which are no longer watched, or were last seen not
+// waiting for input.
+func (s *Store) StaleRemoteQuestions(ctx context.Context) ([]string, error) {
+	return s.questionIDs(ctx, `SELECT q.id FROM questions q WHERE q.contact != '' AND q.answered_by = '' AND NOT q.closed
+		AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.contact = q.contact AND w.task_id = q.task_id AND w.state IN ('', ?))`,
+		string(a2a.TaskStateInputRequired))
+}
+
 func (s *Store) questionIDs(ctx context.Context, query string, args ...any) ([]string, error) {
 	rows, err := s.reads.QueryContext(ctx, query, args...)
 	if err != nil {
