@@ -106,8 +106,9 @@ type Config struct {
 	// their requests, whose last word may be env:VAR or -.
 	Contacts    []string
 	ContactAuth []string
-	// ContactTransport sends the requests to https:// contacts; nil uses
-	// a clone of http.DefaultTransport.
+	// ContactTransport sends the requests to https:// and loopback http://
+	// contacts; nil keeps a contact on a public address out of private
+	// networks.
 	ContactTransport http.RoundTripper
 	// Listen is unix:///path or host:port; "" is DefaultListen.
 	Listen string
