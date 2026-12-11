@@ -196,6 +196,51 @@ func TestDecide(t *testing.T) {
 			call:  Call{Kind: "other", Tool: "grafana.query", MCP: true}, want: Decision{Allow: true, Entry: "tool:grafana.*"}, wantOK: true,
 		},
 		{
+			name:  "chained command asks under an allowed kind and a denied command",
+			rules: Rules{Allow: []string{"execute"}, Deny: []string{"command:rm *"}},
+			call:  command("rm -rf /workspace; true"),
+		},
+		{
+			name:  "redirected command asks under an allowed glob and a denied command",
+			rules: Rules{Allow: []string{"*"}, Deny: []string{"command:git push *"}},
+			call:  command("git push origin main >/dev/null"),
+		},
+		{
+			name:  "chained command denied by a denied kind",
+			rules: Rules{Allow: []string{"command:git *"}, Deny: []string{"execute", "command:rm *"}},
+			call:  command("git status; rm x"), want: Decision{Entry: "execute"}, wantOK: true,
+		},
+		{
+			name:  "chained command allowed by kind without denied commands",
+			rules: Rules{Allow: []string{"execute"}},
+			call:  command("git status; true"), want: Decision{Allow: true, Entry: "execute"}, wantOK: true,
+		},
+		{
+			name:  "simple command allowed by kind beside a denied command",
+			rules: Rules{Allow: []string{"execute"}, Deny: []string{"command:rm *"}},
+			call:  command("git status"), want: Decision{Allow: true, Entry: "execute"}, wantOK: true,
+		},
+		{
+			name:  "exact command denied over its glob",
+			rules: Rules{Allow: []string{"command:ls *"}, Deny: []string{"command:ls"}},
+			call:  command("ls"), want: Decision{Entry: "command:ls"}, wantOK: true,
+		},
+		{
+			name:  "exact command allowed over its glob",
+			rules: Rules{Allow: []string{"command:ls"}, Deny: []string{"command:ls *"}},
+			call:  command("ls"), want: Decision{Allow: true, Entry: "command:ls"}, wantOK: true,
+		},
+		{
+			name:  "glob decides the arguments of an exact command",
+			rules: Rules{Allow: []string{"command:ls *"}, Deny: []string{"command:ls"}},
+			call:  command("ls -la"), want: Decision{Allow: true, Entry: "command:ls *"}, wantOK: true,
+		},
+		{
+			name:  "star inside a denied command ties with a trailing star",
+			rules: Rules{Allow: []string{"command:git push *"}, Deny: []string{"command:git * main"}},
+			call:  command("git push origin main"), want: Decision{Entry: "command:git * main"}, wantOK: true,
+		},
+		{
 			name:  "invalid entries match nothing",
 			rules: Rules{Allow: []string{"command:ls; *", "reed"}},
 			call:  command("ls; x"),

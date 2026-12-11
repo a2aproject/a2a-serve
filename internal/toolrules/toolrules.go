@@ -123,23 +123,30 @@ func (e Entry) Matches(c Call) bool {
 }
 
 // specificity orders entries that match the same call: tool and command
-// entries before kind entries, then longer patterns, without their *s.
-func (e Entry) specificity() (int, int) {
-	rank := 1
+// entries before kind entries, then longer patterns without their *s and the
+// spaces before them, then patterns with fewer *s. So command:ls decides
+// before command:ls *.
+func (e Entry) specificity() (rank, length, stars int) {
+	rank = 1
 	if e.form == formKind {
 		rank = 0
 	}
-	return rank, len(strings.ReplaceAll(e.pattern, "*", ""))
+	p := strings.ReplaceAll(e.pattern, " *", "*")
+	stars = strings.Count(p, "*")
+	return rank, len(p) - stars, stars
 }
 
 // moreSpecific reports whether a decides before b.
 func moreSpecific(a, b Entry) bool {
-	ar, al := a.specificity()
-	br, bl := b.specificity()
+	ar, al, as := a.specificity()
+	br, bl, bs := b.specificity()
 	if ar != br {
 		return ar > br
 	}
-	return al > bl
+	if al != bl {
+		return al > bl
+	}
+	return as < bs
 }
 
 // Rules are the entries of --allow-tools and --deny-tools.
@@ -157,11 +164,16 @@ type Decision struct {
 
 // Decide returns the decision of the most specific entry that matches c,
 // or false if none does. Between equally specific entries, deny decides.
-// Invalid entries match nothing.
+// Invalid entries match nothing. A command with several parts matches no
+// command entry, so while deny holds one, kind entries don't allow it.
 func (r Rules) Decide(c Call) (Decision, bool) {
 	var best Entry
 	var out Decision
 	found := false
+	askChained := c.Command != "" && !Simple(c.Command) && slices.ContainsFunc(r.Deny, func(s string) bool {
+		e, err := Parse(s)
+		return err == nil && e.form == formCommand
+	})
 	for _, list := range []struct {
 		entries []string
 		allow   bool
@@ -169,6 +181,9 @@ func (r Rules) Decide(c Call) (Decision, bool) {
 		for _, s := range list.entries {
 			e, err := Parse(s)
 			if err != nil || !e.Matches(c) {
+				continue
+			}
+			if list.allow && askChained && e.form == formKind {
 				continue
 			}
 			if found && !moreSpecific(e, best) {
