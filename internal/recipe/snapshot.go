@@ -28,8 +28,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
+	"github.com/a2aproject/a2a-serve/internal/projectfiles"
 )
 
 // limits bound the files a recipe may hold.
@@ -92,10 +92,10 @@ func (f Files) Paths() []string {
 }
 
 // Scan lists the files of the recipe in dir that an agent directory takes:
-// everything but .git and .a2a, whose config.yaml and recipe.yaml are read
+// everything but .git, .a2a and the directories of restores, whose config.yaml and recipe.yaml are read
 // on their own. A symlink must be relative and stay inside dir and outside
-// .a2a, so that it can't give the agent a host path. Other symlinks and
-// special files fail the scan.
+// .a2a, also through other symlinks, so that it can't give the agent a host
+// path. Other symlinks and special files fail the scan.
 func Scan(dir string) (Files, error) {
 	return scan(dir, defaultLimits)
 }
@@ -115,7 +115,7 @@ func scan(dir string, lim limits) (_ Files, err error) {
 		if name == "." {
 			return nil
 		}
-		if d.Name() == ".git" || name == agentdir.Name {
+		if d.Name() == ".git" || name == d.Name() && isAgentEntry(name) {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -138,10 +138,27 @@ func scan(dir string, lim limits) (_ Files, err error) {
 		out[name] = f
 		return nil
 	})
+	if err == nil {
+		err = out.checkLinks()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("reading the recipe in %s: %w", dir, err)
 	}
 	return out, nil
+}
+
+// checkLinks follows each symlink of f through the others, which checkLink
+// can't see on its own.
+func (f Files) checkLinks() error {
+	for _, name := range f.Paths() {
+		if f[name].Link == "" {
+			continue
+		}
+		if _, err := f.resolve(name, true); err != nil {
+			return fmt.Errorf("symlink %s %w", name, err)
+		}
+	}
+	return nil
 }
 
 func formatBytes(n int64) string {
@@ -178,8 +195,8 @@ func checkLink(name, target string) error {
 	if resolved == ".." || strings.HasPrefix(resolved, "../") {
 		return fmt.Errorf("symlink %s points at %s, outside the recipe", name, target)
 	}
-	if resolved == agentdir.Name || strings.HasPrefix(resolved, agentdir.Name+"/") {
-		return fmt.Errorf("symlink %s points into %s", name, agentdir.Name)
+	if first, _, _ := strings.Cut(resolved, "/"); isAgentEntry(first) {
+		return fmt.Errorf("symlink %s points into %s", name, first)
 	}
 	return nil
 }
@@ -230,17 +247,17 @@ func Copy(src, dst string, files Files, paths []string) (err error) {
 }
 
 // copyFile copies the file name of from to dst in to.
-func copyFile(from, to *os.Root, name, dst string, f File) error {
-	if dir := path.Dir(dst); dir != "." {
-		if err := to.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
+func copyFile(from, to *os.Root, name, dst string, f File) (err error) {
+	dir, base, err := openParent(to, dst, true)
+	if err != nil {
+		return err
 	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
 	if f.Link != "" {
-		if err := to.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := dir.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return to.Symlink(f.Link, dst)
+		return dir.Symlink(f.Link, base)
 	}
 	data, err := from.ReadFile(name)
 	if err != nil {
@@ -254,5 +271,75 @@ func copyFile(from, to *os.Root, name, dst string, f File) error {
 	if f.Exec {
 		perm = 0o755
 	}
-	return fsutil.WriteAtomicIn(to, dst, data, perm)
+	return fsutil.WriteAtomicIn(dir, base, data, perm)
+}
+
+// isAgentEntry is [projectfiles.IsAgentEntry] in any letter case, which
+// names the same directory on a case-insensitive file system.
+func isAgentEntry(name string) bool {
+	return projectfiles.IsAgentEntry(strings.ToLower(name))
+}
+
+// openParent opens the directory of name in root and returns it with the
+// last element of name. It refuses parents that are symlinks, which the
+// agent can make to point into its own directory, and paths in .a2a. With
+// create set, it creates the missing parents; otherwise a missing parent
+// fails with [fs.ErrNotExist].
+func openParent(root *os.Root, name string, create bool) (*os.Root, string, error) {
+	parts := strings.Split(name, "/")
+	if isAgentEntry(parts[0]) {
+		return nil, "", fmt.Errorf("%s is in %s", name, parts[0])
+	}
+	dir, err := root.OpenRoot(".")
+	if err != nil {
+		return nil, "", err
+	}
+	for i, part := range parts[:len(parts)-1] {
+		next, err := openDir(dir, part, create)
+		if err != nil {
+			err = fmt.Errorf("%s %w", path.Join(parts[:i+1]...), err)
+		}
+		if err := errors.Join(err, dir.Close()); err != nil {
+			if next != nil {
+				err = errors.Join(err, next.Close())
+			}
+			return nil, "", err
+		}
+		dir = next
+	}
+	return dir, parts[len(parts)-1], nil
+}
+
+// errNotDir reports a parent directory that is a symlink or a file.
+var errNotDir = errors.New("is not a directory")
+
+// openDir opens the directory name in dir, without following a symlink.
+func openDir(dir *os.Root, name string, create bool) (*os.Root, error) {
+	fi, err := dir.Lstat(name)
+	if errors.Is(err, fs.ErrNotExist) && create {
+		if err := dir.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+		fi, err = dir.Lstat(name)
+	}
+	switch {
+	case err != nil:
+		return nil, err
+	case fi.Mode()&fs.ModeSymlink != 0:
+		return nil, fmt.Errorf("is a symlink: %w", errNotDir)
+	case !fi.IsDir():
+		return nil, errNotDir
+	}
+	sub, err := dir.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := sub.Stat(".")
+	if err == nil && !os.SameFile(fi, opened) {
+		err = errors.New("changed while it was opened")
+	}
+	if err != nil {
+		return nil, errors.Join(err, sub.Close())
+	}
+	return sub, nil
 }

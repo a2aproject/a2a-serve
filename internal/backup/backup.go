@@ -238,6 +238,9 @@ func restore(ctx context.Context, dest Dest, name, key, root string, takeOver bo
 	if err != nil {
 		return nil, err
 	}
+	if fi, err := os.Lstat(d.Path()); err == nil && !fi.IsDir() {
+		return nil, agenterr.Conflictf("%s is a symlink or a file; restore into another directory", d.Path())
+	}
 	entries, err := os.ReadDir(d.Path())
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -529,7 +532,7 @@ func LeftoverRestores(d agentdir.Dir) ([]string, error) {
 		return nil, err
 	}
 	var out []string
-	for _, dir := range dirs {
+	for _, dir := range slices.DeleteFunc(dirs, isNotDir) {
 		release, err := lockRestored(d, dir)
 		if errors.Is(err, fsutil.ErrLocked) {
 			continue

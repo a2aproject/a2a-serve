@@ -103,7 +103,8 @@ func PlanFiles(base, local, upstream Files) []FileChange {
 
 // LocalFiles returns the files at paths in the agent directory dir, in the
 // form [Scan] lists them. A path that holds something else, such as a
-// directory, is listed with a hash that matches no file.
+// directory, is listed with a hash that matches no file. A path under a
+// symlink or a file isn't listed, since an update doesn't follow it.
 func LocalFiles(dir string, paths []string) (_ Files, err error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -114,7 +115,7 @@ func LocalFiles(dir string, paths []string) (_ Files, err error) {
 	for _, p := range paths {
 		f, err := entryOf(root, p)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("reading %s in %s: %w", p, dir, err)
 		}
 		if f != nil {
 			out[p] = *f
@@ -156,19 +157,57 @@ func ApplyFiles(src, dst string, upstream Files, changes []FileChange) (err erro
 
 // removeFile removes name and the directories its removal leaves empty.
 func removeFile(root *os.Root, name string) error {
-	if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := removeIn(root, name); err != nil {
 		return err
 	}
 	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-		entries, err := fs.ReadDir(root.FS(), dir)
-		if err != nil || len(entries) > 0 {
-			return nil
-		}
-		if err := root.Remove(dir); err != nil {
+		removed, err := removeEmptyDir(root, dir)
+		if err != nil || !removed {
 			return err
 		}
 	}
 	return nil
+}
+
+// removeIn removes name in root without following symlinked parents.
+func removeIn(root *os.Root, name string) (err error) {
+	dir, base, err := openParent(root, name, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	if err := dir.Remove(base); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// removeEmptyDir removes the directory name in root if it is empty, and
+// reports whether it did.
+func removeEmptyDir(root *os.Root, name string) (_ bool, err error) {
+	parent, base, err := openParent(root, name, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, parent.Close()) }()
+	dir, err := openDir(parent, base, false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err := errors.Join(err, dir.Close()); err != nil || len(entries) > 0 {
+		return false, err
+	}
+	return true, parent.Remove(base)
 }
 
 // RemoveResolved removes the [RecipeSuffix] copies in the agent directory
@@ -194,7 +233,7 @@ func removeResolved(root *os.Root, upstream Files) error {
 		if err != nil || local == nil || !local.Same(*copied) {
 			continue
 		}
-		if err := root.Remove(p + RecipeSuffix); err != nil {
+		if err := removeIn(root, p+RecipeSuffix); err != nil {
 			return err
 		}
 	}
@@ -230,9 +269,17 @@ func Outstanding(dir string, upstream Files) (_ []string, err error) {
 const notAFile = "not a file"
 
 // entryOf returns the file or symlink name in root, or nil if there is
-// nothing there.
-func entryOf(root *os.Root, name string) (*File, error) {
-	fi, err := root.Lstat(name)
+// nothing there, also when a parent of name is a symlink or a file.
+func entryOf(root *os.Root, name string) (_ *File, err error) {
+	dir, base, err := openParent(root, name, false)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotDir) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	fi, err := dir.Lstat(base)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -241,13 +288,13 @@ func entryOf(root *os.Root, name string) (*File, error) {
 	}
 	switch {
 	case fi.Mode()&fs.ModeSymlink != 0:
-		target, err := root.Readlink(name)
+		target, err := dir.Readlink(base)
 		if err != nil {
 			return nil, err
 		}
 		return &File{Link: target}, nil
 	case fi.Mode().IsRegular():
-		f, err := hashFile(root, name, defaultLimits.bytes)
+		f, err := hashFile(dir, base, defaultLimits.bytes)
 		return &f, err
 	}
 	return &File{Hash: notAFile}, nil

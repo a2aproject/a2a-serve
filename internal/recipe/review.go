@@ -15,6 +15,7 @@
 package recipe
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -200,10 +201,11 @@ func (f Files) match(name string) string {
 	}
 	entry, exists := f[resolved]
 	if exists && entry.Link != "" {
-		if _, ok := f.realpath(dir, true); !ok {
+		target, ok := f.realpath(dir, true)
+		if !ok {
 			return ""
 		}
-		return dir + " → " + path.Join(path.Dir(resolved), entry.Link)
+		return dir + " → " + target
 	}
 	if isDir {
 		// The sandbox keeps the skills of the folders it hides.
@@ -223,11 +225,18 @@ func (f Files) match(name string) string {
 	return name
 }
 
-// realpath resolves name the way the file system does, following the
-// symlinks of the recipe, including the one at the last component when
-// followLast is set. It reports false when the links loop or leave the
-// recipe.
+// realpath resolves name like [Files.resolve], and reports false when the
+// links loop or leave the recipe.
 func (f Files) realpath(name string, followLast bool) (string, bool) {
+	p, err := f.resolve(name, followLast)
+	return p, err == nil
+}
+
+// resolve resolves name the way the file system does, following the
+// symlinks of the recipe, including the one at the last component when
+// followLast is set. It fails when the links loop, leave the recipe or
+// lead into .a2a.
+func (f Files) resolve(name string, followLast bool) (string, error) {
 	queue := strings.Split(name, "/")
 	var resolved []string
 	hops := 0
@@ -239,10 +248,13 @@ func (f Files) realpath(name string, followLast bool) (string, bool) {
 			continue
 		case "..":
 			if len(resolved) == 0 {
-				return "", false
+				return "", errors.New("leads outside the recipe")
 			}
 			resolved = resolved[:len(resolved)-1]
 			continue
+		}
+		if len(resolved) == 0 && isAgentEntry(part) {
+			return "", fmt.Errorf("points into %s", part)
 		}
 		cur := path.Join(append(slices.Clone(resolved), part)...)
 		link := f[cur].Link
@@ -252,11 +264,11 @@ func (f Files) realpath(name string, followLast bool) (string, bool) {
 		}
 		hops++
 		if hops > maxLinkHops {
-			return "", false
+			return "", errors.New("loops")
 		}
 		queue = append(strings.Split(link, "/"), queue...)
 	}
-	return path.Join(resolved...), true
+	return path.Join(resolved...), nil
 }
 
 // maxLinkHops bounds the symlinks followed for one path, so that a loop
