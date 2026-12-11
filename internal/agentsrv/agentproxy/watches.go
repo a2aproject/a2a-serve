@@ -444,13 +444,15 @@ func (ws *Watches) poll(ctx context.Context, w store.Watch, user auth.Principal)
 }
 
 // transientPollError reports whether a poll failed because the agent
-// couldn't be reached or failed, which keeps its client for the next poll.
+// couldn't be reached, failed, or asked to slow down, which keeps its client
+// for the next poll.
 func transientPollError(err error) bool {
 	var netErr net.Error
 	if errors.Is(err, context.DeadlineExceeded) || errors.As(err, &netErr) {
 		return true
 	}
-	return errorStatus(err) >= http.StatusInternalServerError
+	status := errorStatus(err)
+	return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests || status == http.StatusRequestTimeout
 }
 
 // httpStatusMessage matches the error of the JSON-RPC client for a response

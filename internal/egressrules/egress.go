@@ -114,10 +114,23 @@ func Transport(origin string) *http.Transport {
 }
 
 func newTransport(origin string, public func(netip.AddrPort) bool) *http.Transport {
-	g := &guard{public: public, proxies: map[string]bool{}}
-	if u, err := url.Parse(origin); err == nil {
-		g.origin = net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), defaultPorts[u.Scheme]))
+	return newGuard(originAddr(origin), public).transport()
+}
+
+// originAddr is the host and port that origin connects to, or "".
+func originAddr(origin string) string {
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return ""
 	}
+	return strings.ToLower(net.JoinHostPort(u.Hostname(), cmp.Or(u.Port(), defaultPorts[u.Scheme])))
+}
+
+func newGuard(origin string, public func(netip.AddrPort) bool) *guard {
+	return &guard{origin: origin, public: public, proxies: map[string]bool{}, onPublic: func() {}}
+}
+
+func (g *guard) transport() *http.Transport {
 	return &http.Transport{
 		Proxy:                 g.proxy,
 		DialContext:           g.dial,
@@ -144,6 +157,8 @@ type guard struct {
 	// open is set when the origin is on a private network.
 	open    bool
 	proxies map[string]bool
+	// onPublic is called once the first connection finds the origin public.
+	onPublic func()
 }
 
 func (g *guard) proxy(r *http.Request) (*url.URL, error) {
@@ -189,10 +204,15 @@ func (g *guard) decide(host, address string) error {
 		return err
 	}
 	g.mu.Lock()
+	foundPublic := false
 	if !g.decided {
 		g.decided, g.open = true, !g.public(ap)
+		foundPublic = !g.open
 	}
 	g.mu.Unlock()
+	if foundPublic {
+		g.onPublic()
+	}
 	return g.check(host, address)
 }
 
@@ -208,6 +228,134 @@ func (g *guard) check(host, address string) error {
 		return nil
 	}
 	return fmt.Errorf("%w: %s is at %s", ErrPrivateAddress, host, ap.Addr())
+}
+
+// Transports keeps the transport of each origin, so that connections are
+// reused and an origin found public stays public for the life of the
+// process: a name that resolves to a private address later can't open the
+// guard of a new transport. It keeps at most max transports and closes the
+// least recently used one beyond, and remembers up to [maxPublicOrigins]
+// public origins.
+type Transports struct {
+	public func(netip.AddrPort) bool
+	max    int
+
+	mu      sync.Mutex
+	entries map[string]*transportEntry
+	// tick orders the entries and public origins by their last use.
+	tick uint64
+	// publicOrigins are the origins found public, with the tick they were
+	// last used at.
+	publicOrigins map[string]uint64
+}
+
+type transportEntry struct {
+	tr   *http.Transport
+	used uint64
+}
+
+// maxPublicOrigins bounds the public origins a [Transports] remembers.
+const maxPublicOrigins = 4096
+
+// NewTransports returns the transports of up to max origins at once.
+func NewTransports(max int) *Transports {
+	return newTransports(max, func(ap netip.AddrPort) bool { return Public(ap.Addr()) })
+}
+
+func newTransports(max int, public func(netip.AddrPort) bool) *Transports {
+	return &Transports{public: public, max: max, entries: map[string]*transportEntry{}, publicOrigins: map[string]uint64{}}
+}
+
+// Get returns the transport for requests that start at origin, as
+// [Transport] does, shared with earlier requests to the same host and port.
+func (t *Transports) Get(origin string) *http.Transport {
+	key := originAddr(origin)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tick++
+	if e := t.entries[key]; e != nil {
+		e.used = t.tick
+		return e.tr
+	}
+	g := newGuard(key, t.public)
+	if _, ok := t.publicOrigins[key]; ok {
+		// An earlier transport found the origin public.
+		g.decided = true
+		t.publicOrigins[key] = t.tick
+	} else {
+		g.onPublic = func() { t.rememberPublic(key) }
+	}
+	e := &transportEntry{tr: g.transport(), used: t.tick}
+	t.entries[key] = e
+	for len(t.entries) > max(t.max, 1) {
+		t.evictLocked()
+	}
+	return e.tr
+}
+
+// Forget drops the transport of origin and whether it was found public, so
+// that the next connection decides again. Call it only for a change the
+// owner made, such as adding a contact again.
+func (t *Transports) Forget(origin string) {
+	key := originAddr(origin)
+	t.mu.Lock()
+	e := t.entries[key]
+	delete(t.entries, key)
+	delete(t.publicOrigins, key)
+	t.mu.Unlock()
+	if e != nil {
+		e.tr.CloseIdleConnections()
+	}
+}
+
+func (t *Transports) rememberPublic(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tick++
+	t.publicOrigins[key] = t.tick
+	for len(t.publicOrigins) > maxPublicOrigins {
+		dropOldest(t.publicOrigins)
+	}
+}
+
+// evictLocked closes the least recently used transport.
+func (t *Transports) evictLocked() {
+	var (
+		oldest string
+		e      *transportEntry
+	)
+	for k, v := range t.entries {
+		if e == nil || v.used < e.used {
+			oldest, e = k, v
+		}
+	}
+	delete(t.entries, oldest)
+	e.tr.CloseIdleConnections()
+}
+
+func dropOldest(m map[string]uint64) {
+	var (
+		oldest string
+		used   uint64
+	)
+	for k, v := range m {
+		if oldest == "" || v < used {
+			oldest, used = k, v
+		}
+	}
+	delete(m, oldest)
+}
+
+// Close closes the idle connections of all transports. Later calls of Get
+// still work, and keep the origins found public.
+func (t *Transports) Close() {
+	t.mu.Lock()
+	entries := t.entries
+	t.entries = map[string]*transportEntry{}
+	t.mu.Unlock()
+	for _, e := range entries {
+		e.tr.CloseIdleConnections()
+	}
 }
 
 // CheckRedirect is the redirect policy of [http.Client], which also refuses

@@ -326,6 +326,54 @@ func TestContactClientsContactClientForgetsRemovedContact(t *testing.T) {
 	}
 }
 
+func TestContactClientsContactClientIgnoresCase(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newFakeContact(t)
+	st := openTestStore(t)
+	putContact(t, st, store.Contact{Name: "coder", URL: remote.URL})
+	cc := newTestContactClients(t, st, nil)
+	first, err := cc.contactClient(ctx, "coder")
+	if err != nil {
+		t.Fatalf("ContactClients.contactClient() error = %v", err)
+	}
+
+	cc.Forget(store.Contact{Name: "CODER", URL: remote.URL})
+
+	if got := cc.cachedClient("coder", store.Contact{URL: remote.URL, Via: ViaDirect}); got != nil {
+		t.Fatalf("ContactClients.cachedClient() after Forget in other case = %p, want none (first %p)", got, first)
+	}
+}
+
+func TestContactClientsEvictLeastRecentlyUsedClient(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	remote := newFakeContact(t)
+	st := openTestStore(t)
+	cc := newTestContactClients(t, st, nil)
+	c := store.Contact{URL: remote.URL, Via: ViaDirect}
+	for i := range maxContactClients + 1 {
+		c.Name = "c" + strconv.Itoa(i)
+		putContact(t, st, c)
+		if _, err := cc.contactClient(ctx, c.Name); err != nil {
+			t.Fatalf("ContactClients.contactClient(%s) error = %v", c.Name, err)
+		}
+		if i == 0 {
+			continue
+		}
+		if cc.cachedClient("c0", c) == nil && i < maxContactClients {
+			t.Fatalf("ContactClients.cachedClient(c0) after %d clients = none, want it kept", i+1)
+		}
+	}
+
+	if got := cc.cachedClient("c1", c); got != nil {
+		t.Fatalf("ContactClients.cachedClient(c1) over the cap = %p, want the least recently used client evicted", got)
+	}
+	if got := cc.cachedClient("c0", c); got == nil {
+		t.Fatalf("ContactClients.cachedClient(c0) over the cap = none, want the recently used client kept")
+	}
+}
+
 func TestContactClientsContactClientOfUnknownName(t *testing.T) {
 	t.Parallel()
 	cc := newTestContactClients(t, openTestStore(t), nil)

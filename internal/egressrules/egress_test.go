@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -174,6 +175,107 @@ func TestTransportOfPrivateOriginFollowsRedirectsIntoPrivateNetworks(t *testing.
 	}
 	if got != "private" {
 		t.Fatalf("Get(%s) = %q, want %q", origin.URL, got, "private")
+	}
+}
+
+func TestTransportsShareTheTransportOfAnOrigin(t *testing.T) {
+	t.Parallel()
+	ts := NewTransports(2)
+	t.Cleanup(ts.Close)
+
+	a := ts.Get("https://Example.com/a")
+
+	if b := ts.Get("https://example.com:443/b"); a != b {
+		t.Fatalf("Transports.Get() of the same origin returned another transport")
+	}
+	if c := ts.Get("https://example.com:8443/"); a == c {
+		t.Fatalf("Transports.Get() of another port returned the same transport")
+	}
+}
+
+func TestTransportsKeepAPublicOriginPublic(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		renew func(ts *Transports, origin string) *http.Transport
+	}{
+		{name: "cached transport", renew: func(ts *Transports, origin string) *http.Transport { return ts.Get(origin) }},
+		{name: "after eviction", renew: func(ts *Transports, origin string) *http.Transport {
+			ts.Get("https://other.example")
+			return ts.Get(origin)
+		}},
+		{name: "after close", renew: func(ts *Transports, origin string) *http.Transport {
+			ts.Close()
+			return ts.Get(origin)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if _, err := io.WriteString(w, "ok"); err != nil {
+					t.Errorf("writing the response: %v", err)
+				}
+			}))
+			t.Cleanup(pub.Close)
+			pubAddr := netip.MustParseAddrPort(pub.Listener.Addr().String())
+			var rebound atomic.Bool
+			ts := newTransports(1, func(ap netip.AddrPort) bool { return ap == pubAddr && !rebound.Load() })
+			t.Cleanup(ts.Close)
+			first := ts.Get(pub.URL)
+			if _, err := get(t, &http.Client{Transport: first}, pub.URL); err != nil {
+				t.Fatalf("Get(%s) error = %v", pub.URL, err)
+			}
+			first.CloseIdleConnections()
+			rebound.Store(true)
+
+			_, err := get(t, &http.Client{Transport: tc.renew(ts, pub.URL)}, pub.URL)
+
+			if !errors.Is(err, ErrPrivateAddress) {
+				t.Fatalf("Get(%s) after the origin resolved to a private address error = %v, want %v", pub.URL, err, ErrPrivateAddress)
+			}
+		})
+	}
+}
+
+func TestTransportsForgetLetsTheOriginDecideAgain(t *testing.T) {
+	t.Parallel()
+	pub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.WriteString(w, "ok"); err != nil {
+			t.Errorf("writing the response: %v", err)
+		}
+	}))
+	t.Cleanup(pub.Close)
+	pubAddr := netip.MustParseAddrPort(pub.Listener.Addr().String())
+	var moved atomic.Bool
+	ts := newTransports(1, func(ap netip.AddrPort) bool { return ap == pubAddr && !moved.Load() })
+	t.Cleanup(ts.Close)
+	if _, err := get(t, &http.Client{Transport: ts.Get(pub.URL)}, pub.URL); err != nil {
+		t.Fatalf("Get(%s) error = %v", pub.URL, err)
+	}
+	moved.Store(true)
+
+	ts.Forget(pub.URL)
+
+	if got, err := get(t, &http.Client{Transport: ts.Get(pub.URL)}, pub.URL); err != nil || got != "ok" {
+		t.Fatalf("Get(%s) after Forget = %q, %v, want %q", pub.URL, got, err, "ok")
+	}
+}
+
+func TestTransportsLetAPrivateOriginStayOpen(t *testing.T) {
+	t.Parallel()
+	_, priv, isPublic := servers(t, http.NotFoundHandler())
+	ts := newTransports(1, isPublic)
+	t.Cleanup(ts.Close)
+	if _, err := get(t, &http.Client{Transport: ts.Get(priv.URL)}, priv.URL); err != nil {
+		t.Fatalf("Get(%s) error = %v", priv.URL, err)
+	}
+	ts.Close()
+
+	got, err := get(t, &http.Client{Transport: ts.Get(priv.URL)}, priv.URL)
+
+	if err != nil || got != "private" {
+		t.Fatalf("Get(%s) of a private origin again = %q, %v, want %q", priv.URL, got, err, "private")
 	}
 }
 

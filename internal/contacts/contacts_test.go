@@ -211,3 +211,28 @@ func errorMatches(err, want error) bool {
 	}
 	return errors.Is(err, want)
 }
+
+func TestServiceForgetsAddedAndRemovedContacts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	srv := newCardServer(t, &a2a.AgentCard{Name: "coder"})
+	st := openStore(t)
+	var forgotten []string
+	m := Service{
+		Store:      st,
+		HTTPClient: func(store.Contact) *http.Client { return srv.Client() },
+		Forget:     func(c store.Contact) { forgotten = append(forgotten, c.Name+" "+c.URL) },
+	}
+
+	if _, err := m.Add(ctx, Request{Name: "coder", URL: srv.URL}); err != nil {
+		t.Fatalf("Service.Add() error = %v", err)
+	}
+	if err := m.Remove(ctx, "coder"); err != nil {
+		t.Fatalf("Service.Remove() error = %v", err)
+	}
+
+	want := []string{"coder " + srv.URL, "coder " + srv.URL}
+	if diff := gocmp.Diff(want, forgotten); diff != "" {
+		t.Fatalf("Service.Forget calls wrong result (-want +got) diff = %s", diff)
+	}
+}

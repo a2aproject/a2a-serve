@@ -74,8 +74,17 @@ type ContactClients struct {
 	cachedAt time.Time
 	// rediscovered is when rediscover last bypassed the cache.
 	rediscovered time.Time
-	clients      map[string]*contactClient
+	// clients are keyed by the lowercase name.
+	clients map[string]*contactClient
+	// clientUse orders the clients by their last use, for eviction.
+	clientUse uint64
+	// transports are the transports of the contacts reached directly.
+	transports *egressrules.Transports
 }
+
+// maxContactClients bounds the cached clients, and the transports of the
+// contacts reached directly.
+const maxContactClients = 256
 
 // ContactClientsDeps are the dependencies of [ContactClients].
 type ContactClientsDeps struct {
@@ -96,13 +105,14 @@ var _ approvals.RemoteAnswerer = (*ContactClients)(nil)
 // NewContactClients returns the contact clients of deps.
 func NewContactClients(deps ContactClientsDeps) *ContactClients {
 	return &ContactClients{
-		store:     deps.Store,
-		private:   deps.Private,
-		nodes:     deps.Nodes,
-		ads:       deps.Ads,
-		config:    deps.Config,
-		callerKey: deps.CallerKey,
-		clients:   map[string]*contactClient{},
+		store:      deps.Store,
+		private:    deps.Private,
+		nodes:      deps.Nodes,
+		ads:        deps.Ads,
+		config:     deps.Config,
+		callerKey:  deps.CallerKey,
+		clients:    map[string]*contactClient{},
+		transports: egressrules.NewTransports(maxContactClients),
 	}
 }
 
@@ -117,6 +127,7 @@ const (
 type contactClient struct {
 	contact store.Contact
 	client  *a2aclient.Client
+	used    uint64
 }
 
 // maxContactResponse limits the size of a response from a contact, and of
@@ -287,9 +298,11 @@ func (cc *ContactClients) onPrivateNetwork(ctx context.Context, u string) bool {
 // streams to the contact last as long as its task; callers bound requests
 // with their context.
 func (cc *ContactClients) HTTPClient(c store.Contact) *http.Client {
-	base := &http.Client{Transport: egressrules.Transport(c.URL), CheckRedirect: egressrules.CheckRedirect}
+	var base *http.Client
 	if c.Via == ViaPrivate && cc.private != nil {
 		base = cc.private.HTTPClient()
+	} else {
+		base = &http.Client{Transport: cc.transports.Get(c.URL), CheckRedirect: egressrules.CheckRedirect}
 	}
 	rt := base.Transport
 	if rt == nil {
@@ -553,7 +566,7 @@ func (cc *ContactClients) buildClient(ctx context.Context, name string, c store.
 	hc := cc.HTTPClient(c)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	card, err := agentcard.NewResolver(hc).Resolve(cctx, c.URL)
+	card, err := agentcard.NewResolver(hc).Resolve(cctx, c.URL, agentcard.WithPath(a2asrv.WellKnownAgentCardPath))
 	if err != nil {
 		return nil, fmt.Errorf("%s is %w (%w)", name, ErrOffline, err)
 	}
@@ -562,19 +575,43 @@ func (cc *ContactClients) buildClient(ctx context.Context, name string, c store.
 		return nil, fmt.Errorf("connecting to %s: %w", name, err)
 	}
 	cc.mu.Lock()
-	old := cc.clients[name]
-	cc.clients[name] = &contactClient{contact: c, client: client}
+	key := strings.ToLower(name)
+	dropped := []*contactClient{cc.clients[key]}
+	cc.clientUse++
+	cc.clients[key] = &contactClient{contact: c, client: client, used: cc.clientUse}
+	for len(cc.clients) > maxContactClients {
+		dropped = append(dropped, cc.evictClientLocked())
+	}
 	cc.mu.Unlock()
-	if old != nil {
-		destroyClient(old.client)
+	for _, old := range dropped {
+		if old != nil {
+			destroyClient(old.client)
+		}
 	}
 	return client, nil
+}
+
+// evictClientLocked drops the least recently used client.
+func (cc *ContactClients) evictClientLocked() *contactClient {
+	var (
+		oldest string
+		e      *contactClient
+	)
+	for k, v := range cc.clients {
+		if e == nil || v.used < e.used {
+			oldest, e = k, v
+		}
+	}
+	delete(cc.clients, oldest)
+	return e
 }
 
 func (cc *ContactClients) cachedClient(name string, c store.Contact) *a2aclient.Client {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
-	if cached := cc.clients[name]; cached != nil && sameContact(cached.contact, c) {
+	if cached := cc.clients[strings.ToLower(name)]; cached != nil && sameContact(cached.contact, c) {
+		cc.clientUse++
+		cached.used = cc.clientUse
 		return cached.client
 	}
 	return nil
@@ -584,19 +621,27 @@ func sameContact(a, b store.Contact) bool {
 	return a.URL == b.URL && a.Token == b.Token && a.Via == b.Via
 }
 
-// forgetClient drops the client of a contact, so that the next call
-// resolves its card again.
+// Forget drops the client of a contact and what its transport found about
+// its address, so that the owner's change, such as
+// moving the contact to a private network, takes effect.
+func (cc *ContactClients) Forget(c store.Contact) {
+	cc.forgetClient(c.Name)
+	cc.transports.Forget(c.URL)
+}
+
 func (cc *ContactClients) forgetClient(name string) {
+	key := strings.ToLower(name)
 	cc.mu.Lock()
-	old := cc.clients[name]
-	delete(cc.clients, name)
+	old := cc.clients[key]
+	delete(cc.clients, key)
 	cc.mu.Unlock()
 	if old != nil {
 		destroyClient(old.client)
 	}
 }
 
-// Close drops the clients of all contacts.
+// Close drops the clients of all contacts and closes their idle
+// connections.
 func (cc *ContactClients) Close(context.Context) error {
 	cc.mu.Lock()
 	clients := cc.clients
@@ -605,6 +650,7 @@ func (cc *ContactClients) Close(context.Context) error {
 	for _, c := range clients {
 		destroyClient(c.client)
 	}
+	cc.transports.Close()
 	return nil
 }
 

@@ -65,6 +65,9 @@ type Service struct {
 	// Changed is called after a contact is added or removed, or its card
 	// changed. Optional.
 	Changed func(ctx context.Context)
+	// Forget is called with a contact before it is added and after it is
+	// removed, to drop what was kept about how to reach it. Optional.
+	Forget func(c store.Contact)
 }
 
 // Request adds a contact. Without URL, the contact is looked up by name
@@ -103,6 +106,7 @@ func (m Service) Add(ctx context.Context, req Request) (store.Contact, error) {
 	case c.URL == "":
 		return store.Contact{}, ErrNeedsNetwork
 	}
+	m.forget(c)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if req.Code != "" {
@@ -211,15 +215,25 @@ func (m Service) List(ctx context.Context) ([]store.Contact, error) {
 // Remove removes a contact. It returns [store.ErrNotFound] for a name which
 // isn't one.
 func (m Service) Remove(ctx context.Context, name string) error {
-	err := m.Store.DeleteContact(ctx, name)
+	c, err := m.Store.Contact(ctx, name)
+	if err == nil {
+		err = m.Store.DeleteContact(ctx, name)
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		return &agenterr.NotFoundError{Kind: "contact", Name: name}
 	}
 	if err != nil {
 		return err
 	}
+	m.forget(c)
 	m.changed(ctx)
 	return nil
+}
+
+func (m Service) forget(c store.Contact) {
+	if m.Forget != nil {
+		m.Forget(c)
+	}
 }
 
 // TokenClient returns base, which sends the token of c with requests to the
