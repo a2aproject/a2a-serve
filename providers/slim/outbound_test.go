@@ -30,6 +30,8 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2aclient/agentcard"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	a2aslimrpc "github.com/agntcy/slim-a2a-go/a2aslimrpc/v1"
+	slim_rpc "github.com/agntcy/slim-bindings-go/v3/slim_rpc"
 	"github.com/google/go-cmp/cmp"
 )
 
@@ -263,5 +265,121 @@ func TestPeersEvictAndDestroy(t *testing.T) {
 	check("close", map[string]int{"a": 2, "b": 1, "c": 1, "d": 1})
 	if _, _, err := ps.acquire(n("a")); !errors.Is(err, errClosed) {
 		t.Fatalf("peers.acquire() after close error = %v, want %v", err, errClosed)
+	}
+}
+
+// cardTransport answers with a card whose interfaces lead off the SLIM
+// network, and records the params of the calls it gets.
+type cardTransport struct {
+	fakeTransport
+	params chan a2aclient.ServiceParams
+}
+
+func (c *cardTransport) GetExtendedAgentCard(context.Context, a2aclient.ServiceParams, *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
+	return &a2a.AgentCard{
+		Name: c.name.String(),
+		SupportedInterfaces: []*a2a.AgentInterface{
+			a2a.NewAgentInterface("http://127.0.0.1:8080/", a2a.TransportProtocolJSONRPC),
+			a2a.NewAgentInterface("http://169.254.169.254/", a2a.TransportProtocolHTTPJSON),
+			a2a.NewAgentInterface("10.0.0.1:443", a2a.TransportProtocolGRPC),
+			a2a.NewAgentInterface("other/org/agent", a2aslimrpc.SLIMProtocol),
+		},
+		Signatures: []a2a.AgentCardSignature{{Protected: "e30", Signature: "c2ln"}},
+	}, nil
+}
+
+func (c *cardTransport) SendMessage(_ context.Context, p a2aclient.ServiceParams, _ *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+	c.params <- p
+	return a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("ok")), nil
+}
+
+func newCardPeers() (*peers, chan a2aclient.ServiceParams) {
+	params := make(chan a2aclient.ServiceParams, 1)
+	return newPeers(maxPeers, func(n name) (a2aclient.Transport, error) {
+		return &cardTransport{fakeTransport: fakeTransport{name: n, destroyed: &destroyCounter{counts: map[string]int{}}}, params: params}, nil
+	}), params
+}
+
+func TestOutboundKeepsCardOnTheNetwork(t *testing.T) {
+	t.Parallel()
+	ps, _ := newCardPeers()
+	srv := httptest.NewServer(&outbound{peers: ps})
+	t.Cleanup(srv.Close)
+	coderURL := "http://slim.local/a2a/demo/coder"
+
+	card, err := agentcard.NewResolver(slimClient(srv)).Resolve(t.Context(), coderURL, agentcard.WithPath(a2asrv.WellKnownAgentCardPath))
+	if err != nil {
+		t.Fatalf("Resolver.Resolve() error = %v", err)
+	}
+
+	want := []*a2a.AgentInterface{
+		a2a.NewAgentInterface(coderURL, a2a.TransportProtocolJSONRPC),
+		a2a.NewAgentInterface(coderURL, a2a.TransportProtocolHTTPJSON),
+		a2a.NewAgentInterface("a2a/demo/coder", a2aslimrpc.SLIMProtocol),
+	}
+	if diff := cmp.Diff(want, card.SupportedInterfaces); diff != "" {
+		t.Fatalf("card interfaces wrong result (-want +got) diff = %s", diff)
+	}
+	if len(card.Signatures) != 0 {
+		t.Fatalf("card signatures = %v, want none", card.Signatures)
+	}
+}
+
+func TestOutboundForwardsCallHeaders(t *testing.T) {
+	t.Parallel()
+	ps, params := newCardPeers()
+	srv := httptest.NewServer(&outbound{peers: ps})
+	t.Cleanup(srv.Close)
+	sent := a2aclient.ServiceParams{
+		"Authorization":      {"Bearer t0k"},
+		"X-A2A-Serve-Hops":   {"2"},
+		"X-A2A-Serve-Caller": {"c-1"},
+		"X-Other":            {"dropped"},
+	}
+	msg := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}
+
+	if _, err := a2aclient.NewJSONRPCTransport("http://slim.local/a2a/demo/coder", slimClient(srv)).SendMessage(t.Context(), sent, msg); err != nil {
+		t.Fatalf("SendMessage() error = %v", err)
+	}
+
+	want := a2aclient.ServiceParams{
+		"Authorization":      {"Bearer t0k"},
+		"X-A2A-Serve-Hops":   {"2"},
+		"X-A2A-Serve-Caller": {"c-1"},
+	}
+	if diff := cmp.Diff(want, <-params); diff != "" {
+		t.Fatalf("params at the SLIM transport wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestInboundForwardsCallMetadata(t *testing.T) {
+	t.Parallel()
+	got := make(chan a2aclient.ServiceParams, 1)
+	tr := &cardTransport{fakeTransport: fakeTransport{destroyed: &destroyCounter{counts: map[string]int{}}}, params: got}
+	f := &forwarder{
+		open:   func(context.Context) (a2aclient.Transport, func(), error) { return tr, func() {}, nil },
+		params: inboundParams,
+	}
+	ctx := slim_rpc.WithMetadata(t.Context(), map[string]string{
+		"authorization":      "Bearer t0k",
+		"x-a2a-serve-hops":   "1",
+		"X-A2A-Serve-Caller": "c-2",
+		"a2a-version":        "0.1",
+		"x-other":            "dropped",
+	})
+	msg := &a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi"))}
+
+	if _, err := f.SendMessage(ctx, msg); err != nil {
+		t.Fatalf("forwarder.SendMessage() error = %v", err)
+	}
+
+	want := a2aclient.ServiceParams{
+		a2a.SvcParamVersion:  {string(a2a.Version)},
+		"Authorization":      {"Bearer t0k"},
+		"X-A2A-Serve-Hops":   {"1"},
+		"X-A2A-Serve-Caller": {"c-2"},
+	}
+	if diff := cmp.Diff(want, <-got); diff != "" {
+		t.Fatalf("params at the server wrong result (-want +got) diff = %s", diff)
 	}
 }

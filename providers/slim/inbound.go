@@ -50,8 +50,7 @@ type inbound struct {
 func newInbound(in *netprovider.Inbound, self name, id identity) *inbound {
 	h := &inbound{in: in, self: self, id: id, slots: make(chan struct{}, maxInbound)}
 	h.open = h.openTransport
-	// SLIM callers speak the A2A version of the SLIMRPC service.
-	h.params = a2aclient.ServiceParams{a2a.SvcParamVersion: {string(a2a.Version)}}
+	h.params = inboundParams
 	return h
 }
 

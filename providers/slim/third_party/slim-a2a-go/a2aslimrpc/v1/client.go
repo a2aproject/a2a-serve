@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"iter"
+	"maps"
+	"strings"
 
 	a2a "github.com/a2aproject/a2a-go/v2/a2a"
 	a2agoClient "github.com/a2aproject/a2a-go/v2/a2aclient"
@@ -66,13 +68,13 @@ func WithSLIMRPCTransport(app *slim_bindings.App, connID *uint64) a2agoClient.Fa
 
 // SendMessage implements [a2agoClient.Transport] — sends a message and returns a non-streaming response.
 func (t *Transport) SendMessage(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.SendMessageRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.SendMessageRequest,
 ) (a2a.SendMessageResult, error) {
 	pbReq, err := t.conv.ToProtoSendMessageRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.SendMessage(ctx, pbReq)
+	resp, err := t.client.SendMessage(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +83,7 @@ func (t *Transport) SendMessage(
 
 // SendStreamingMessage implements [a2agoClient.Transport] — sends a message and returns a streaming event iterator.
 func (t *Transport) SendStreamingMessage(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.SendMessageRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.SendMessageRequest,
 ) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		pbReq, err := t.conv.ToProtoSendMessageRequest(req)
@@ -89,7 +91,7 @@ func (t *Transport) SendStreamingMessage(
 			yield(nil, err)
 			return
 		}
-		stream, err := t.client.SendStreamingMessage(ctx, pbReq)
+		stream, err := t.client.SendStreamingMessage(withMetadata(ctx, params), pbReq)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -117,13 +119,13 @@ func (t *Transport) SendStreamingMessage(
 
 // GetTask implements [a2agoClient.Transport] — retrieves a task by ID.
 func (t *Transport) GetTask(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.GetTaskRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.GetTaskRequest,
 ) (*a2a.Task, error) {
 	pbReq, err := t.conv.ToProtoGetTaskRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.GetTask(ctx, pbReq)
+	resp, err := t.client.GetTask(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -132,13 +134,13 @@ func (t *Transport) GetTask(
 
 // ListTasks implements [a2agoClient.Transport] — lists tasks matching the request filters.
 func (t *Transport) ListTasks(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.ListTasksRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.ListTasksRequest,
 ) (*a2a.ListTasksResponse, error) {
 	pbReq, err := t.conv.ToProtoListTasksRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.ListTasks(ctx, pbReq)
+	resp, err := t.client.ListTasks(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -147,13 +149,13 @@ func (t *Transport) ListTasks(
 
 // CancelTask implements [a2agoClient.Transport] — requests cancellation of a task.
 func (t *Transport) CancelTask(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.CancelTaskRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.CancelTaskRequest,
 ) (*a2a.Task, error) {
 	pbReq, err := t.conv.ToProtoCancelTaskRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.CancelTask(ctx, pbReq)
+	resp, err := t.client.CancelTask(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +164,7 @@ func (t *Transport) CancelTask(
 
 // SubscribeToTask implements [a2agoClient.Transport] — (re)subscribes to a task's event stream.
 func (t *Transport) SubscribeToTask(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.SubscribeToTaskRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.SubscribeToTaskRequest,
 ) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		pbReq, err := t.conv.ToProtoSubscribeToTaskRequest(req)
@@ -170,7 +172,7 @@ func (t *Transport) SubscribeToTask(
 			yield(nil, err)
 			return
 		}
-		stream, err := t.client.SubscribeToTask(ctx, pbReq)
+		stream, err := t.client.SubscribeToTask(withMetadata(ctx, params), pbReq)
 		if err != nil {
 			yield(nil, err)
 			return
@@ -198,13 +200,13 @@ func (t *Transport) SubscribeToTask(
 
 // GetTaskPushConfig implements [a2agoClient.Transport] — retrieves a push notification config.
 func (t *Transport) GetTaskPushConfig(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.GetTaskPushConfigRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.GetTaskPushConfigRequest,
 ) (*a2a.TaskPushConfig, error) {
 	pbReq, err := t.conv.ToProtoGetTaskPushConfigRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.GetTaskPushNotificationConfig(ctx, pbReq)
+	resp, err := t.client.GetTaskPushNotificationConfig(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -213,13 +215,13 @@ func (t *Transport) GetTaskPushConfig(
 
 // ListTaskPushConfigs implements [a2agoClient.Transport] — lists push notification configs for a task.
 func (t *Transport) ListTaskPushConfigs(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.ListTaskPushConfigRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.ListTaskPushConfigRequest,
 ) ([]*a2a.TaskPushConfig, error) {
 	pbReq, err := t.conv.ToProtoListTaskPushConfigRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.ListTaskPushNotificationConfigs(ctx, pbReq)
+	resp, err := t.client.ListTaskPushNotificationConfigs(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -232,13 +234,13 @@ func (t *Transport) ListTaskPushConfigs(
 
 // CreateTaskPushConfig implements [a2agoClient.Transport] — creates a push notification config.
 func (t *Transport) CreateTaskPushConfig(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.PushConfig,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.PushConfig,
 ) (*a2a.TaskPushConfig, error) {
 	pbReq, err := t.conv.ToProtoCreateTaskPushConfigRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.CreateTaskPushNotificationConfig(ctx, pbReq)
+	resp, err := t.client.CreateTaskPushNotificationConfig(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -247,25 +249,25 @@ func (t *Transport) CreateTaskPushConfig(
 
 // DeleteTaskPushConfig implements [a2agoClient.Transport] — deletes a push notification config.
 func (t *Transport) DeleteTaskPushConfig(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.DeleteTaskPushConfigRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.DeleteTaskPushConfigRequest,
 ) error {
 	pbReq, err := t.conv.ToProtoDeleteTaskPushConfigRequest(req)
 	if err != nil {
 		return err
 	}
-	_, err = t.client.DeleteTaskPushNotificationConfig(ctx, pbReq)
+	_, err = t.client.DeleteTaskPushNotificationConfig(withMetadata(ctx, params), pbReq)
 	return err
 }
 
 // GetExtendedAgentCard implements [a2agoClient.Transport] — retrieves the agent's extended card.
 func (t *Transport) GetExtendedAgentCard(
-	ctx context.Context, _ a2agoClient.ServiceParams, req *a2a.GetExtendedAgentCardRequest,
+	ctx context.Context, params a2agoClient.ServiceParams, req *a2a.GetExtendedAgentCardRequest,
 ) (*a2a.AgentCard, error) {
 	pbReq, err := t.conv.ToProtoGetExtendedAgentCardRequest(req)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := t.client.GetExtendedAgentCard(ctx, pbReq)
+	resp, err := t.client.GetExtendedAgentCard(withMetadata(ctx, params), pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -276,4 +278,22 @@ func (t *Transport) GetExtendedAgentCard(
 func (t *Transport) Destroy() error {
 	t.channel.Destroy()
 	return nil
+}
+
+// withMetadata returns ctx with params added to its SLIMRPC metadata, so
+// that the service params reach the server as they would as HTTP headers.
+// Several values of one key are joined as in an HTTP header.
+func withMetadata(ctx context.Context, params a2agoClient.ServiceParams) context.Context {
+	if len(params) == 0 {
+		return ctx
+	}
+	md, _ := slim_rpc.MetadataFromContext(ctx)
+	merged := make(map[string]string, len(md)+len(params))
+	maps.Copy(merged, md)
+	for k, v := range params {
+		if len(v) > 0 {
+			merged[strings.ToLower(k)] = strings.Join(v, ", ")
+		}
+	}
+	return slim_rpc.WithMetadata(ctx, merged)
 }

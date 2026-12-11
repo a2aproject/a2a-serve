@@ -164,6 +164,8 @@ type agent struct {
 	mu      sync.Mutex
 	callers map[netprovider.Caller]bool
 	health  []string
+	// headers are the call headers of the last message.
+	headers http.Header
 }
 
 func join(t *testing.T, network, name string) *agent {
@@ -211,6 +213,14 @@ func (a *agent) serveEcho(t *testing.T, name string) {
 		}
 		a.mu.Lock()
 		a.callers[c] = true
+		if r.Method == http.MethodPost {
+			a.headers = http.Header{}
+			for _, k := range callHeaders {
+				if v := r.Header.Values(k); len(v) > 0 {
+					a.headers[http.CanonicalHeaderKey(k)] = v
+				}
+			}
+		}
 		a.mu.Unlock()
 		mux.ServeHTTP(w, r)
 	})}
@@ -236,6 +246,12 @@ func (a *agent) healthStates() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.Clone(a.health)
+}
+
+func (a *agent) lastHeaders() http.Header {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.headers.Clone()
 }
 
 func (a *agent) seenCallers() map[netprovider.Caller]bool {
@@ -361,6 +377,39 @@ func TestAgentsCallEachOther(t *testing.T) {
 	want := map[netprovider.Caller]bool{slimCaller("a2a/" + ns + "/reviewer"): true}
 	if diff := cmp.Diff(want, coder.seenCallers()); diff != "" {
 		t.Fatalf("callers of coder wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestAgentsCallEachOtherWithCallHeaders(t *testing.T) {
+	t.Parallel()
+	requireNode(t)
+	ns := namespace(t)
+	network := endpoint + "?namespace=" + ns + "&peers=reviewer,coder"
+	coder := join(t, network, "coder")
+	reviewer := join(t, network, "reviewer")
+	tr := a2aclient.NewJSONRPCTransport("http://slim.local/a2a/"+ns+"/coder", &http.Client{Transport: reviewer.p.Transport(), Timeout: time.Minute})
+	t.Cleanup(func() { destroy(tr) })
+	params := a2aclient.ServiceParams{
+		"Authorization":      {"Bearer t0k"},
+		"X-A2A-Serve-Hops":   {"2"},
+		"X-A2A-Serve-Caller": {"c-1"},
+		"X-Other":            {"dropped"},
+	}
+
+	if _, err := tr.SendMessage(ctx(t), params, message("hello")); err != nil {
+		t.Fatalf("Transport.SendMessage() error = %v", err)
+	}
+	if got, state := streamText(t, tr.SendStreamingMessage(ctx(t), params, message("streamed"))); state != a2a.TaskStateCompleted {
+		t.Fatalf("Transport.SendStreamingMessage() = %q, %v; want %v", got, state, a2a.TaskStateCompleted)
+	}
+
+	want := http.Header{
+		"Authorization":      {"Bearer t0k"},
+		"X-A2a-Serve-Hops":   {"2"},
+		"X-A2a-Serve-Caller": {"c-1"},
+	}
+	if diff := cmp.Diff(want, coder.lastHeaders()); diff != "" {
+		t.Fatalf("call headers at coder wrong result (-want +got) diff = %s", diff)
 	}
 }
 

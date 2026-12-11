@@ -610,11 +610,12 @@ func (e *external) routed(raw string) bool {
 }
 
 // HTTPClient sends requests to the provider's hosts through its CONNECT
-// tunnel, and others over the internet.
+// tunnel. It refuses other URLs and redirects to them, which peers pick, so
+// that a peer can't send the host's requests to its own networks.
 func (e *external) HTTPClient() *http.Client {
-	return &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+	return &http.Client{CheckRedirect: e.checkRedirect, Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL == nil || !e.routed(r.URL.String()) {
-			return http.DefaultTransport.RoundTrip(r)
+			return nil, ErrOffNetwork
 		}
 		tr := e.tunnel(wantsStream(r))
 		if tr == nil {
@@ -632,6 +633,16 @@ func (e *external) HTTPClient() *http.Client {
 		}
 		return checkPeerResponse(resp, err)
 	})}
+}
+
+func (e *external) checkRedirect(req *http.Request, via []*http.Request) error {
+	if !e.routed(req.URL.String()) {
+		return ErrOffNetwork
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 // tunnel returns the transport through the provider's tunnel once the

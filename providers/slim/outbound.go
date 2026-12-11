@@ -30,6 +30,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	a2aslimrpc "github.com/agntcy/slim-a2a-go/a2aslimrpc/v1"
 )
 
 const (
@@ -100,6 +101,14 @@ func serveCard(w http.ResponseWriter, r *http.Request, n name, t a2aclient.Trans
 		http.Error(w, "the agent "+n.String()+" didn't send its card over SLIM: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	// The peer picks its card's interfaces, and the server dials them, so
+	// they are replaced with the ones the provider serves for the peer.
+	card.SupportedInterfaces = []*a2a.AgentInterface{
+		a2a.NewAgentInterface(n.privateURL(), a2a.TransportProtocolJSONRPC),
+		a2a.NewAgentInterface(n.privateURL(), a2a.TransportProtocolHTTPJSON),
+		a2a.NewAgentInterface(n.String(), a2aslimrpc.SLIMProtocol),
+	}
+	card.Signatures = nil
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(card); err != nil {
 		slog.Debug("writing a card", "error", err)
@@ -150,7 +159,7 @@ func (ps *peers) acquire(n name) (*peer, func(), error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		f := &forwarder{open: func(context.Context) (a2aclient.Transport, func(), error) { return t, func() {}, nil }}
+		f := &forwarder{open: func(context.Context) (a2aclient.Transport, func(), error) { return t, func() {}, nil }, params: outboundParams}
 		p = &peer{
 			t:       t,
 			jsonrpc: a2asrv.NewJSONRPCHandler(f, a2asrv.WithTransportKeepAlive(keepAlive)),

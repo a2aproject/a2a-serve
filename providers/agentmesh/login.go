@@ -35,6 +35,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/a2aproject/a2a-serve/internal/agentmesh"
+	"github.com/a2aproject/a2a-serve/internal/egressrules"
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
 	"github.com/a2aproject/a2a-serve/netprovider"
 )
@@ -151,6 +152,22 @@ type relayInfo struct {
 
 func (l *relayLogin) relayURL() string { return strings.TrimSuffix(l.RelayURL, "/") }
 
+// secure reports whether tokens may be sent to u: it uses https, or it is
+// on this machine as the relay is.
+func (l *relayLogin) secure(u string) bool {
+	if agentmesh.InsecureLoopback(u) {
+		return agentmesh.InsecureLoopback(l.RelayURL)
+	}
+	return agentmesh.SecureURL(u)
+}
+
+// relayClient returns an HTTP client for the relay at relayURL and its
+// identity provider, which refuses redirects from https to http and keeps
+// a public relay out of private networks.
+func relayClient(relayURL string, timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: egressrules.Transport(relayURL), CheckRedirect: egressrules.CheckRedirect}
+}
+
 // info reads the relay's identity provider, which agents sign in with.
 func (l *relayLogin) info(ctx context.Context) (relayInfo, error) {
 	info, err := fetchRelayInfo(ctx, l.HTTP, l.RelayURL)
@@ -160,7 +177,7 @@ func (l *relayLogin) info(ctx context.Context) (relayInfo, error) {
 	if info.issuer == "" || info.clientID == "" {
 		return relayInfo{}, errors.New("the relay doesn't let agents sign in; join it with --relay-token")
 	}
-	if !agentmesh.SecureURL(info.issuer) {
+	if !l.secure(info.issuer) {
 		return relayInfo{}, fmt.Errorf("the relay's identity provider %s doesn't use https; join it with --relay-token", relayText(info.issuer))
 	}
 	return info, nil
@@ -281,7 +298,7 @@ func (l *relayLogin) Token(ctx context.Context) (string, error) {
 		return "", errors.New("the relay's identity provider has no token endpoint; join it with --relay-token")
 	}
 	for _, u := range []string{disc.TokenEndpoint, disc.DeviceEndpoint} {
-		if u != "" && !agentmesh.SecureURL(u) {
+		if u != "" && !l.secure(u) {
 			return "", fmt.Errorf("the relay's identity provider sends tokens to %s, which doesn't use https; join it with --relay-token", relayText(u))
 		}
 	}

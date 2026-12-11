@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -83,7 +82,7 @@ func (j *join) newMeshServer() meshServer {
 	// Without a token, the agent signs in with an account; the first run
 	// prints the link, later runs use the stored identity.
 	if j.req.Token == "" {
-		login := &relayLogin{RelayURL: j.req.URL, StateDir: j.req.StateDir, HTTP: &http.Client{Timeout: 30 * time.Second}, Logf: j.logf, Poll: time.Second}
+		login := &relayLogin{RelayURL: j.req.URL, StateDir: j.req.StateDir, HTTP: relayClient(j.req.URL, 30*time.Second), Logf: j.logf, Poll: time.Second}
 		srv.TokenSource = login.Token
 	}
 	return j.serve(srv)
@@ -115,7 +114,7 @@ func (j *join) up(ctx context.Context) (meshServer, *meshnet.Status, error) {
 	srv, st, err = j.settleInvite(ctx, invite, srv, st, err)
 	if err != nil {
 		if peerID := savedPeerID(j.req.StateDir); peerID != "" {
-			if rerr := relayRemoval(ctx, &http.Client{Timeout: 10 * time.Second}, j.req, peerID); rerr != nil {
+			if rerr := relayRemoval(ctx, relayClient(j.req.URL, 10*time.Second), j.req, peerID); rerr != nil {
 				closeServer(srv)
 				return nil, nil, netprovider.RemovedError(rerr.Error(), "")
 			}
