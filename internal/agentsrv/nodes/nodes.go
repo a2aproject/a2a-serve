@@ -35,6 +35,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 
 	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 	"github.com/a2aproject/a2a-serve/internal/a2alimit"
@@ -60,6 +61,10 @@ func defaultWebhookRetries() []time.Duration {
 
 const inboxSize = 200
 
+// maxTurnKeys is how many idempotency keys a task keeps per turn. Past it
+// the oldest key is dropped.
+const maxTurnKeys = 1000
+
 // Config configures a [Host].
 type Config struct {
 	Store *store.Store
@@ -73,8 +78,9 @@ type Config struct {
 	// context, or rejects it.
 	Authenticate func(listener string, next http.Handler) http.Handler
 	// A2ARoute serves an A2A transport on a listener to authenticated
-	// callers, and bounds the request body.
-	A2ARoute func(listener string, next http.Handler) http.Handler
+	// callers, and bounds the request body. admit runs after authentication
+	// and before the body is read.
+	A2ARoute func(listener string, admit func(http.Handler) http.Handler, next http.Handler) http.Handler
 	// WebhookRetries are the delays before each wake delivery attempt;
 	// nil uses the default retries.
 	WebhookRetries []time.Duration
@@ -105,7 +111,8 @@ type Host struct {
 	handlers map[string]a2asrv.RequestHandler
 	open     map[a2a.TaskID]*nodeWaiter
 	keys     map[a2a.TaskID]*turnKeys
-	inbox    map[string][]*mailboxapi.InboxEntry
+	inbox    map[string][]*inboxEntry
+	saves    *saves
 	// stopped is set by Stop, after which wakes aren't delivered.
 	stopped    bool
 	deliveries sync.WaitGroup
@@ -126,6 +133,8 @@ func (w *nodeWaiter) close() { w.once.Do(func() { close(w.done) }) }
 type turnKeys struct {
 	w    *nodeWaiter
 	seen map[string]*keyedEvent
+	// order has the keys of seen, oldest first.
+	order []string
 }
 
 // keyedEvent is an event posted with an idempotency key. done is closed
@@ -141,6 +150,14 @@ type nodeDelivery struct {
 	result chan error
 }
 
+// inboxEntry is a wake in the inbox of a node. Its envelope has no message:
+// inbox reads load the message with messageID from the task store, so that
+// the inbox holds no message bodies.
+type inboxEntry struct {
+	mailboxapi.InboxEntry
+	messageID string
+}
+
 // New returns a host whose background work runs until ctx ends.
 func New(ctx context.Context, cfg Config) *Host {
 	if cfg.WebhookRetries == nil {
@@ -152,7 +169,8 @@ func New(ctx context.Context, cfg Config) *Host {
 		handlers: map[string]a2asrv.RequestHandler{},
 		open:     map[a2a.TaskID]*nodeWaiter{},
 		keys:     map[a2a.TaskID]*turnKeys{},
-		inbox:    map[string][]*mailboxapi.InboxEntry{},
+		inbox:    map[string][]*inboxEntry{},
+		saves:    &saves{pending: map[any]chan error{}},
 		failed:   map[string]bool{},
 	}
 }
@@ -190,7 +208,7 @@ func (n *Host) Handler(id string) a2asrv.RequestHandler {
 		return h
 	}
 	h = a2alimit.NewHandler(a2asrv.NewHandler(&nodeExecutor{n: n, node: id},
-		a2asrv.WithTaskStore(ts.CutLists()),
+		a2asrv.WithTaskStore(savingStore{Store: ts.CutLists(), saves: n.saves}),
 		a2asrv.WithUpdateMaterializer(ts.UpdateMaterializer()),
 		a2asrv.WithCallInterceptors(a2aerr.Sanitizer{}, a2alimit.NewMessageCheck(a2alimit.Default()), &nodeCallerInterceptor{node: id, advertised: n.cfg.Advertised, tasks: ts}),
 		a2asrv.WithCapabilityChecks(&a2a.AgentCapabilities{Streaming: true}),
@@ -252,6 +270,9 @@ func (c *nodeCallerInterceptor) Before(ctx context.Context, callCtx *a2asrv.Call
 	if !ok {
 		return ctx, nil, a2a.ErrUnauthenticated
 	}
+	if p.Hops > auth.MaxHops {
+		return ctx, nil, fmt.Errorf("%w: too many agents in this chain (%d)", a2a.ErrUnauthorized, p.Hops)
+	}
 	if !mayCallNode(p, c.advertised, c.node) {
 		return ctx, nil, fmt.Errorf("%w: %s", a2a.ErrUnauthorized, errNodeCaller)
 	}
@@ -262,10 +283,25 @@ func (c *nodeCallerInterceptor) Before(ctx context.Context, callCtx *a2asrv.Call
 		_, err := c.tasks.Header(ctx, sub.ID)
 		return ctx, nil, err
 	}
-	if msg, ok := req.Payload.(*a2a.SendMessageRequest); ok && msg.Message != nil && msg.Message.TaskID != "" {
-		return ctx, nil, c.tasks.CheckNotFailed(ctx, msg.Message.TaskID)
+	msg, ok := req.Payload.(*a2a.SendMessageRequest)
+	if !ok || msg.Message == nil {
+		return ctx, nil, nil
 	}
-	return ctx, nil, nil
+	// The hosting agent calls for all its users as one principal.
+	if !p.IsOwner() && p.Network != network.ListenerHarness {
+		if err := c.tasks.CheckConversation(ctx, p.ID, msg.Message.ContextID); err != nil {
+			return ctx, nil, err
+		}
+	}
+	if msg.Message.TaskID == "" {
+		return ctx, nil, nil
+	}
+	// a2a-go reports a running execution before it loads the task in the
+	// caller's scope, which tells another caller's task from an unknown one.
+	if _, err := c.tasks.Header(ctx, msg.Message.TaskID); errors.Is(err, a2a.ErrTaskNotFound) {
+		return ctx, nil, err
+	}
+	return ctx, nil, c.tasks.CheckNotFailed(ctx, msg.Message.TaskID)
 }
 
 // Register adds the node routes to a listener's mux. members bounds the
@@ -286,11 +322,24 @@ func (n *Host) Register(mux *http.ServeMux, kind string, base func(*http.Request
 		r2 := r.Clone(r.Context())
 		r2.URL.Path, r2.URL.RawPath = rest, ""
 		h := n.Handler(id)
+		jsonrpc := r.Method == http.MethodPost && rest == "/"
 		inner := a2asrv.NewRESTHandler(h, a2asrv.WithTransportKeepAlive(15*time.Second))
-		if r.Method == http.MethodPost && rest == "/" {
+		if jsonrpc {
 			inner = a2asrv.NewJSONRPCHandler(h, a2asrv.WithTransportKeepAlive(15*time.Second))
 		}
-		n.cfg.A2ARoute(kind, inner).ServeHTTP(w, r2)
+		// a2a-go reads and parses the body before the call interceptors run,
+		// so callers who may not call the node are refused first.
+		admit := func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if p, ok := auth.PrincipalFrom(r.Context()); !ok || !mayCallNode(p, n.cfg.Advertised, id) {
+					jsonhttp.SkipBody(w, r)
+					a2aerr.WriteHTTP(w, jsonrpc, http.StatusForbidden, a2a.ErrUnauthorized, errNodeCaller)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		}
+		n.cfg.A2ARoute(kind, admit, inner).ServeHTTP(w, r2)
 	}
 	node := jsonhttp.RequireJSON(http.HandlerFunc(serveNode))
 	mux.Handle("/n/{node}", node)
@@ -469,17 +518,50 @@ func (n *Host) handleInbox(w http.ResponseWriter, r *http.Request, _ string, nod
 	all := r.URL.Query().Get("all") != ""
 	n.mu.Lock()
 	out := []mailboxapi.InboxEntry{}
+	var messageIDs []string
 	for _, e := range n.inbox[node.ID] {
-		entry := *e
+		entry := e.InboxEntry
 		if entry.Envelope.Kind == mailboxapi.KindTask || entry.Envelope.Kind == mailboxapi.KindMessage {
 			entry.Open = n.open[a2a.TaskID(entry.Envelope.TaskID)] != nil
 		}
 		if all || !entry.Delivered || entry.Open {
 			out = append(out, entry)
+			messageIDs = append(messageIDs, e.messageID)
 		}
 	}
 	n.mu.Unlock()
+	n.loadMessages(r.Context(), node.ID, out, messageIDs)
 	jsonhttp.Write(w, http.StatusOK, mailboxapi.Inbox{Entries: out})
+}
+
+// loadMessages puts the message with messageIDs[i] of its task back into
+// the envelope of entries[i]. A message that is gone stays out.
+func (n *Host) loadMessages(ctx context.Context, node string, entries []mailboxapi.InboxEntry, messageIDs []string) {
+	owner := auth.WithPrincipal(ctx, auth.Owner())
+	histories := map[string][]*a2a.Message{}
+	for i := range entries {
+		env := &entries[i].Envelope
+		if messageIDs[i] == "" {
+			continue
+		}
+		history, ok := histories[env.TaskID]
+		if !ok {
+			t, err := n.tasks(ctx, node).Get(owner, a2a.TaskID(env.TaskID))
+			switch {
+			case err == nil:
+				history = t.Task.History
+			case !errors.Is(err, a2a.ErrTaskNotFound):
+				slog.Warn("loading the message of a wake", "node", node, "task", env.TaskID, "error", err)
+			}
+			histories[env.TaskID] = history
+		}
+		for _, m := range history {
+			if m.ID == messageIDs[i] {
+				env.Message, env.Text = m, a2atext.Message(m)
+				break
+			}
+		}
+	}
 }
 
 func (n *Host) handleEvent(w http.ResponseWriter, r *http.Request, _ string, node store.Node) {
@@ -494,6 +576,10 @@ func (n *Host) handleEvent(w http.ResponseWriter, r *http.Request, _ string, nod
 		return
 	}
 	ev.State = string(state)
+	if len(ev.IdempotencyKey) > a2alimit.MaxID {
+		jsonhttp.Error(w, http.StatusBadRequest, fmt.Sprintf("idempotencyKey may have at most %d bytes, got %d", a2alimit.MaxID, len(ev.IdempotencyKey)))
+		return
+	}
 	parts := ev.Parts
 	if ev.Text != "" {
 		parts = append([]*a2a.Part{a2a.NewTextPart(ev.Text)}, parts...)
@@ -564,25 +650,43 @@ func (n *Host) postEvent(ctx context.Context, node string, taskID a2a.TaskID, ev
 				n.keys[taskID] = keys
 			}
 			claim = &keyedEvent{done: make(chan struct{}), res: res}
-			keys.seen[ev.IdempotencyKey] = claim
+			keys.add(ev.IdempotencyKey, claim)
 		}
 		n.mu.Unlock()
 
-		err := deliverEvent(ctx, wt, ev)
-		if claim != nil {
-			n.mu.Lock()
-			if err != nil && keys.seen[ev.IdempotencyKey] == claim {
-				delete(keys.seen, ev.IdempotencyKey)
+		result, err := deliverEvent(ctx, wt, ev)
+		if err == nil {
+			select {
+			case err = <-result:
+			case <-ctx.Done():
+				// The execution still applies the event, so its result
+				// settles the claim, and a retry waits for it.
+				if claim != nil {
+					go func() { n.settle(keys, ev.IdempotencyKey, claim, <-result) }()
+				}
+				return mailboxapi.EventResult{}, fmt.Errorf("task %s: %v", taskID, ctx.Err())
 			}
-			claim.err = err
-			close(claim.done)
-			n.mu.Unlock()
+		}
+		if claim != nil {
+			n.settle(keys, ev.IdempotencyKey, claim, err)
 		}
 		if err != nil {
 			return mailboxapi.EventResult{}, fmt.Errorf("task %s: %v", taskID, err)
 		}
 		return res, nil
 	}
+}
+
+// settle records err, the result of applying the event claimed under key.
+// A failed event loses its key.
+func (n *Host) settle(keys *turnKeys, key string, claim *keyedEvent, err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err != nil && keys.seen[key] == claim {
+		keys.remove(key)
+	}
+	claim.err = err
+	close(claim.done)
 }
 
 // lookup returns the event posted with key, if any.
@@ -593,16 +697,115 @@ func (k *turnKeys) lookup(key string) *keyedEvent {
 	return k.seen[key]
 }
 
-// deliverEvent hands ev to the execution waiting on w and returns the
-// result of applying it.
-func deliverEvent(ctx context.Context, w *nodeWaiter, ev mailboxapi.Event) error {
+// add records the event posted with key, and drops the oldest key past
+// maxTurnKeys.
+func (k *turnKeys) add(key string, ev *keyedEvent) {
+	k.seen[key] = ev
+	k.order = append(k.order, key)
+	if len(k.order) > maxTurnKeys {
+		delete(k.seen, k.order[0])
+		k.order = slices.Delete(k.order, 0, 1)
+	}
+}
+
+// remove drops key.
+func (k *turnKeys) remove(key string) {
+	delete(k.seen, key)
+	k.order = slices.DeleteFunc(k.order, func(o string) bool { return o == key })
+}
+
+// deliverEvent hands ev to the execution waiting on w. The execution sends
+// the result of applying it on the returned channel once the task store
+// saved it.
+func deliverEvent(ctx context.Context, w *nodeWaiter, ev mailboxapi.Event) (<-chan error, error) {
 	d := nodeDelivery{ev: ev, result: make(chan error, 1)}
 	select {
 	case w.events <- d:
-		return <-d.result
+		return d.result, nil
 	case <-w.done:
-		return errTaskClosed
+		return nil, errTaskClosed
 	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// saves tells executions when the task store saved the events they
+// yielded, since a2a-go saves them after yield returns.
+type saves struct {
+	mu      sync.Mutex
+	pending map[any]chan error
+}
+
+// createdKey is the key of the save that creates a task. The store gets a
+// copy of the task that the execution yields.
+type createdKey a2a.TaskID
+
+// expect returns the channel that gets the result of the save of key: an
+// event the execution is about to yield, or the createdKey of its task.
+func (s *saves) expect(key any) chan error {
+	done := make(chan error, 1)
+	s.mu.Lock()
+	s.pending[key] = done
+	s.mu.Unlock()
+	return done
+}
+
+// finish reports the result of the save of key.
+func (s *saves) finish(key any, err error) {
+	s.mu.Lock()
+	done, ok := s.pending[key]
+	delete(s.pending, key)
+	s.mu.Unlock()
+	if ok {
+		done <- err
+	}
+}
+
+func (s *saves) drop(key any) {
+	s.mu.Lock()
+	delete(s.pending, key)
+	s.mu.Unlock()
+}
+
+// savingStore reports the saves of a2a-go to saves.
+type savingStore struct {
+	taskstore.Store
+	saves *saves
+}
+
+func (s savingStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
+	v, err := s.Store.Create(ctx, task)
+	s.saves.finish(createdKey(task.ID), err)
+	return v, err
+}
+
+func (s savingStore) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+	v, err := s.Store.Update(ctx, req)
+	s.saves.finish(req.Event, err)
+	return v, err
+}
+
+// yieldSaved yields events and waits until the task store saved the last
+// one, and with it the others, which a2a-go saves in order. The store saves
+// the last one under key. A failed save ends the execution, which cancels
+// ctx.
+func (n *Host) yieldSaved(ctx context.Context, events []a2a.Event, key any, yield func(a2a.Event, error) bool) error {
+	last := len(events) - 1
+	for _, ev := range events[:last] {
+		if !yield(ev, nil) {
+			return errTaskClosed
+		}
+	}
+	done := n.saves.expect(key)
+	if !yield(events[last], nil) {
+		n.saves.drop(key)
+		return errTaskClosed
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		n.saves.drop(key)
 		return ctx.Err()
 	}
 }
@@ -628,12 +831,18 @@ func (e *nodeExecutor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) 
 		defer n.closeTask(ec.TaskID, w)
 
 		kind, state := mailboxapi.KindMessage, a2a.TaskStateWorking
+		var first a2a.Event
+		var key any
 		if ec.StoredTask == nil {
 			kind, state = mailboxapi.KindTask, a2a.TaskStateSubmitted
-			if !yield(a2a.NewSubmittedTask(ec, ec.Message), nil) {
-				return
-			}
-		} else if !yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateWorking, nil), nil) {
+			first, key = a2a.NewSubmittedTask(ec, ec.Message), createdKey(ec.TaskID)
+		} else {
+			ev := a2a.NewStatusUpdateEvent(ec, a2a.TaskStateWorking, nil)
+			first, key = ev, ev
+		}
+		// The node is woken once the task and the message are saved, so that
+		// it can read them.
+		if err := n.yieldSaved(ctx, []a2a.Event{first}, key, yield); err != nil {
 			return
 		}
 
@@ -656,7 +865,8 @@ func (e *nodeExecutor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) 
 				yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateFailed, msg), nil)
 				return
 			case d := <-w.events:
-				finished, err := applyNodeEvent(ec, d.ev, yield)
+				events, finished := nodeEvents(ec, d.ev)
+				err := n.yieldSaved(ctx, events, events[len(events)-1], yield)
 				d.result <- err
 				if finished || err != nil {
 					return
@@ -669,17 +879,16 @@ func (e *nodeExecutor) Execute(ctx context.Context, ec *a2asrv.ExecutorContext) 
 
 var errTaskClosed = errors.New("the task is no longer waiting for events")
 
-// applyNodeEvent emits the A2A events for a node event and reports whether
-// the execution is over.
-func applyNodeEvent(ec *a2asrv.ExecutorContext, ev mailboxapi.Event, yield func(a2a.Event, error) bool) (bool, error) {
+// nodeEvents returns the A2A events for a node event, which end with its
+// status update, and reports whether the execution is over.
+func nodeEvents(ec *a2asrv.ExecutorContext, ev mailboxapi.Event) ([]a2a.Event, bool) {
 	state, _ := mailboxapi.ParseState(ev.State)
+	var events []a2a.Event
 	for _, art := range ev.Artifacts {
 		if art.ID == "" {
 			art.ID = a2a.NewArtifactID()
 		}
-		if !yield(&a2a.TaskArtifactUpdateEvent{TaskID: ec.TaskID, ContextID: ec.ContextID, Artifact: art, LastChunk: true}, nil) {
-			return true, errTaskClosed
-		}
+		events = append(events, &a2a.TaskArtifactUpdateEvent{TaskID: ec.TaskID, ContextID: ec.ContextID, Artifact: art, LastChunk: true})
 	}
 	parts := ev.Parts
 	if ev.Text != "" {
@@ -691,17 +900,13 @@ func applyNodeEvent(ec *a2asrv.ExecutorContext, ev mailboxapi.Event, yield func(
 			art := a2a.NewArtifactEvent(ec, parts...)
 			art.Artifact.Name = "response"
 			art.LastChunk = true
-			if !yield(art, nil) {
-				return true, errTaskClosed
-			}
+			events = append(events, art)
 		} else {
 			msg = a2a.NewMessageForTask(a2a.MessageRoleAgent, ec, parts...)
 		}
 	}
-	if !yield(a2a.NewStatusUpdateEvent(ec, state, msg), nil) {
-		return true, errTaskClosed
-	}
-	return state.Terminal() || state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired, nil
+	events = append(events, a2a.NewStatusUpdateEvent(ec, state, msg))
+	return events, state.Terminal() || state == a2a.TaskStateInputRequired || state == a2a.TaskStateAuthRequired
 }
 
 func (e *nodeExecutor) Cancel(ctx context.Context, ec *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
@@ -814,7 +1019,7 @@ func (n *Host) closeTask(id a2a.TaskID, w *nodeWaiter) {
 
 // wake records an envelope in the node's inbox and delivers it to the
 // node's webhook in the background.
-func (n *Host) wake(nodeID string, env mailboxapi.Envelope) *mailboxapi.InboxEntry {
+func (n *Host) wake(nodeID string, env mailboxapi.Envelope) *inboxEntry {
 	env.ID = "wake_" + cryptoutil.RandomString(12, cryptoutil.Alphanumeric)
 	env.Node = nodeID
 	env.CreatedAt = time.Now().UTC()
@@ -822,16 +1027,20 @@ func (n *Host) wake(nodeID string, env mailboxapi.Envelope) *mailboxapi.InboxEnt
 		env.ReplyURL = mailboxapi.APIBase(n.cfg.BaseURL()) + "/api/tasks/" + env.TaskID + "/events"
 	}
 	env.Instructions = instructions(env)
-	entry := &mailboxapi.InboxEntry{Envelope: env}
+	entry := &inboxEntry{InboxEntry: mailboxapi.InboxEntry{Envelope: env}}
+	if env.Message != nil {
+		entry.messageID = env.Message.ID
+		entry.Envelope.Message, entry.Envelope.Text = nil, ""
+	}
 
 	n.mu.Lock()
 	list := append(n.inbox[nodeID], entry)
 	if len(list) > inboxSize {
-		list = list[len(list)-inboxSize:]
+		list = slices.Delete(list, 0, len(list)-inboxSize)
 	}
 	n.inbox[nodeID] = list
 	if !n.stopped {
-		n.deliveries.Go(func() { n.deliver(n.ctx, entry) })
+		n.deliveries.Go(func() { n.deliver(n.ctx, entry, env) })
 	}
 	n.mu.Unlock()
 	return entry
@@ -846,8 +1055,9 @@ func (n *Host) Stop() {
 	n.deliveries.Wait()
 }
 
-func (n *Host) deliver(ctx context.Context, entry *mailboxapi.InboxEntry) {
-	env := entry.Envelope
+// deliver delivers env, the envelope of entry with its message, to the
+// node's webhook.
+func (n *Host) deliver(ctx context.Context, entry *inboxEntry, env mailboxapi.Envelope) {
 	body, err := json.Marshal(env)
 	if err != nil {
 		slog.Error("encoding envelope", "error", err)

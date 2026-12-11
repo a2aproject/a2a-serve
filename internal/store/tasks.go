@@ -1032,6 +1032,25 @@ func (ts *TaskStore) ContextStarter(ctx context.Context, contextID string) (stri
 	return owner, err
 }
 
+// CheckConversation refuses a message of caller into the conversation
+// contextID that someone else started. An empty or unknown context passes.
+func (ts *TaskStore) CheckConversation(ctx context.Context, caller, contextID string) error {
+	if contextID == "" {
+		return nil
+	}
+	starter, err := ts.ContextStarter(ctx, contextID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking conversation %s: %w", contextID, err)
+	}
+	if starter != caller {
+		return fmt.Errorf("%w: conversation %s belongs to someone else; leave out the context ID to start a new one", a2a.ErrUnauthorized, contextID)
+	}
+	return nil
+}
+
 // MaxCountedTurns is how many tasks of a context [TaskStore.ContextSummary]
 // counts at most.
 const MaxCountedTurns = 999

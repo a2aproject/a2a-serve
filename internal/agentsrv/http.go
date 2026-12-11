@@ -181,12 +181,12 @@ func (s *Server) a2aRoute(kind string, p a2aProtocol, bodies *guestBodies, h htt
 }
 
 // nodeRoute serves the A2A transport of a webhook node at the path of the
-// request to authenticated callers, and answers a body over the limit as
-// an error of the transport.
-func (s *Server) nodeRoute(kind string, h http.Handler) http.Handler {
+// request to authenticated callers that admit lets through before the body
+// is read, and answers a body over the limit as an error of the transport.
+func (s *Server) nodeRoute(kind string, admit func(http.Handler) http.Handler, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := protocolOf(r)
-		s.a2aLimit(p).Handler(s.authenticate(kind, p.readBody(h))).ServeHTTP(w, r)
+		s.a2aLimit(p).Handler(s.authenticate(kind, admit(p.readBody(h)))).ServeHTTP(w, r)
 	})
 }
 

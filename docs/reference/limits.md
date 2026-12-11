@@ -139,6 +139,9 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Wake of a webhook | 20 seconds; a slower wake fails and is retried |
 | Clock skew of a wake signature | 5 minutes |
 | Tasks waiting for a node | 20 for each caller, 100 in all. You and your agent aren't counted. |
+| Idempotency key of a node reply | 1 KiB |
+| Idempotency keys kept for a turn of a node task | 1,000; past it, the oldest key is dropped |
+| Wakes in a node's inbox | 200; past it, the oldest wake is dropped |
 | Pairings an agent advertises | 100 |
 
 ## Recipes

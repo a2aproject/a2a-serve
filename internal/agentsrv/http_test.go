@@ -36,6 +36,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 
+	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/agentsrv/oauth"
 	"github.com/a2aproject/a2a-serve/internal/auth"
@@ -837,12 +838,12 @@ func TestMembersAndGuestsLeaveRequestsToTheOwner(t *testing.T) {
 			if got := refused.Header.Get("Retry-After"); got != "1" {
 				t.Fatalf("POST / over the stalled requests of %s Retry-After = %q, want %q", tc.name, got, "1")
 			}
-			var got rpcErrorResponse
+			var got a2aerr.RPCErrorResponse
 			if err := json.Unmarshal([]byte(body), &got); err != nil {
 				t.Fatalf("POST / over the stalled requests of %s body = %s, want JSON: %v", tc.name, body, err)
 			}
-			want := rpcError{Code: -32603, Message: httpserver.BusyMessage}
-			if diff := cmp.Diff(want, got.Error, cmpopts.IgnoreFields(rpcError{}, "Data")); diff != "" {
+			want := a2aerr.RPCError{Code: -32603, Message: httpserver.BusyMessage}
+			if diff := cmp.Diff(want, got.Error, cmpopts.IgnoreFields(a2aerr.RPCError{}, "Data")); diff != "" {
 				t.Fatalf("POST / over the stalled requests of %s wrong error (-want +got) diff = %s", tc.name, diff)
 			}
 			for who, caller := range tc.through {
@@ -1035,12 +1036,12 @@ func TestOneMemberLeavesRequestsToOtherMembers(t *testing.T) {
 	if over.StatusCode != http.StatusTooManyRequests || over.Header.Get("Retry-After") != "1" {
 		t.Fatalf("POST / of anna over her open streams = %d with Retry-After %q, want %d with Retry-After 1", over.StatusCode, over.Header.Get("Retry-After"), http.StatusTooManyRequests)
 	}
-	var got rpcErrorResponse
+	var got a2aerr.RPCErrorResponse
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatalf("POST / of anna over her open streams body = %s, want JSON: %v", body, err)
 	}
-	want := rpcError{Code: -32603, Message: httpserver.CallerBusyMessage}
-	if diff := cmp.Diff(want, got.Error, cmpopts.IgnoreFields(rpcError{}, "Data")); diff != "" {
+	want := a2aerr.RPCError{Code: -32603, Message: httpserver.CallerBusyMessage}
+	if diff := cmp.Diff(want, got.Error, cmpopts.IgnoreFields(a2aerr.RPCError{}, "Data")); diff != "" {
 		t.Fatalf("POST / of anna over her open streams wrong error (-want +got) diff = %s", diff)
 	}
 	if other != http.StatusOK {
