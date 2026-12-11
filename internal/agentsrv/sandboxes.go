@@ -158,7 +158,7 @@ func (s *sandboxes) principalOf(ctx context.Context, key string) (auth.Principal
 		return rebuilt, false, nil
 	}
 	s.mu.Lock()
-	s.keepLocked(key, rememberedUser{p: p})
+	s.keepLocked(agentkey.User(id), rememberedUser{p: p})
 	s.mu.Unlock()
 	return p, true, nil
 }

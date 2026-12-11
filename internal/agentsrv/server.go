@@ -569,6 +569,9 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 		s.callers = &callerInterceptor{approvals: s.approvals, tasks: s.tasks, waiting: waiting, budget: s.budget, engine: func() *agentrun.Runner { return s.engine }, dir: s.dir, removeHome: s.forgetHome}
 		return a2alimit.NewHandler(withFinishedSubscribeRefused(s.agent.Handler()), a2alimit.Default())
 	})
+	// The watches stop with ctx, before the clients and the store they use
+	// close.
+	closers.push(s.watches.Wait)
 	s.ops = agentops.New(agentops.Deps{
 		Store:     s.store,
 		Pairings:  s.pairings,

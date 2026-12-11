@@ -23,6 +23,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -227,10 +228,14 @@ func (e *observedExecutor) Cleanup(ctx context.Context, execCtx *a2asrv.Executor
 		state = a2a.TaskStateCompleted
 	}
 	e.ends.ended(ctx, execCtx.TaskID, execCtx.ContextID, state)
-	if err != nil || !ok {
+	// A cancel has no message, and resolves to the state its task's
+	// execution ended in, whose own Cleanup relays the question.
+	if err != nil || !ok || execCtx.Message == nil {
 		return
 	}
-	if q := question.FromStatus(task.Status); q != nil && !askedBefore(execCtx.StoredTask, q) {
+	// Another agent's question holds no agent process here, and that
+	// agent's watch closes it.
+	if q := question.FromStatus(task.Status); q != nil && !askedBefore(execCtx.StoredTask, q) && !asksCallerQuestion(task) {
 		e.approvals.OnQuestion(ctx, execCtx, q)
 	}
 	if state == a2a.TaskStateInputRequired {
@@ -441,7 +446,7 @@ func withOriginalMessage(t *a2a.Task, withLine, original *a2a.Message) *a2a.Task
 func (e *observedExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	// a2asrv cancels ctx once it has the canceled event, which comes before
 	// the inner Cancel runs, but the turn must still stop.
-	return e.publish(ctx, execCtx, canceledFirst(execCtx, e.cancelingCalls(ctx, execCtx, e.inner.Cancel(context.WithoutCancel(ctx), execCtx))))
+	return e.publishCancel(ctx, execCtx, canceledFirst(execCtx, e.cancelingCalls(ctx, execCtx, e.inner.Cancel(context.WithoutCancel(ctx), execCtx))))
 }
 
 // cancelingCalls cancels the tasks that the task started at other agents,
@@ -499,19 +504,34 @@ func (e *observedExecutor) observe(ctx context.Context, execCtx *a2asrv.Executor
 	}
 }
 
-// publish numbers the questions of events, logs where the task stops and
-// publishes the events to the server's event bus.
+// publish numbers the questions of an execution's events, puts its notes
+// and the events relayed from the agents it calls in them, logs where the
+// task stops and publishes the events to the server's event bus.
 func (e *observedExecutor) publish(ctx context.Context, execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
+	return e.publishEvents(ctx, execCtx, events, true)
+}
+
+// publishCancel publishes the events of a cancel like publish. The
+// execution it cancels may still run, and keeps its notes and relayed
+// events.
+func (e *observedExecutor) publishCancel(ctx context.Context, execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
+	return e.publishEvents(ctx, execCtx, events, false)
+}
+
+func (e *observedExecutor) publishEvents(ctx context.Context, execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, error], execution bool) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		if e.turns != nil {
 			e.turns.Hold(execCtx)
 		}
 		start := time.Now()
-		stopNotes := e.notes.Start(execCtx.TaskID)
-		defer stopNotes()
-		closed := false
+		if execution {
+			stopNotes := e.notes.Start(execCtx.TaskID)
+			defer stopNotes()
+			events = e.mergeRelayed(execCtx, events)
+		}
+		closed, ended := false, false
 		numbering := question.NewNumbering(execCtx.StoredTask)
-		for ev, err := range e.mergeRelayed(execCtx, events) {
+		for ev, err := range events {
 			if err != nil {
 				slog.Info("task failed", "task", execCtx.TaskID, "duration", time.Since(start).Round(time.Millisecond), "error", err)
 			}
@@ -522,16 +542,28 @@ func (e *observedExecutor) publish(ctx context.Context, execCtx *a2asrv.Executor
 					slog.Warn("numbering a question", "task", execCtx.TaskID, "error", nerr)
 				}
 			}
-			if state, ok := eventState(ev); ok && err == nil && state.Terminal() {
+			if state, ok := eventState(ev); ok && err == nil && state.Terminal() && execution {
 				ev = agentrun.WithNotes(execCtx, ev, e.notes.Take(execCtx.TaskID))
 			}
 			if err == nil {
 				logTransition(execCtx.TaskID, ev, start)
-				if state, ok := eventState(ev); ok && state != a2a.TaskStateInputRequired && !closed {
+				state, ok := eventState(ev)
+				if ok && state != a2a.TaskStateInputRequired && !closed {
 					closed = true
 					e.approvals.CloseQuestions(ctx, execCtx.TaskID)
 				}
+				ended = ended || ok && state.Terminal()
 				e.bus.Publish(execCtx.TaskID, ev)
+			}
+			// a2a-go fails the task of an execution that ends with an error;
+			// its followers see that too.
+			if err != nil && !ended {
+				ended = true
+				if !closed {
+					closed = true
+					e.approvals.CloseQuestions(ctx, execCtx.TaskID)
+				}
+				e.bus.Publish(execCtx.TaskID, a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, nil))
 			}
 			if !yield(ev, err) {
 				return
@@ -598,6 +630,8 @@ type callerInterceptor struct {
 	// removeHome forgets what the server keeps about an agent home that
 	// goes.
 	removeHome func(home string)
+	// homesMu serializes the checks of the agent homes of callers.
+	homesMu sync.Mutex
 }
 
 // newTaskKey marks the context of a request that starts a task.

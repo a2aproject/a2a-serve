@@ -635,6 +635,50 @@ func TestChatTurnsInjectTurnWithoutConversationPostsUnattendedMessage(t *testing
 	fx.sender.wantIdle(t)
 }
 
+func TestChatTurnsInjectTurnRefusedForgetsTheUnattendedContext(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixture(t)
+	fx.sender.sendErr = errors.New("anna has 8 unfinished tasks")
+	accepted := make(chan error, 1)
+
+	if err := fx.turns.InjectTurn(fx.ctx, PostedTurn{ContextID: "c-schedule", User: auth.Owner(), Text: "run it", Accepted: func(err error) { accepted <- err }}); err != nil {
+		t.Fatalf("turns.InjectTurn() error = %v", err)
+	}
+
+	if err := <-accepted; err == nil {
+		t.Fatalf("PostedTurn.Accepted() error = nil, want the refusal")
+	}
+	if fx.unattended.Has("c-schedule") {
+		t.Fatal("unattended.Has(c-schedule) after a refused turn = true, want false")
+	}
+}
+
+func TestChatTurnsWaitForPostedTurn(t *testing.T) {
+	t.Parallel()
+	fx := newTurnsFixture(t)
+	fx.sender.sends = make(chan senderCall)
+	if err := fx.turns.InjectTurn(fx.ctx, PostedTurn{ContextID: "c-schedule", User: auth.Owner(), Text: "run it"}); err != nil {
+		t.Fatalf("turns.InjectTurn() error = %v", err)
+	}
+
+	fx.cancel()
+	shortCtx, stopShort := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer stopShort()
+	if err := fx.turns.Wait(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ChatTurns.Wait() with a posted turn running error = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if err := fx.turns.InjectTurn(context.Background(), PostedTurn{ContextID: "c2", User: auth.Owner(), Text: "late"}); err == nil {
+		t.Fatalf("turns.InjectTurn() after the stop error = nil, want an error")
+	}
+
+	fx.sender.nextSend(t)
+	waitCtx, stopWait := context.WithTimeout(context.Background(), waitTimeout)
+	defer stopWait()
+	if err := fx.turns.Wait(waitCtx); err != nil {
+		t.Fatalf("ChatTurns.Wait() once the posted turn ended error = %v, want nil", err)
+	}
+}
+
 func TestChatTurnsInjectTurnMarksGroupChat(t *testing.T) {
 	t.Parallel()
 	for name, groupChat := range map[string]bool{"direct chat": false, "group chat": true} {
@@ -848,8 +892,8 @@ func TestChatTurnsDropPostedRemovesWaitingTurns(t *testing.T) {
 
 	fx.turns.DropPosted("schedule:brief")
 
-	if err := <-accepted; !errors.Is(err, errTurnDropped) {
-		t.Fatalf("PostedTurn.Accepted() error = %v, want %v", err, errTurnDropped)
+	if err := <-accepted; !errors.Is(err, ErrTurnDropped) {
+		t.Fatalf("PostedTurn.Accepted() error = %v, want %v", err, ErrTurnDropped)
 	}
 	fx.endExecution(t, "t1", "c1", a2a.TaskStateCompleted)
 	fx.sender.wantIdle(t)
@@ -869,8 +913,8 @@ func TestChatTurnsDropPostedOfRemovesWaitingTurnsOfPrincipals(t *testing.T) {
 
 	fx.turns.posted.DropUsers([]string{"pair:bob"})
 
-	if err := <-accepted; !errors.Is(err, errTurnDropped) {
-		t.Fatalf("PostedTurn.Accepted() error = %v, want %v", err, errTurnDropped)
+	if err := <-accepted; !errors.Is(err, ErrTurnDropped) {
+		t.Fatalf("PostedTurn.Accepted() error = %v, want %v", err, ErrTurnDropped)
 	}
 	fx.endExecution(t, "t1", "c1", a2a.TaskStateCompleted)
 	fx.sender.wantIdle(t)

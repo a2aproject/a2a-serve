@@ -600,6 +600,30 @@ func TestSandboxOfFailsWhenTheStoreCantTell(t *testing.T) {
 	}
 }
 
+func TestSandboxOfACallersProcessKeepsTheIdentityItRead(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "server.db"))
+	if err != nil {
+		t.Fatalf("store.Open() error = %v", err)
+	}
+	config := func() *agentdir.Config { return &agentdir.Config{} }
+	assistant := auth.Principal{ID: "email:assistant@example.com", Role: auth.RoleMember, Identity: auth.Identity{Network: network.ListenerPrivate}}
+	newSandboxes(config, st).remember(ctx, assistant)
+	s := newSandboxes(config, st)
+	key := agentkey.Caller(assistant.ID, "m13")
+	if _, err := s.of(ctx, key); err != nil {
+		t.Fatalf("of() error = %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	if _, err := s.of(ctx, key); err != nil {
+		t.Fatalf("of() again without the store error = %v, want the identity it read", err)
+	}
+}
+
 func TestPostedTurnsDontSaveTheIdentityOfTheirUser(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

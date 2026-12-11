@@ -65,8 +65,13 @@ type ChatTurns struct {
 	// turnsEnded returns once the turns that a stop ended stored their
 	// final events.
 	turnsEnded func(context.Context)
-	// running counts the dispatcher and the handlers it started.
+	// running counts the dispatcher, the handlers it started, and the
+	// goroutines that send posted turns.
 	running sync.WaitGroup
+	// stopped refuses posted turns once Wait started, so that running
+	// counts no new goroutine.
+	stopMu  sync.Mutex
+	stopped bool
 }
 
 // ChatTurnsDeps are the dependencies of [ChatTurns].
@@ -151,6 +156,9 @@ func (c *ChatTurns) Start(ctx context.Context) {
 // Wait returns once the ctx of [ChatTurns.Start] ended and the messages it
 // dispatched are handled, so that the store can close, or when ctx ends.
 func (c *ChatTurns) Wait(ctx context.Context) error {
+	c.stopMu.Lock()
+	c.stopped = true
+	c.stopMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		c.running.Wait()

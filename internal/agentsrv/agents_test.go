@@ -27,6 +27,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,6 +250,48 @@ func TestCalledAgentLimitsTheHomesOfACallersPeople(t *testing.T) {
 				t.Fatalf("CallerHomeDirs() = %d homes, %v, want %d", len(homes), err, maxCallerHomes)
 			}
 		})
+	}
+}
+
+func TestCalledAgentLimitsTheHomesOfPeopleCallingAtOnce(t *testing.T) {
+	t.Parallel()
+	coder := startServer(t, serverOpts{name: "coder"})
+	id := auth.PairPrincipal("assistant")
+	start := time.Now().Add(-time.Hour)
+	for i := range maxCallerHomes {
+		home := coder.dir.CallerHomeDir(id, fmt.Sprintf("%016x", i))
+		if err := os.MkdirAll(home, 0o700); err != nil {
+			t.Fatalf("MkdirAll() error = %v", err)
+		}
+		used := start.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(home, used, used); err != nil {
+			t.Fatalf("Chtimes() error = %v", err)
+		}
+	}
+	const callers = 8
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Go(func() {
+			errs <- coder.srv.callers.checkCallerHomes(agentkey.CallerKey(id, fmt.Sprintf("%016x", 100+i)))
+		})
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("callerInterceptor.checkCallerHomes() error = %v", err)
+		}
+	}
+	homes, err := coder.dir.CallerHomeDirs(id)
+	if err != nil || len(homes) != maxCallerHomes {
+		t.Fatalf("CallerHomeDirs() = %d homes, %v, want %d", len(homes), err, maxCallerHomes)
+	}
+	for i := range callers {
+		if _, err := os.Stat(coder.dir.CallerHomeDir(id, fmt.Sprintf("%016x", 100+i))); err != nil {
+			t.Fatalf("Stat() of the home of a new person error = %v", err)
+		}
 	}
 }
 

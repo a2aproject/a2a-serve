@@ -63,6 +63,8 @@ type watchesFixture struct {
 	turns   *fakeTurnInjector
 	asked   *fakeQuestionTasks
 	remote  *fakeContact
+	// stop stops the watches, as the server does.
+	stop context.CancelFunc
 }
 
 func newWatchesFixture(t *testing.T) *watchesFixture {
@@ -97,6 +99,7 @@ func newWatchesFixtureClients(t *testing.T, st *store.Store, remote *fakeContact
 	chain := &auth.Chain{Store: st, Net: net, Policy: func() auth.Policy { return auth.Policy{} }}
 	f := &watchesFixture{store: st, clients: clients, chat: &fakeQuestionChat{}, turns: newFakeTurnInjector(), asked: &fakeQuestionTasks{store: st}, remote: remote}
 	ctx, cancel := context.WithCancel(context.Background())
+	f.stop = cancel
 	f.ws = NewWatches(ctx, WatchesDeps{
 		Store:     st,
 		Clients:   clients,
@@ -697,6 +700,58 @@ func TestWatchesWatchEndTellsTheWaitingCaller(t *testing.T) {
 			f.waitIdle(t)
 			f.wantNoWatches(t)
 		})
+	}
+}
+
+func TestWatchesOutcomesOfAnotherTaskSkipTheWaitingCaller(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		prompt string
+	}{
+		{name: "result", prompt: promptDone},
+		{name: "question", prompt: promptAsk},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newWatchesFixture(t)
+			outcomes, stop := f.ws.Await("origin", "coder", "other-task")
+			defer stop()
+			task := f.remote.startTask(t, tc.prompt)
+
+			f.ws.watch(f.addWatch(t, task, auth.OwnerID))
+
+			if tc.prompt == promptDone {
+				f.nextTurn(t)
+			} else {
+				waitFor(t, "the question to be asked in the conversation", func() bool { return len(f.asked.questions()) > 0 })
+			}
+			select {
+			case o := <-outcomes:
+				t.Fatalf("outcome of task %s reached the caller waiting for other-task: %+v", task.ID, o)
+			default:
+			}
+		})
+	}
+}
+
+func TestWatchesWaitDrainsTheWatchesOnceStopped(t *testing.T) {
+	t.Parallel()
+	f := newWatchesFixture(t)
+	task := f.remote.startTask(t, promptHold)
+	f.ws.watch(f.addWatch(t, task, auth.OwnerID))
+	f.waitPolls(t, 1)
+
+	f.stop()
+	if err := f.ws.Wait(context.Background()); err != nil {
+		t.Fatalf("Watches.Wait() error = %v", err)
+	}
+
+	f.ws.mu.Lock()
+	defer f.ws.mu.Unlock()
+	if len(f.ws.watching) != 0 {
+		t.Fatalf("watches running after Watches.Wait() = %v, want none", f.ws.watching)
 	}
 }
 

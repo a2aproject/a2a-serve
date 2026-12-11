@@ -192,6 +192,9 @@ func (sc *Runner) runOnce(ctx context.Context, s store.Schedule, now time.Time) 
 	sc.setPending(s.Name, true)
 	err := sc.start(ctx, s, sc.isRefused(s.Name), func(err error) {
 		sc.setPending(s.Name, false)
+		if errors.Is(err, chat.ErrTurnDropped) {
+			return
+		}
 		if err != nil {
 			sc.record(context.WithoutCancel(sc.ctx), s.Name, sc.now(), err)
 			sc.setRefused(s.Name, true)
@@ -219,6 +222,9 @@ func (sc *Runner) retry(ctx context.Context, s store.Schedule, now time.Time) {
 	sc.setPending(s.Name, true)
 	err := sc.start(ctx, s, true, func(err error) {
 		sc.setPending(s.Name, false)
+		if errors.Is(err, chat.ErrTurnDropped) {
+			return
+		}
 		if err != nil {
 			sc.record(context.WithoutCancel(sc.ctx), s.Name, sc.now(), err)
 			return
@@ -236,10 +242,11 @@ func (sc *Runner) retry(ctx context.Context, s store.Schedule, now time.Time) {
 }
 
 // retryRefused returns what records a recurring run's turn that the agent
-// refused, and has the next checks post it again.
+// refused, and has the next checks post it again. A dropped turn, such as
+// one of a removed schedule, isn't posted again.
 func (sc *Runner) retryRefused(name string) func(error) {
 	return func(err error) {
-		if err == nil {
+		if err == nil || errors.Is(err, chat.ErrTurnDropped) {
 			return
 		}
 		sc.record(context.WithoutCancel(sc.ctx), name, sc.now(), err)
@@ -413,10 +420,13 @@ func (sc *Runner) Service() schedulesvc.Service { return sc.manage(schedulesvc.L
 
 // manage adds, lists and removes the schedules this runner runs, within
 // limits. Changes wake it, and a removal drops the schedule's runs that wait
-// to be posted.
+// to be posted and its retries, so that a schedule made again with its name
+// starts anew.
 func (sc *Runner) manage(limits schedulesvc.Limits) schedulesvc.Service {
 	return schedulesvc.Service{Store: sc.store, Now: sc.now, Changed: sc.Wake, Limits: limits, Removed: func(name string) {
 		sc.turns.DropPosted(scheduleTurnKey(name))
+		sc.setRefused(name, false)
+		sc.setPending(name, false)
 	}}
 }
 

@@ -62,6 +62,10 @@ type Watches struct {
 	// relayed are the IDs of the questions relayed for the watches in
 	// watching, so that a poll doesn't store the question again.
 	relayed map[string]string
+	// running are the goroutines that follow watches and post their
+	// results, which Wait drains once stopped is set.
+	running sync.WaitGroup
+	stopped bool
 	// callers are the contexts whose A2A caller waits for their task, which
 	// is asked the questions of the agents it calls.
 	callers map[string]*callerWait
@@ -165,7 +169,7 @@ func (ws *Watches) relay(ctx context.Context, claims Claims, agent string, task 
 	}
 	// The task asks one question at a time, so a new one replaces those
 	// nobody answered.
-	if ws.closeRemote(ctx, agent, string(task.ID), rec.ID) && !ws.awaited(claims.ContextID) {
+	if ws.closeRemote(ctx, agent, string(task.ID), rec.ID) && !ws.awaited(claims.ContextID, agent, string(task.ID)) {
 		ws.asked.End(ctx, claims.ContextID, agent, string(task.ID))
 	}
 	chName, conv, err := ws.store.ConvOf(ctx, claims.ContextID)
@@ -181,7 +185,7 @@ func (ws *Watches) relay(ctx context.Context, claims Claims, agent string, task 
 		return
 	}
 	cq := &CallerQuestion{Rec: rec, Header: header, Msg: task.Status.Message}
-	if ws.toCaller(claims.ContextID, cq) {
+	if ws.toCaller(claims.ContextID, agent, string(task.ID), cq) {
 		return
 	}
 	ws.askInChat(ctx, claims.ContextID, cq)
@@ -270,7 +274,40 @@ func (ws *Watches) watch(w store.Watch) {
 	}
 	ws.watching[key] = true
 	ws.mu.Unlock()
-	go ws.follow(w, key)
+	if !ws.spawn(func() { ws.follow(w, key) }) {
+		ws.done(key)
+	}
+}
+
+// spawn runs f in a goroutine that Wait waits for, and reports false if
+// the watches stopped.
+func (ws *Watches) spawn(f func()) bool {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	if ws.stopped {
+		return false
+	}
+	ws.running.Go(f)
+	return true
+}
+
+// Wait waits until the goroutines of the watches, which end with the
+// context of [NewWatches], return, or ctx ends.
+func (ws *Watches) Wait(ctx context.Context) error {
+	ws.mu.Lock()
+	ws.stopped = true
+	ws.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		ws.running.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (ws *Watches) follow(w store.Watch, key string) {
@@ -414,7 +451,7 @@ func (ws *Watches) endQuestions(ctx context.Context, w store.Watch) {
 	delete(ws.relayed, w.Contact+"|"+w.TaskID)
 	ws.mu.Unlock()
 	ws.closeRemote(ctx, w.Contact, w.TaskID, "")
-	if ws.awaited(w.OriginContextID) {
+	if ws.awaited(w.OriginContextID, w.Contact, w.TaskID) {
 		return
 	}
 	ws.asked.End(ctx, w.OriginContextID, w.Contact, w.TaskID)
@@ -579,7 +616,7 @@ func (ws *Watches) finishWatch(ctx context.Context, w store.Watch, key string, u
 		ctx := context.WithoutCancel(ctx)
 		if err != nil {
 			slog.Warn("the agent refused a watched result; it is posted again", "contact", w.Contact, "task", w.TaskID, "in", interval, "error", err)
-			go ws.retryPost(w, key, text, interval)
+			ws.postAgain(w, key, text, interval)
 			return
 		}
 		err = ws.store.DeleteWatch(ctx, w.Contact, w.TaskID, w.Generation)
@@ -594,14 +631,22 @@ func (ws *Watches) finishWatch(ctx context.Context, w store.Watch, key string, u
 	}
 	turnText, files := resultTurn(text)
 	t := chat.PostedTurn{ContextID: w.OriginContextID, User: user, Text: turnText, Files: files, GroupChat: w.GroupChat, Accepted: accepted, Quiet: again}
-	if ws.resultToCaller(t) {
+	if ws.resultToCaller(w, t) {
 		return true
 	}
 	if err := ws.turns.InjectTurn(ctx, t); err != nil {
 		slog.Error("posting watched result; it is posted again", "contact", w.Contact, "task", w.TaskID, "in", interval, "error", err)
-		go ws.retryPost(w, key, text, interval)
+		ws.postAgain(w, key, text, interval)
 	}
 	return true
+}
+
+// postAgain posts the result of the watch of key again after interval,
+// unless the watches stopped, which posts it again on the next start.
+func (ws *Watches) postAgain(w store.Watch, key, text string, interval time.Duration) {
+	if !ws.spawn(func() { ws.retryPost(w, key, text, interval) }) {
+		ws.done(key)
+	}
 }
 
 // retryPost posts the result of the watch of key again after interval,
