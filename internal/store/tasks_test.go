@@ -741,3 +741,167 @@ func TestListSummariesOfTaskWithDeepJSON(t *testing.T) {
 		t.Fatalf("TaskStore.ListSummaries() wrong result (-want +got) diff = %s", diff)
 	}
 }
+
+func TestUpdateRefusesEventsThatBreakTheTask(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		event func(task *a2a.Task) a2a.Event
+	}{
+		{
+			name: "chunk appended to an unknown artifact",
+			event: func(task *a2a.Task) a2a.Event {
+				return &a2a.TaskArtifactUpdateEvent{TaskID: task.ID, ContextID: task.ContextID, Append: true,
+					Artifact: &a2a.Artifact{ID: "unknown", Parts: []*a2a.Part{a2a.NewTextPart("more")}}}
+			},
+		},
+		{
+			name: "empty artifact",
+			event: func(task *a2a.Task) a2a.Event {
+				return &a2a.TaskArtifactUpdateEvent{TaskID: task.ID, ContextID: task.ContextID, Artifact: &a2a.Artifact{ID: "a2"}}
+			},
+		},
+		{
+			name: "artifact of another task",
+			event: func(task *a2a.Task) a2a.Event {
+				return &a2a.TaskArtifactUpdateEvent{TaskID: "other", ContextID: task.ContextID,
+					Artifact: &a2a.Artifact{ID: "a2", Parts: []*a2a.Part{a2a.NewTextPart("x")}}}
+			},
+		},
+		{
+			name: "agent message",
+			event: func(task *a2a.Task) a2a.Event {
+				return a2a.NewMessageForTask(a2a.MessageRoleAgent, task, a2a.NewTextPart("hi"))
+			},
+		},
+		{
+			name: "message of another context",
+			event: func(task *a2a.Task) a2a.Event {
+				m := a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("hi"))
+				m.ContextID = "other"
+				return m
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			ts := s.Tasks("", testViewer)
+			owner := asUser("owner")
+			task := newTask("t1", "c1")
+			applyEvents(t, ts, "owner", task, textChunk(task, "once ", false))
+			want, err := ts.Get(owner, "t1")
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+
+			if _, err := ts.Update(owner, &taskstore.UpdateRequest{Task: task, Event: tc.event(task)}); err == nil {
+				t.Fatalf("Update() error = nil, want an error")
+			}
+
+			got, err := ts.Get(owner, "t1")
+			if err != nil {
+				t.Fatalf("Get() after the refused update error = %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Fatalf("Get() after the refused update wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestUpdateAppendsToKnownArtifacts(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name   string
+		create func(task *a2a.Task)
+		events func(task *a2a.Task) []a2a.Event
+	}{
+		{
+			name: "artifact of an earlier update",
+			events: func(task *a2a.Task) []a2a.Event {
+				return []a2a.Event{textChunk(task, "once ", false)}
+			},
+		},
+		{
+			name: "artifact of the created task",
+			create: func(task *a2a.Task) {
+				task.Artifacts = []*a2a.Artifact{{ID: "story", Parts: []*a2a.Part{a2a.NewTextPart("once ")}}}
+			},
+		},
+		{
+			name: "artifact of a replacing task",
+			events: func(task *a2a.Task) []a2a.Event {
+				replaced := *task
+				replaced.Artifacts = []*a2a.Artifact{{ID: "story", Parts: []*a2a.Part{a2a.NewTextPart("once ")}}}
+				return []a2a.Event{&replaced}
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := openStore(t)
+			ts := s.Tasks("", testViewer)
+			owner := asUser("owner")
+			task := newTask("t1", "c1")
+			if tc.create != nil {
+				tc.create(task)
+			}
+			var events []a2a.Event
+			if tc.events != nil {
+				events = tc.events(task)
+			}
+			applyEvents(t, ts, "owner", task, append(events, textChunk(task, "upon", true))...)
+
+			got, err := ts.Get(owner, "t1")
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			want := []*a2a.Artifact{{ID: "story", Parts: a2a.ContentParts{a2a.NewTextPart("once upon")}}}
+			if diff := cmp.Diff(want, got.Task.Artifacts); diff != "" {
+				t.Fatalf("Get() artifacts wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestUpdateRefusesChunkOfArtifactDroppedByReplacingTask(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ts := s.Tasks("", testViewer)
+	owner := asUser("owner")
+	task := newTask("t1", "c1")
+	replaced := *task
+	applyEvents(t, ts, "owner", task, textChunk(task, "once ", false), &replaced)
+
+	if _, err := ts.Update(owner, &taskstore.UpdateRequest{Task: task, Event: textChunk(task, "upon", true)}); err == nil {
+		t.Fatalf("Update() error = nil, want an error")
+	}
+	if _, err := ts.Get(owner, "t1"); err != nil {
+		t.Fatalf("Get() after the refused update error = %v", err)
+	}
+}
+
+func TestListWithOwnersLeavesOutAttachmentBytes(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ts := s.Tasks("", testViewer)
+	task := newTask("t1", "c1")
+	photo := a2a.NewRawPart([]byte("photo"))
+	photo.Filename, photo.MediaType = "cat.png", "image/png"
+	task.History = []*a2a.Message{a2a.NewMessageForTask(a2a.MessageRoleUser, task, a2a.NewTextPart("look"), photo)}
+	applyEvents(t, ts, "owner", task)
+	history := 10
+
+	resp, _, err := ts.ListWithOwners(asUser("owner"), &a2a.ListTasksRequest{HistoryLength: &history, IncludeArtifacts: true})
+	if err != nil {
+		t.Fatalf("ListWithOwners() error = %v", err)
+	}
+
+	want := []*a2a.Part{a2a.NewTextPart("look"), {Content: a2a.Raw{}, Filename: "cat.png", MediaType: "image/png"}}
+	if diff := cmp.Diff(want, []*a2a.Part(resp.Tasks[0].History[0].Parts)); diff != "" {
+		t.Fatalf("ListWithOwners() parts wrong result (-want +got) diff = %s", diff)
+	}
+}

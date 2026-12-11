@@ -85,6 +85,7 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 - **SQLite `auto_vacuum` is off.** SQLite reuses freed pages, so the file stops growing after the first prune.
 - **`rmdir` on the FUSE workspace mount lists the whole directory to check that it is empty** (from #703: `removableDir` in `internal/fusefs/node.go`). Since #703 it holds only the locks of that directory, so it no longer holds up writes elsewhere. A full listing happens only when `rmdir` fails on a non-empty directory; `rm -r` empties a directory first. A `limit` on listings would add to the public `fsys` wire protocol and API for this failure path.
 - **`trimGuestBlobs` scans the tasks table in a write transaction after each finished guest task with attachments** (from the review at `cb010cd`: `internal/store/blobs.go:250`). It costs tens of milliseconds at the expected task counts.
+- **A list with history or artifacts reads the log of each task with queries of its own, up to 200 per page** (from #708: `internal/store/tasks.go`, `TaskStore.page`). Folding one task at a time keeps one whole task in memory before its parts are cut. The queries are indexed lookups in an in-process database.
 
 ### Architecture and developer experience
 

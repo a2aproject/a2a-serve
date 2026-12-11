@@ -132,6 +132,14 @@ CREATE INDEX IF NOT EXISTS tasks_context_updated ON tasks (scope, context_id, up
 CREATE INDEX IF NOT EXISTS tasks_owner_updated ON tasks (scope, owner, updated DESC, id);
 CREATE INDEX IF NOT EXISTS questions_task ON questions (task_id);
 CREATE INDEX IF NOT EXISTS questions_unanswered ON questions (created) WHERE answered_by = '';
+CREATE INDEX IF NOT EXISTS tasks_scope_state ON tasks (scope, state, updated DESC, id);
+CREATE INDEX IF NOT EXISTS tasks_unfinished ON tasks (scope, owner) WHERE state NOT IN ` + terminalStatesSQL + `;
+CREATE INDEX IF NOT EXISTS tool_suggestions_context ON tool_suggestions (context_id);
+CREATE INDEX IF NOT EXISTS codes_expires ON codes (expires);
+CREATE INDEX IF NOT EXISTS tool_taps_updated ON tool_taps (updated);
+CREATE INDEX IF NOT EXISTS user_identities_seen ON user_identities (seen);
+CREATE INDEX IF NOT EXISTS voice_replies_created ON voice_replies (created);
+CREATE INDEX IF NOT EXISTS conv_history_used ON conv_history (used);
 `
 
 // Close waits for the writes in progress and closes the database. Later

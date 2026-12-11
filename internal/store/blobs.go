@@ -157,14 +157,15 @@ func (s *Store) loadBlobs(ctx context.Context, tasks ...*a2a.Task) error {
 	return s.loadBlobsUpTo(ctx, 0, tasks...)
 }
 
-// loadBlobsUpTo is [Store.loadBlobs] that leaves out the blobs longer than
-// limit bytes, unless limit is 0, with a note in place of each.
-func (s *Store) loadBlobsUpTo(ctx context.Context, limit int, tasks ...*a2a.Task) error {
-	type ref struct {
-		part *a2a.Part
-		task a2a.TaskID
-	}
-	refs := map[string][]ref{}
+// blobRef is a raw part of a task that refers to a blob.
+type blobRef struct {
+	part *a2a.Part
+	task a2a.TaskID
+}
+
+// blobRefs returns the raw parts of tasks that refer to blobs, by hash.
+func blobRefs(tasks []*a2a.Task) map[string][]blobRef {
+	refs := map[string][]blobRef{}
 	for _, t := range tasks {
 		collect := func(parts []*a2a.Part) {
 			for _, p := range parts {
@@ -173,7 +174,7 @@ func (s *Store) loadBlobsUpTo(ctx context.Context, limit int, tasks ...*a2a.Task
 					continue
 				}
 				if h, ok := p.Metadata[blobKey].(string); ok {
-					refs[h] = append(refs[h], ref{part: p, task: t.ID})
+					refs[h] = append(refs[h], blobRef{part: p, task: t.ID})
 				}
 			}
 		}
@@ -191,30 +192,74 @@ func (s *Store) loadBlobsUpTo(ctx context.Context, limit int, tasks ...*a2a.Task
 			}
 		}
 	}
-	for h, parts := range refs {
-		var (
+	return refs
+}
+
+// dropBlobKey removes the reference to its blob from a part.
+func dropBlobKey(p *a2a.Part) {
+	delete(p.Metadata, blobKey)
+	if len(p.Metadata) == 0 {
+		p.Metadata = nil
+	}
+}
+
+// leaveOutBlobs removes the references to blobs from the raw parts of
+// tasks, which keep no bytes.
+func leaveOutBlobs(tasks ...*a2a.Task) {
+	for _, parts := range blobRefs(tasks) {
+		for _, r := range parts {
+			dropBlobKey(r.part)
+		}
+	}
+}
+
+// blobsPerQuery is how many blobs loadBlobsUpTo reads per query.
+const blobsPerQuery = 100
+
+// loadBlobsUpTo is [Store.loadBlobs] that leaves out the blobs longer than
+// limit bytes, unless limit is 0, with a note in place of each.
+func (s *Store) loadBlobsUpTo(ctx context.Context, limit int, tasks ...*a2a.Task) error {
+	refs := blobRefs(tasks)
+	hashes := slices.Sorted(maps.Keys(refs))
+	for chunk := range slices.Chunk(hashes, blobsPerQuery) {
+		type loaded struct {
 			size int
 			data []byte
-		)
-		err := s.reads.QueryRowContext(ctx, `SELECT length(data), CASE WHEN ? = 0 OR length(data) <= ? THEN data END FROM blobs WHERE hash = ?`,
-			limit, limit, h).Scan(&size, &data)
-		missing := errors.Is(err, sql.ErrNoRows)
-		if err != nil && !missing {
-			return fmt.Errorf("loading blob %s: %w", h, err)
 		}
-		for _, r := range parts {
-			p := r.part
-			switch {
-			case missing:
-				p.Content = a2a.Text(missingBlobText)
-			case limit > 0 && size > limit:
-				*p = *a2alimit.OmitFile(r.task, p, size)
-			default:
-				p.Content = a2a.Raw(data)
+		found := make(map[string]loaded, len(chunk))
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, limit, limit)
+		for _, h := range chunk {
+			args = append(args, h)
+		}
+		err := queryEach(ctx, s.reads, `SELECT hash, length(data), CASE WHEN ? = 0 OR length(data) <= ? THEN data END FROM blobs
+			WHERE hash IN `+placeholders(len(chunk)), args, func(rows *sql.Rows) error {
+			var (
+				h string
+				b loaded
+			)
+			if err := rows.Scan(&h, &b.size, &b.data); err != nil {
+				return err
 			}
-			delete(p.Metadata, blobKey)
-			if len(p.Metadata) == 0 {
-				p.Metadata = nil
+			found[h] = b
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("loading blobs: %w", err)
+		}
+		for _, h := range chunk {
+			b, ok := found[h]
+			for _, r := range refs[h] {
+				p := r.part
+				switch {
+				case !ok:
+					p.Content = a2a.Text(missingBlobText)
+				case limit > 0 && b.size > limit:
+					*p = *a2alimit.OmitFile(r.task, p, b.size)
+				default:
+					p.Content = a2a.Raw(b.data)
+				}
+				dropBlobKey(p)
 			}
 		}
 	}
