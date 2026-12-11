@@ -351,7 +351,19 @@ func (d Dir) AlreadyRunning() error {
 	if err != nil {
 		pid = 0
 	}
-	return fmt.Errorf("%s is already running in %s (a2a-serve status)", RunningLabel("the server", pid), d.Root)
+	return &AlreadyRunningError{PID: pid, Root: d.Root}
+}
+
+// AlreadyRunningError is the error of a server that can't start since
+// another server of the agent directory holds its lock.
+type AlreadyRunningError struct {
+	// PID is the PID of the running server, or zero when it's unknown.
+	PID  int
+	Root string
+}
+
+func (e *AlreadyRunningError) Error() string {
+	return fmt.Sprintf("%s is already running in %s (a2a-serve status)", RunningLabel("the server", e.PID), e.Root)
 }
 
 // Lock takes the lock the running server holds, and returns the function

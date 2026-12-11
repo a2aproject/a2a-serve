@@ -113,8 +113,7 @@ func foreground(ctx context.Context, dir agentdir.Dir, opts StartOptions) error 
 		return err
 	}
 	if st != nil {
-		_, err := fmt.Fprintf(opts.Out, "✓ %s is already running (a2a-serve status)\n", agentdir.RunningLabel(cmp.Or(st.Name, cfg.Name), st.PID))
-		return err
+		return reportRunning(dir, cfg, st, opts.Out)
 	}
 	if err := logfile.Rotate(dir.LogPath(), maxLogSize, os.Stdout, os.Stderr); err != nil {
 		return err
@@ -149,6 +148,13 @@ func foreground(ctx context.Context, dir agentdir.Dir, opts StartOptions) error 
 		}
 	}
 	err = agentsrv.Run(ctx, srvOpts)
+	// A concurrent start can take the lock after the check above. Its
+	// server is reported once it serves, as when the check finds it.
+	if _, ok := errors.AsType[*agentdir.AlreadyRunningError](err); ok {
+		if st, serr := settle(ctx, dir, cmp.Or(opts.BusyWait, busyWait)); serr == nil && st != nil {
+			return reportRunning(dir, cfg, st, opts.Out)
+		}
+	}
 	// A stop that arrives while the server starts cancels the step it is
 	// in, which fails with that step's error.
 	if err != nil && ctx.Err() == nil {
@@ -157,6 +163,19 @@ func foreground(ctx context.Context, dir agentdir.Dir, opts StartOptions) error 
 	}
 	logCleanStop(slog.Default(), os.Getpid())
 	return nil
+}
+
+// reportRunning tells that the server st of dir already runs. The child
+// of a detached start that lost to a concurrent one writes to the log,
+// whose progress lines its parent relays, so it logs a record and leaves
+// the report to its parent.
+func reportRunning(dir agentdir.Dir, cfg *agentdir.Config, st *controlapi.Status, out io.Writer) error {
+	if logfile.WritesTo(out, dir.LogPath()) {
+		slog.New(slog.NewTextHandler(out, nil)).Info("the server is already running", "pid", st.PID)
+		return nil
+	}
+	_, err := fmt.Fprintf(out, "✓ %s is already running (a2a-serve status)\n", agentdir.RunningLabel(cmp.Or(st.Name, cfg.Name), st.PID))
+	return err
 }
 
 // busyWait is how long a start waits for a server that is starting or

@@ -67,7 +67,8 @@ func (p a2aProtocol) busy(w http.ResponseWriter, err *guestBodiesBusyError) {
 // the limit gets 413 also without a Content-Length, which a2a-go would
 // answer as a parse error. The buffer is dropped, and the original body
 // closed, once next reads it to the end, closes it or starts the response,
-// so a streaming turn doesn't hold it.
+// so a streaming turn doesn't hold it. It also refuses a ListTasks request
+// for an unknown state.
 func (p a2aProtocol) readBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -83,6 +84,9 @@ func (p a2aProtocol) readBody(next http.Handler) http.Handler {
 		case err != nil:
 			slog.Debug("reading an A2A request body", "error", err)
 			p.writeError(w, http.StatusBadRequest, a2a.ErrInvalidRequest, "reading the request body failed")
+			return
+		}
+		if p.refuseListStatus(w, r, body) {
 			return
 		}
 		buffered := &bufferedBody{r: bytes.NewReader(body), orig: r.Body}

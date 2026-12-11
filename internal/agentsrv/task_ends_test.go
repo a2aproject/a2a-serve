@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/agentsrv/agentproxy"
 	"github.com/a2aproject/a2a-serve/internal/auth"
@@ -91,5 +92,18 @@ func TestQuestionTasksEndOrphaned(t *testing.T) {
 				t.Fatalf("LatestStateInContext() = %s, %v, want the question task %s", state, err, tc.wantState)
 			}
 		})
+	}
+}
+
+func TestCallerQuestionEventKeepsExtensions(t *testing.T) {
+	t.Parallel()
+	asked := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Allow?"))
+	asked.Extensions = []string{"https://example.com/ext/structured-input"}
+	task := &a2a.Task{ID: "t1", ContextID: "c1"}
+
+	ev := callerQuestionEvent(task, &agentproxy.CallerQuestion{Rec: store.Question{ID: "q1"}, Header: "reviewer asks", Msg: asked})
+
+	if diff := cmp.Diff(asked.Extensions, ev.Status.Message.Extensions); diff != "" {
+		t.Fatalf("callerQuestionEvent() extensions wrong result (-want +got) diff = %s", diff)
 	}
 }

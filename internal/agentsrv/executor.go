@@ -441,7 +441,7 @@ func withOriginalMessage(t *a2a.Task, withLine, original *a2a.Message) *a2a.Task
 func (e *observedExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	// a2asrv cancels ctx once it has the canceled event, which comes before
 	// the inner Cancel runs, but the turn must still stop.
-	return e.observe(ctx, execCtx, canceledFirst(execCtx, e.cancelingCalls(ctx, execCtx, e.inner.Cancel(context.WithoutCancel(ctx), execCtx))))
+	return e.publish(ctx, execCtx, canceledFirst(execCtx, e.cancelingCalls(ctx, execCtx, e.inner.Cancel(context.WithoutCancel(ctx), execCtx))))
 }
 
 // cancelingCalls cancels the tasks that the task started at other agents,
@@ -486,17 +486,27 @@ func canceledFirst(execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, 
 	}
 }
 
+// observe logs that the task received a message, then publishes its
+// events.
 func (e *observedExecutor) observe(ctx context.Context, execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
-		if e.turns != nil {
-			e.turns.Hold(execCtx)
-		}
-		start := time.Now()
 		from := ""
 		if p, ok := auth.Caller(ctx); ok {
 			from = p.ID
 		}
 		slog.Info("task received", "task", execCtx.TaskID, "context", execCtx.ContextID, "from", from)
+		e.publish(ctx, execCtx, events)(yield)
+	}
+}
+
+// publish numbers the questions of events, logs where the task stops and
+// publishes the events to the server's event bus.
+func (e *observedExecutor) publish(ctx context.Context, execCtx *a2asrv.ExecutorContext, events iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
+	return func(yield func(a2a.Event, error) bool) {
+		if e.turns != nil {
+			e.turns.Hold(execCtx)
+		}
+		start := time.Now()
 		stopNotes := e.notes.Start(execCtx.TaskID)
 		defer stopNotes()
 		closed := false
@@ -733,9 +743,10 @@ func lastQuestion(task *a2a.Task) *question.Question {
 // of a reply that the task refused since it already runs an execution.
 // In-process senders, such as chats, render the outcome themselves.
 // It also logs the refusal of a new task by the handler, such as at the
-// limit of running tasks.
+// limit of running tasks. A caller that stopped waiting, as on a timeout,
+// leaves the task running, which isn't a refusal.
 func (i *callerInterceptor) After(ctx context.Context, _ *a2asrv.CallContext, resp *a2asrv.Response) error {
-	if newTask, _ := ctx.Value(newTaskKey{}).(bool); newTask && resp.Err != nil {
+	if newTask, _ := ctx.Value(newTaskKey{}).(bool); newTask && resp.Err != nil && ctx.Err() == nil {
 		logRefused(ctx, resp.Err)
 	}
 	r, ok := ctx.Value(replyKey{}).(reply)

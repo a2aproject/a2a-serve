@@ -319,6 +319,48 @@ func TestRefusedTaskIsLogged(t *testing.T) {
 	t.Fatalf("logs = %q, want a task refused line from pair:anna that names the limit", logs.String())
 }
 
+// Not parallel: it replaces the default logger, which the server logs to.
+func TestCallerLeavingIsNotLoggedAsRefusal(t *testing.T) {
+	var logs lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	ts := startServer(t, serverOpts{})
+	c := ts.client(ts.pair("me", auth.RoleOwner))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	if _, err := c.SendMessage(ctx, &a2a.SendMessageRequest{Message: userText("slow 1s", "", "")}); err == nil {
+		t.Fatalf("SendMessage() error = nil, want the caller's timeout")
+	}
+	waitFor(t, "the task to complete", func() bool { return strings.Contains(logs.String(), `msg="task completed"`) })
+
+	if strings.Contains(logs.String(), `msg="task refused"`) {
+		t.Fatalf("logs = %q, want no task refused line for a task that ran", logs.String())
+	}
+}
+
+// Not parallel: it replaces the default logger, which the server logs to.
+func TestCanceledTaskIsReceivedOnce(t *testing.T) {
+	var logs lockedBuffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	ts := startServer(t, serverOpts{})
+	c := ts.client(ts.pair("me", auth.RoleOwner))
+	task := sendAsync(t, c, userText("stall", "", ""))
+	waitState(t, c, task.ID, a2a.TaskStateWorking)
+
+	if _, err := c.CancelTask(t.Context(), &a2a.CancelTaskRequest{ID: task.ID}); err != nil {
+		t.Fatalf("CancelTask() error = %v", err)
+	}
+	waitFor(t, "the task to be canceled", func() bool { return strings.Contains(logs.String(), `msg="task canceled" task=`+string(task.ID)) })
+
+	if got := strings.Count(logs.String(), `msg="task received" task=`+string(task.ID)); got != 1 {
+		t.Fatalf("task received lines = %d, want 1; logs = %q", got, logs.String())
+	}
+}
+
 // Not parallel: it changes PATH.
 func TestStartReportsOutdatedA2AOnce(t *testing.T) {
 	bin := t.TempDir()

@@ -547,3 +547,41 @@ func TestStartWaitsForAServerStartingOrStopping(t *testing.T) {
 		})
 	}
 }
+
+func TestDetachedChildOfConcurrentStartLeavesNoProgressLine(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets are not used on this platform")
+	}
+	dir := newAgent(t)
+	serveControl(t, dir, &fakeControl{pid: 4242})
+	if err := os.MkdirAll(filepath.Dir(dir.LogPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.OpenFile(dir.LogPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := log.Close(); err != nil {
+			t.Errorf("closing the log: %v", err)
+		}
+	})
+
+	if err := Start(t.Context(), dir, StartOptions{Mode: Foreground, Quiet: true, Out: log}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+
+	data, err := os.ReadFile(dir.LogPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(data)) {
+		if isProgress(strings.TrimSpace(line)) {
+			t.Fatalf("log line %q is a progress line, which a detached start would relay", line)
+		}
+	}
+	if !strings.Contains(string(data), "already running") {
+		t.Fatalf("log = %q, want a record that the server already runs", data)
+	}
+}

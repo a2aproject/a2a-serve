@@ -37,6 +37,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/controlapi"
 	"github.com/a2aproject/a2a-serve/internal/lifecycle"
+	"github.com/a2aproject/a2a-serve/internal/logfile"
 	"github.com/a2aproject/a2a-serve/internal/sandboxrt"
 	"github.com/a2aproject/a2a-serve/internal/service"
 	"github.com/a2aproject/a2a-serve/internal/wizard"
@@ -299,7 +300,7 @@ func runAgent(ctx context.Context, cfg *globalConfig, d agentdir.Dir, m runMode)
 // child writes to the log, which its parent relays: there the lines would
 // repeat the parent's.
 func printAgentLine(out io.Writer, d agentdir.Dir, created bool) error {
-	if writesTo(out, d.LogPath()) {
+	if logfile.WritesTo(out, d.LogPath()) {
 		return nil
 	}
 	conf, err := d.ReadConfig()
@@ -322,20 +323,6 @@ func printAgentLine(out io.Writer, d agentdir.Dir, created bool) error {
 	writeWarnings(&sb, agentcfg.Warnings(conf))
 	_, err = fmt.Fprint(out, sb.String())
 	return err
-}
-
-// writesTo reports whether out is the file at path.
-func writesTo(out io.Writer, path string) bool {
-	f, ok := out.(*os.File)
-	if !ok {
-		return false
-	}
-	fi, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	pi, err := os.Stat(path)
-	return err == nil && os.SameFile(fi, pi)
 }
 
 // printForegroundHint tells someone watching the terminal how to stop the
