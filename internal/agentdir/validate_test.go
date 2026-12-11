@@ -52,7 +52,11 @@ func TestValidate(t *testing.T) {
 		{name: "private none in the file", modify: func(c *Config) { c.Network.Private = "none" }, wantErr: `invalid --private "none": remove the key from config.yaml for no network`},
 		{name: "public", modify: func(c *Config) { c.Network.Public = "lan" }, wantErr: `invalid --public "lan"`},
 		{name: "mount", modify: func(c *Config) { c.Mounts = []string{"/a:rel"} }, wantErr: `invalid --mount "/a:rel": destination must be absolute`},
-		{name: "workspace", modify: func(c *Config) { c.Workspace = "/a:/b:/c" }, wantErr: `invalid --workspace "/a:/b:/c": want src[:dst][:ro]`},
+		{name: "workspace", modify: func(c *Config) { c.Workspace = "/a:/b:/c" }, wantErr: `invalid --workspace "/a:/b:/c": want src[:ro]`},
+		{name: "workspace with a relative destination", modify: func(c *Config) { c.Workspace = "/a:ro:ro" }, wantErr: `invalid --workspace "/a:ro:ro": destination must be absolute`},
+		{name: "read-only workspace", modify: func(c *Config) { c.Workspace = "/a:ro" }},
+		{name: "workspace at its own path", modify: func(c *Config) { c.Workspace = "/a:/a" }},
+		{name: "workspace with a destination", modify: func(c *Config) { c.Workspace = "/a:/custom-ws:ro" }, wantErr: `invalid --workspace "/a:/custom-ws:ro": want src[:ro]; the agent sees the workspace at its own path, and --mount takes a destination`},
 		{name: "secret name", modify: func(c *Config) { c.Secrets = []string{"NOT-A-NAME"} }, wantErr: "invalid --secret"},
 		{name: "env", modify: func(c *Config) { c.Env = []string{"DEBUG"} }, wantErr: `invalid --env "DEBUG"`},
 		{name: "port", modify: func(c *Config) { c.Port = 70000 }, wantErr: `invalid --port "70000"`},
@@ -758,11 +762,11 @@ func TestParseConfigAgent(t *testing.T) {
 func TestMounts(t *testing.T) {
 	t.Parallel()
 	d := Dir{Root: "/src/app"}
-	got, err := d.Mounts(&Config{Workspace: "sub:/work", Mounts: []string{"/docs:ro"}})
+	got, err := d.Mounts(&Config{Workspace: "sub:ro", Mounts: []string{"/docs:ro"}})
 	if err != nil {
 		t.Fatalf("Mounts() error = %v", err)
 	}
-	want := []Mount{{Src: "/src/app/sub", Dst: "/work"}, {Src: "/docs", Dst: "/docs", ReadOnly: true}}
+	want := []Mount{{Src: "/src/app/sub", Dst: "/src/app/sub", ReadOnly: true}, {Src: "/docs", Dst: "/docs", ReadOnly: true}}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("Mounts() wrong result (-want +got) diff = %s", diff)
 	}
@@ -861,5 +865,37 @@ func TestParseConfigRefusesExcessiveAliasingAtOnce(t *testing.T) {
 	}
 	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("ParseConfig() of %d bytes with aliases took %v, want it refused at once", b.Len(), took)
+	}
+}
+
+func TestApplySettingsWorkspace(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		workspace string
+		want      string
+		wantErr   string
+	}{
+		{name: "read-only", workspace: "/a:ro", want: "/a:ro"},
+		{name: "destination", workspace: "/a:/custom-ws:ro", wantErr: `--workspace: invalid workspace "/a:/custom-ws:ro": want src[:ro]; the agent sees the workspace at its own path, and --mount takes a destination`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &Config{}
+			_, err := (&Settings{Workspace: tc.workspace}).Apply(cfg, Dir{Root: "/x"})
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("Settings.Apply() error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Settings.Apply() error = %v", err)
+			}
+			if cfg.Workspace != tc.want {
+				t.Fatalf("Settings.Apply() workspace = %q, want %q", cfg.Workspace, tc.want)
+			}
+		})
 	}
 }

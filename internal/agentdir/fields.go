@@ -352,7 +352,7 @@ func parseCommand(_ Dir, v string) (string, error) {
 // parseWorkspace returns the spec of a workspace, empty for the directory
 // holding .a2a.
 func parseWorkspace(d Dir, v string) (string, error) {
-	m, err := ParseMount(v)
+	m, err := parseWorkspaceMount(v, "")
 	if err != nil {
 		return "", err
 	}
@@ -442,7 +442,7 @@ var fields = []field{
 	{
 		access: str(func(c *Config) *string { return &c.Workspace }, func(s *Settings) *string { return &s.Workspace }),
 		flag:   "workspace", path: "workspace", scope: scopeOwner, section: SectionWorkspace, parse: parseWorkspace,
-		usage: "Workspace directory: `src[:dst][:ro]`, such as ~/src/app (default: the directory holding .a2a)",
+		usage: "Workspace directory: `src[:ro]`, such as ~/src/app (default: the directory holding .a2a)",
 	},
 	{
 		access: strs(func(c *Config) *[]string { return &c.Mounts }, func(s *Settings) *[]string { return &s.Mounts }),

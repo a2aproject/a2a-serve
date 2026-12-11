@@ -163,7 +163,7 @@ func (c *Config) Validate() error {
 		add("--private and --public name different networks (%s, %s): an agent joins one network", c.Network.Private, c.Network.Public)
 	}
 	if c.Workspace != "" {
-		if _, err := parseMount(c.Workspace, "/"); err != nil {
+		if _, err := parseWorkspaceMount(c.Workspace, "/"); err != nil {
 			invalid("workspace", c.Workspace, "%s", reasonOf(err))
 		}
 	}

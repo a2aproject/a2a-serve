@@ -71,6 +71,9 @@ type fakeMachine struct {
 	bwrapErr error
 	// writable is the directories that the user can write to.
 	writable map[string]bool
+	// programErr is why a bubblewrap sandbox can't run a program of this
+	// machine.
+	programErr error
 }
 
 func newFakeMachine(t *testing.T) *fakeMachine {
@@ -125,6 +128,7 @@ func (m *fakeMachine) Env() Env {
 		Executable:         func() (string, error) { return m.self, nil },
 		DirWritable:        func(dir string) bool { return m.writable[dir] },
 		CheckTUN:           func() error { return m.tun },
+		CheckHostProgram:   func(string, string) error { return m.programErr },
 		CheckInternetRoute: func() error { return m.route },
 		ProbeBubblewrap: func(context.Context) (sandboxrt.Capabilities, error) {
 			return m.bwrap, m.bwrapErr

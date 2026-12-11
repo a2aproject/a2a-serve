@@ -53,7 +53,7 @@ type Config struct {
 	Image string `yaml:"image,omitempty" json:"image,omitempty"`
 	// Sandbox is where the harness runs: docker (default) or local.
 	Sandbox string `yaml:"sandbox,omitempty" json:"sandbox,omitempty"`
-	// Workspace is a src[:dst][:ro] spec. Empty means the directory holding
+	// Workspace is a src[:ro] spec. Empty means the directory holding
 	// .a2a; a relative source is relative to it.
 	Workspace string `yaml:"workspace,omitempty" json:"workspace,omitempty"`
 	// Mounts are src[:dst][:ro] specs mounted besides the workspace.
@@ -1102,13 +1102,33 @@ func parseMount(spec, base string) (Mount, error) {
 	return m, nil
 }
 
+// parseWorkspaceMount parses a src[:ro] workspace spec like [parseMount].
+// The workspace has no destination of its own: ACP sessions get it as
+// their cwd, so the agent sees it at its path on this machine.
+func parseWorkspaceMount(spec, base string) (Mount, error) {
+	m, err := parseMount(spec, base)
+	if ve, ok := errors.AsType[*valueError](err); ok {
+		ve.what = "workspace"
+		if strings.HasPrefix(ve.reason, "want ") {
+			ve.reason = "want src[:ro]"
+		}
+	}
+	if err != nil {
+		return Mount{}, err
+	}
+	if m.Dst != m.Src {
+		return Mount{}, &valueError{what: "workspace", value: spec, reason: "want src[:ro]; the agent sees the workspace at its own path, and --mount takes a destination"}
+	}
+	return m, nil
+}
+
 // WorkspaceMount returns the parsed workspace of the agent, by default the
 // directory holding .a2a.
 func (d Dir) WorkspaceMount(cfg *Config) (Mount, error) {
 	if cfg.Workspace == "" {
 		return Mount{Src: d.Root, Dst: d.Root}, nil
 	}
-	m, err := d.ParseMount(cfg.Workspace)
+	m, err := parseWorkspaceMount(cfg.Workspace, d.Root)
 	if err != nil {
 		return Mount{}, fmt.Errorf("workspace: %w", err)
 	}

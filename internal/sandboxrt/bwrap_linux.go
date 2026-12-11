@@ -36,7 +36,6 @@ import (
 	"github.com/a2aproject/a2a-serve/core/fsys"
 	"github.com/a2aproject/a2a-serve/internal/boundary"
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
-	"github.com/a2aproject/a2a-serve/internal/projectfiles"
 )
 
 // Bubblewrap is the backend that runs commands with bubblewrap, in new
@@ -462,41 +461,25 @@ type programDir struct {
 // absolute is in the sandbox, such as in the workspace.
 func hostPrograms(c Command, names []string, view systemView) (string, []programDir, error) {
 	var dirs []programDir
-	add := func(d programDir) error {
+	add := func(d programDir) {
 		d.shown = view.shows(d.dir)
-		broad, err := projectfiles.BroadMount(d.dir)
-		if err != nil {
-			return err
-		}
-		if broad {
-			return errBroadProgramDir
-		}
 		if i := slices.IndexFunc(dirs, func(o programDir) bool { return o.dir == d.dir }); i >= 0 {
 			dirs[i].onPath = dirs[i].onPath || d.onPath
-			return nil
+			return
 		}
 		dirs = append(dirs, d)
-		return nil
 	}
 	find := func(name string) (string, error) {
 		found, err := exec.LookPath(name)
 		if err != nil {
 			return "", &ProgramError{Name: name, Err: err}
 		}
-		abs, err := filepath.Abs(found)
+		abs, real, err := hostProgramDirs(found)
 		if err != nil {
 			return "", &ProgramError{Name: name, Err: err}
 		}
-		real, err := filepath.EvalSymlinks(abs)
-		if err != nil {
-			return "", &ProgramError{Name: name, Err: err}
-		}
-		if err := add(programDir{dir: filepath.Dir(abs), onPath: !strings.ContainsRune(name, '/')}); err != nil {
-			return "", &ProgramError{Name: name, Err: err}
-		}
-		if err := add(programDir{dir: filepath.Dir(real)}); err != nil {
-			return "", &ProgramError{Name: name, Err: err}
-		}
+		add(programDir{dir: filepath.Dir(abs), onPath: !strings.ContainsRune(name, '/')})
+		add(programDir{dir: filepath.Dir(real)})
 		return real, nil
 	}
 	cmdPath := c.Path

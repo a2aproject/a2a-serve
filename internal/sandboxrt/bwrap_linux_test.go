@@ -186,8 +186,45 @@ func TestHostProgramsRefusesProgramInTheHomeDirectory(t *testing.T) {
 	}
 
 	_, _, err := hostPrograms(Command{Path: agent}, nil, systemView{})
-	if !errors.Is(err, errBroadProgramDir) {
-		t.Fatalf("hostPrograms() of a program in the home directory error = %v, want %v", err, errBroadProgramDir)
+	if !errors.Is(err, ErrBroadProgramDir) {
+		t.Fatalf("hostPrograms() of a program in the home directory error = %v, want %v", err, ErrBroadProgramDir)
+	}
+}
+
+func TestCheckHostProgram(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	inHome, own := filepath.Join(home, "agent"), filepath.Join(home, "bin", "agent")
+	link := filepath.Join(home, "bin", "link")
+	for _, p := range []string{inHome, own} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("os.MkdirAll() error = %v", err)
+		}
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("os.WriteFile() error = %v", err)
+		}
+	}
+	if err := os.Symlink(inHome, link); err != nil {
+		t.Fatalf("os.Symlink() error = %v", err)
+	}
+	tests := []struct {
+		name, path string
+		wantBroad  bool
+	}{
+		{name: "own directory", path: own},
+		{name: "home directory", path: inHome, wantBroad: true},
+		{name: "link to the home directory", path: link, wantBroad: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckHostProgram("agent", tc.path)
+			if got := errors.Is(err, ErrBroadProgramDir); got != tc.wantBroad {
+				t.Fatalf("CheckHostProgram(%s) error = %v, want broad %v", tc.path, err, tc.wantBroad)
+			}
+			if !tc.wantBroad && err != nil {
+				t.Fatalf("CheckHostProgram(%s) error = %v, want nil", tc.path, err)
+			}
+		})
 	}
 }
 

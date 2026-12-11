@@ -108,7 +108,7 @@ func Warning(err error) string {
 	case *agentprofile.NotInstalledError:
 		return e.Error() + "; install it, or run a2a-serve config set --sandbox docker, or run a2a-serve doctor"
 	case *agentprofile.WorkspacePathError:
-		return fmt.Sprintf("the first --mount is the workspace and must keep its path (%s), got %s", e.Src, e.Dst)
+		return fmt.Sprintf("the workspace must keep its path in the sandbox (%s), got %s; --workspace takes src[:ro]", e.Src, e.Dst)
 	case *agentprofile.NestedAgentsError:
 		return e.Error() + restartHint
 	case *agentprofile.AppearedError:
