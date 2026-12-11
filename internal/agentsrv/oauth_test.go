@@ -17,6 +17,7 @@ package agentsrv
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -175,6 +176,40 @@ func TestSignInOff(t *testing.T) {
 	ts := startServer(t, serverOpts{public: publicNet()})
 	if got := statusOf(t, http.MethodGet, ts.publicURL()+oauth.AuthServerPath, "", nil); got != http.StatusNotFound {
 		t.Fatalf("GET %s without an allowlist = %d, want 404", oauth.AuthServerPath, got)
+	}
+}
+
+func TestUnknownTokenWhenAnyoneMayCall(t *testing.T) {
+	t.Parallel()
+	g := googletest.New(t, googletest.Account{Email: "mom@example.org", Verified: true})
+	ts := startSignInServer(t, g, agentdir.PolicyConfig{AllowEmails: []string{"mom@example.org"}, PublicAllowIncoming: agentdir.AccessAnyone})
+
+	if got := statusOf(t, http.MethodPost, ts.publicURL()+"/", listTasksRPC, http.Header{"Content-Type": {"application/json"}}); got != http.StatusOK {
+		t.Fatalf("POST without a token status = %d, want %d", got, http.StatusOK)
+	}
+	req, err := http.NewRequest(http.MethodPost, ts.publicURL()+"/", strings.NewReader(listTasksRPC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer a2p_revoked")
+	resp, err := testHTTP.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantHeader := `resource_metadata="` + ts.publicURL() + oauth.ProtectedResourcePath + `"`
+	if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(resp.Header.Get("WWW-Authenticate"), wantHeader) {
+		t.Fatalf("POST with a revoked token = %s %q, want 401 pointing to %s", resp.Status, resp.Header.Get("WWW-Authenticate"), oauth.ProtectedResourcePath)
+	}
+	if want := "forget the saved token with `a2a-serve pair rm " + ts.publicURL() + "` to call as a guest"; !strings.Contains(string(body), want) {
+		t.Fatalf("POST with a revoked token body = %s, want it to contain %q", body, want)
 	}
 }
 

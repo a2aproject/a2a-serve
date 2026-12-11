@@ -177,7 +177,10 @@ func (a *Chain) Authenticate(ctx context.Context, r Request) (Principal, error) 
 		return Principal{}, err
 	}
 	p, err := a.Resolve(id)
-	if _, hasToken := BearerToken(r.Header.Get("Authorization")); hasToken && r.Messenger == nil && errors.Is(err, ErrNoCredential) {
+	// A token that proves nothing gets a 401, so the client can sign in
+	// again, also where anyone may call as a guest.
+	unproven := errors.Is(err, ErrNoCredential) || err == nil && p.Role == RoleGuest && !id.identified()
+	if _, hasToken := BearerToken(r.Header.Get("Authorization")); hasToken && r.Messenger == nil && unproven {
 		return Principal{}, ErrUnknownToken
 	}
 	return p, err

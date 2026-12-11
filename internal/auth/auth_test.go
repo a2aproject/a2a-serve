@@ -340,6 +340,40 @@ func TestChainAuthenticate(t *testing.T) {
 			req:     Request{Listener: network.ListenerPublic, Header: header("Authorization", "Bearer "+mailboxapi.NewNodeToken("https://agent/mailbox", "nobody", "secret"))},
 			wantErr: ErrUnknownToken,
 		},
+		{
+			name:    "revoked pairing token when anyone may call",
+			policy:  Policy{Guests: []string{MemberAnyone}},
+			req:     Request{Listener: network.ListenerPublic, Header: header("Authorization", "Bearer "+TokenPrefix+"revoked")},
+			wantErr: ErrUnknownToken,
+		},
+		{
+			name:    "unknown token when anyone may call",
+			policy:  Policy{Guests: []string{MemberAnyone}},
+			req:     Request{Listener: network.ListenerPublic, Header: header("Authorization", "Bearer nope")},
+			wantErr: ErrUnknownToken,
+		},
+		{
+			name:    "local token on the public listener when anyone may call",
+			policy:  Policy{Guests: []string{MemberAnyone}},
+			req:     Request{Listener: network.ListenerPublic, Header: header("Authorization", "Bearer "+localToken)},
+			wantErr: ErrUnknownToken,
+		},
+		{
+			name:   "Google sign-in of an email the owner doesn't allow when anyone may call",
+			policy: Policy{Guests: []string{MemberAnyone}},
+			req:    Request{Listener: network.ListenerPublic, Header: header("Authorization", "Bearer "+googleToken)},
+			want: Principal{ID: "email:anna@example.com", Role: RoleGuest, Identity: Identity{
+				Network: network.ListenerPublic, Email: "anna@example.com", EmailSource: EmailFromGoogle, Domain: "example.com",
+			}},
+		},
+		{
+			name:   "tailnet user with a revoked token",
+			policy: testPolicy(true, nil),
+			req:    Request{Listener: network.ListenerPrivate, RemoteAddr: "100.1.1.2:5000", Header: header("Authorization", "Bearer "+TokenPrefix+"revoked")},
+			want: Principal{ID: "email:anna@example.com", Role: RoleMember, Identity: Identity{
+				Network: network.ListenerPrivate, Provider: network.ProviderTailscale, Email: "anna@example.com", EmailSource: EmailFromNetwork, Node: "nAnna",
+			}},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

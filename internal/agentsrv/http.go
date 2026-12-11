@@ -242,8 +242,11 @@ func (s *Server) authenticate(kind string, next http.Handler) http.Handler {
 			agentURL := base(s.listenerURL(kind), r)
 			w.Header().Set("WWW-Authenticate", s.oauth.ChallengeHeader(kind, agentURL))
 			hint := pairHint
-			if auth.Hops(r.Header) > 0 {
+			switch {
+			case auth.Hops(r.Header) > 0:
 				hint = s.contactSteps("<name>", agentURL)
+			case kind == network.ListenerPublic && len(s.policy().Guests) > 0:
+				hint += ", or forget the saved token with `a2a-serve pair rm " + agentURL + "` to call as a guest"
 			}
 			proto.writeError(w, http.StatusUnauthorized, a2a.ErrUnauthenticated, err.Error()+", which may be mistyped, revoked or replaced; "+hint)
 			return
