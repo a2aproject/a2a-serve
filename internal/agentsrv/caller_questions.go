@@ -27,6 +27,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aext/structuredinput"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
+	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
 
 	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 	"github.com/a2aproject/a2a-serve/internal/a2atext"
@@ -237,7 +238,9 @@ func (e *observedExecutor) answerCallerQuestion(ctx context.Context, execCtx *a2
 		p, _ := auth.Caller(ctx)
 		outcomes, stop := e.watches.Await(execCtx.ContextID, rec.Contact, rec.TaskID)
 		defer stop()
-		out, err := e.approvals.Answer(ctx, rec, p, option, auth.DisplayPrincipal(p.ID))
+		following, stopFollowing := context.WithCancel(ctx)
+		defer stopFollowing()
+		out, err := e.approvals.AnswerWith(ctx, rec, p, option, auth.DisplayPrincipal(p.ID), e.followAnswer(following, execCtx, rec, p))
 		switch {
 		case errors.Is(err, approvals.ErrNotApprover):
 			stop()
@@ -273,6 +276,7 @@ func (e *observedExecutor) answerCallerQuestion(ctx context.Context, execCtx *a2
 		case o = <-outcomes:
 		}
 		stop()
+		stopFollowing()
 		if o.Ended != "" {
 			msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart(o.Ended))
 			msg.TaskID, msg.ContextID = execCtx.TaskID, execCtx.ContextID
@@ -284,6 +288,21 @@ func (e *observedExecutor) answerCallerQuestion(ctx context.Context, execCtx *a2
 			return
 		}
 		e.continueWithResult(ctx, execCtx, o.Result, yield)
+	}
+}
+
+// followAnswer returns the send of by's answer to rec, which streams the
+// progress of the other agent's task into the stream of execCtx until ctx
+// ends; nil sends it without following when nothing relays progress.
+func (e *observedExecutor) followAnswer(ctx context.Context, execCtx *a2asrv.ExecutorContext, rec store.Question, by auth.Principal) approvals.Send {
+	if e.clients == nil || e.relayed == nil {
+		return nil
+	}
+	claims := agentproxy.Claims{ContextID: execCtx.ContextID, TaskID: string(execCtx.TaskID)}
+	return func(_ context.Context, msg *a2a.Message, accepted func(error)) {
+		e.clients.StreamAnswer(ctx, rec, msg, by, accepted, func(ev a2a.Event) {
+			e.relayed.publish(claims, rec.Contact, ev)
+		})
 	}
 }
 
@@ -317,11 +336,53 @@ func (e *observedExecutor) continueWithResult(ctx context.Context, execCtx *a2as
 	stored.Status = a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: &now}
 	stored.History = slices.Clone(stored.History)
 	next.StoredTask = &stored
-	for ev, err := range e.withCallerQuestion(&next, e.turn(ctx, &next)) {
+	for ev, err := range e.withCallerQuestion(&next, withResponseReplaced(execCtx.StoredTask, e.turn(ctx, &next))) {
 		if !yield(ev, err) {
 			return
 		}
 	}
+}
+
+// withResponseReplaced makes the reply of a turn that continues stored
+// replace the reply stored kept from the turn that ended on another agent's
+// question, which a2aacp starts as a new artifact.
+func withResponseReplaced(stored *a2a.Task, events iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
+	kept := responseArtifact(stored)
+	if kept == "" {
+		return events
+	}
+	return func(yield func(a2a.Event, error) bool) {
+		var started a2a.ArtifactID
+		for ev, err := range events {
+			if u, ok := ev.(*a2a.TaskArtifactUpdateEvent); ok && err == nil && u.Artifact != nil {
+				if started == "" && !u.Append && u.Artifact.Name == a2aacp.ResponseArtifact {
+					started = u.Artifact.ID
+				}
+				if started != "" && u.Artifact.ID == started {
+					c, art := *u, *u.Artifact
+					art.ID = kept
+					c.Artifact = &art
+					ev = &c
+				}
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+// responseArtifact returns the ID of the last reply artifact of task, or "".
+func responseArtifact(task *a2a.Task) a2a.ArtifactID {
+	if task == nil {
+		return ""
+	}
+	for _, a := range slices.Backward(task.Artifacts) {
+		if a.Name == a2aacp.ResponseArtifact {
+			return a.ID
+		}
+	}
+	return ""
 }
 
 // replyOption returns the option a reply chooses: structured input for the

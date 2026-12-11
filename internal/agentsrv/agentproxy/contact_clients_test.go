@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -607,6 +608,40 @@ func TestContactClientsAnswerRemote(t *testing.T) {
 	answer := msgs[len(msgs)-1]
 	if diff := cmp.Diff(want, answer, cmpopts.IgnoreFields(a2a.Message{}, "ID"), cmpopts.EquateEmpty()); diff != "" {
 		t.Fatalf("answer received by the remote agent wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestContactClientsStreamAnswer(t *testing.T) {
+	t.Parallel()
+	for _, streaming := range []bool{true, false} {
+		t.Run(fmt.Sprintf("streaming %v", streaming), func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			remote := newFakeContact(t)
+			remote.Card.Capabilities.Streaming = streaming
+			st := openTestStore(t)
+			putContact(t, st, store.Contact{Name: "coder", URL: remote.URL})
+			cc := newTestContactClients(t, st, nil)
+			task := remote.startTask(t, promptAsk)
+			remote.waitState(t, task.ID, a2a.TaskStateInputRequired)
+			rec := store.Question{Contact: "coder", TaskID: string(task.ID), ContextID: task.ContextID}
+			msg, err := question.AnswerMessage(task.ID, task.ContextID, &question.Question{ID: "tool1"}, "once", "")
+			if err != nil {
+				t.Fatalf("question.AnswerMessage() error = %v", err)
+			}
+
+			var acceptErr error
+			accepted := 0
+			cc.StreamAnswer(ctx, rec, msg, auth.Owner(), func(err error) { accepted, acceptErr = accepted+1, err }, func(a2a.Event) {})
+
+			if accepted != 1 || acceptErr != nil {
+				t.Fatalf("ContactClients.StreamAnswer() accepted %d times with error = %v, want once with nil", accepted, acceptErr)
+			}
+			got := remote.waitState(t, task.ID, a2a.TaskStateCompleted)
+			if text := a2atext.Result(got); text != fakeContactAnswer {
+				t.Fatalf("remote task result = %q, want %q", text, fakeContactAnswer)
+			}
+		})
 	}
 }
 

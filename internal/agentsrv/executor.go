@@ -173,6 +173,8 @@ type observedExecutor struct {
 	watches *agentproxy.Watches
 	// proxy cancels the calls of a canceled turn to other agents.
 	proxy *agentproxy.HarnessProxy
+	// clients deliver the caller's answers to the questions of other agents.
+	clients *agentproxy.ContactClients
 	// relayed forwards downstream contact progress events into the turn's stream.
 	relayed *relayEvents
 	// store has the records of those questions.

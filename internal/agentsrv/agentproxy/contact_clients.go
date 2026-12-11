@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -326,6 +327,9 @@ func (cc *ContactClients) callerID(name string, user auth.Principal) string {
 // target is an agent the server calls for a user.
 type target interface {
 	send(ctx context.Context, msg *a2a.Message) (a2a.SendMessageResult, error)
+	// stream sends msg and streams the task's events; nil when the agent
+	// doesn't stream.
+	stream(ctx context.Context, msg *a2a.Message) iter.Seq2[a2a.Event, error]
 	// get returns the task with no history, which watches don't read.
 	get(ctx context.Context, id a2a.TaskID) (*a2a.Task, error)
 	cancel(ctx context.Context, id a2a.TaskID) error
@@ -339,6 +343,14 @@ type remoteTarget struct {
 
 func (t remoteTarget) send(ctx context.Context, msg *a2a.Message) (a2a.SendMessageResult, error) {
 	return t.c.SendMessage(viaAgent(ctx, t.hops, t.caller), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+}
+
+func (t remoteTarget) stream(ctx context.Context, msg *a2a.Message) iter.Seq2[a2a.Event, error] {
+	// a2a-go falls back to a send that waits for the task without streaming.
+	if card := t.c.Card(); card == nil || !card.Capabilities.Streaming {
+		return nil
+	}
+	return t.c.SendStreamingMessage(viaAgent(ctx, t.hops, t.caller), &a2a.SendMessageRequest{Message: msg})
 }
 
 func (t remoteTarget) get(ctx context.Context, id a2a.TaskID) (*a2a.Task, error) {
@@ -357,6 +369,10 @@ type localTarget struct {
 
 func (t localTarget) send(ctx context.Context, msg *a2a.Message) (a2a.SendMessageResult, error) {
 	return t.h.SendMessage(auth.InProcess(ctx, t.p), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+}
+
+func (t localTarget) stream(ctx context.Context, msg *a2a.Message) iter.Seq2[a2a.Event, error] {
+	return t.h.SendStreamingMessage(auth.InProcess(ctx, t.p), &a2a.SendMessageRequest{Message: msg})
 }
 
 func (t localTarget) get(ctx context.Context, id a2a.TaskID) (*a2a.Task, error) {
@@ -617,4 +633,48 @@ func (cc *ContactClients) AnswerRemote(ctx context.Context, rec store.Question, 
 		cc.forgetClient(rec.Contact)
 	}
 	return err
+}
+
+// StreamAnswer sends msg, by's answer to a question of the task of the
+// agent rec.Contact, and calls accepted once with the error of the send, as
+// soon as the task took it or refused it. Until the agent stops streaming
+// the task or ctx ends, it passes the task's further events to progress,
+// from another goroutine; an agent that doesn't stream passes none.
+func (cc *ContactClients) StreamAnswer(ctx context.Context, rec store.Question, msg *a2a.Message, by auth.Principal, accepted func(error), progress func(a2a.Event)) {
+	t, err := cc.target(ctx, rec.Contact, by, 0)
+	if err != nil {
+		accepted(err)
+		return
+	}
+	events := t.stream(ctx, msg)
+	if events == nil {
+		_, err = t.send(ctx, msg)
+		if err != nil {
+			cc.forgetClient(rec.Contact)
+		}
+		accepted(err)
+		return
+	}
+	next, stop := iter.Pull2(events)
+	ev, err, ok := next()
+	if !ok {
+		err = fmt.Errorf("%s ended the stream of task %s without an event", rec.Contact, rec.TaskID)
+	}
+	if err != nil {
+		stop()
+		cc.forgetClient(rec.Contact)
+		accepted(err)
+		return
+	}
+	accepted(nil)
+	go func() {
+		defer stop()
+		for ok && err == nil {
+			progress(ev)
+			ev, err, ok = next()
+		}
+		if err != nil && ctx.Err() == nil {
+			slog.Info("stopped following an answered task", "agent", rec.Contact, "task", rec.TaskID, "error", err)
+		}
+	}()
 }

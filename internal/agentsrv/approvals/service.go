@@ -476,9 +476,10 @@ func (s *Service) Answer(ctx context.Context, rec store.Question, p auth.Princip
 	return s.AnswerWith(ctx, rec, p, option, who, nil)
 }
 
-// AnswerWith answers like Answer. It sends the answer to a question of the
-// agent's own task with send, such as one that shows the rest of the task
-// where it was answered; a nil send uses the notifier.
+// AnswerWith answers like Answer. It sends the answer with send, such as one
+// that shows the rest of the task where it was answered; a send for the
+// question of another agent's task delivers it to that agent. A nil send
+// uses the notifier.
 func (s *Service) AnswerWith(ctx context.Context, rec store.Question, p auth.Principal, option question.Option, who string, send Send) (Outcome, error) {
 	q := FromRecord(rec)
 	if q.Type == question.TypePermission && !MayAnswer(p, rec.User) {
@@ -506,11 +507,15 @@ func (s *Service) AnswerWith(ctx context.Context, rec store.Question, p auth.Pri
 		outErr error
 	)
 	accepted := func(err error) { out, outErr = s.settle(ctx, rec, p, option, who, err) }
-	if send == nil || rec.Contact != "" {
+	if send == nil {
 		accepted(s.notifier.Follow(ctx, rec, p, func() error { return s.deliver(ctx, rec, q, p, option, who) }))
 		return out, outErr
 	}
-	msg, err := question.AnswerMessage(a2a.TaskID(rec.TaskID), rec.ContextID, q, option.ID, question.ShownAnswer(option, who))
+	shown := question.ShownAnswer(option, who)
+	if rec.Contact != "" {
+		shown = ""
+	}
+	msg, err := question.AnswerMessage(a2a.TaskID(rec.TaskID), rec.ContextID, q, option.ID, shown)
 	if err != nil {
 		accepted(err)
 		return out, outErr
