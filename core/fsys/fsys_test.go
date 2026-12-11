@@ -725,3 +725,110 @@ func TestMemoryWithLimitsFreesWhatItRemoves(t *testing.T) {
 	}
 	write(t, f, "x/y/b", "5678", 0o644)
 }
+
+// blockingReader returns its data, and then blocks until release closes.
+type blockingReader struct {
+	data    []byte
+	read    chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingReader) Read(p []byte) (int, error) {
+	if len(r.data) > 0 {
+		n := copy(p, r.data)
+		r.data = r.data[n:]
+		return n, nil
+	}
+	close(r.read)
+	<-r.release
+	return 0, io.EOF
+}
+
+func TestMemoryWithLimitsBoundsWritesInFlight(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 4})
+	slow := &blockingReader{data: []byte("123"), read: make(chan struct{}), release: make(chan struct{})}
+	errs := make(chan error, 1)
+	go func() {
+		_, err := f.Write(ctx, "slow", slow, 0o644, "")
+		errs <- err
+	}()
+	<-slow.read
+
+	_, err := f.Write(ctx, "other", strings.NewReader("12"), 0o644, "")
+
+	close(slow.release)
+	if !errors.Is(err, fsys.ErrFull) {
+		t.Fatalf("FS.Write() while another write holds most of the bytes error = %v, want %v", err, fsys.ErrFull)
+	}
+	if err := <-errs; err != nil {
+		t.Fatalf("FS.Write(slow) error = %v", err)
+	}
+}
+
+// readsCounter counts the reads of a reader.
+type readsCounter struct {
+	io.Reader
+	reads int
+}
+
+func (r *readsCounter) Read(p []byte) (int, error) {
+	r.reads++
+	return r.Reader.Read(p)
+}
+
+func TestMemoryChecksVersionBeforeReading(t *testing.T) {
+	t.Parallel()
+	f := fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 100})
+	write(t, f, "a", "1", 0o644)
+	r := &readsCounter{Reader: strings.NewReader("2")}
+	if _, err := f.Write(context.Background(), "a", r, 0o644, fsys.IfMissing); !errors.Is(err, fsys.ErrConflict) {
+		t.Fatalf("FS.Write() with a stale version error = %v, want %v", err, fsys.ErrConflict)
+	}
+	if r.reads != 0 {
+		t.Fatalf("FS.Write() with a stale version read the body %d times, want 0", r.reads)
+	}
+}
+
+func TestMemoryWithLimitsCountsReplacedFilesThatGo(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tests := map[string]func(f fsys.FS) error{
+		"removed": func(f fsys.FS) error { return f.Remove(ctx, "a") },
+		"renamed": func(f fsys.FS) error {
+			if err := f.Rename(ctx, "a", "b"); err != nil {
+				return err
+			}
+			return f.Remove(ctx, "b")
+		},
+	}
+	for name, drop := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 4})
+			write(t, f, "a", "1234", 0o644)
+			slow := &blockingReader{data: []byte("1234"), read: make(chan struct{}), release: make(chan struct{})}
+			errs := make(chan error, 1)
+			go func() {
+				_, err := f.Write(ctx, "a", slow, 0o644, "")
+				errs <- err
+			}()
+			<-slow.read
+			if err := drop(f); err != nil {
+				t.Fatalf("dropping a error = %v", err)
+			}
+
+			_, err := f.Write(ctx, "c", strings.NewReader("1"), 0o644, "")
+
+			close(slow.release)
+			if !errors.Is(err, fsys.ErrFull) {
+				t.Fatalf("FS.Write() while a stalled overwrite of a file that went holds its bytes error = %v, want %v", err, fsys.ErrFull)
+			}
+			if err := <-errs; err != nil {
+				t.Fatalf("FS.Write() of the stalled overwrite error = %v", err)
+			}
+			write(t, f, "a", "4321", 0o644)
+		})
+	}
+}

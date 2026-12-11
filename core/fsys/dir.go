@@ -206,7 +206,7 @@ func readDir(r hostRoot, p string) ([]Info, error) {
 	if !fi.IsDir() {
 		return nil, &fs.PathError{Op: "readdir", Path: p, Err: errNotDir}
 	}
-	f, err := r.Open(filepath.FromSlash(p))
+	f, err := openChecked(r, p, func(m fs.FileMode) bool { return m.IsDir() }, errNotDir)
 	if err != nil {
 		return nil, err
 	}
@@ -242,10 +242,29 @@ func (d *dir) Open(ctx context.Context, p string) (rc io.ReadCloser, err error) 
 		if !fi.Mode().IsRegular() {
 			return &fs.PathError{Op: "open", Path: p, Err: errNotFile}
 		}
-		rc, err = r.Open(name)
+		rc, err = openChecked(r, p, fs.FileMode.IsRegular, errNotFile)
 		return err
 	})
 	return rc, err
+}
+
+// openChecked opens the entry at p and fails with notIs unless is
+// reports true of its type. The entry can change after the caller checked
+// its type, so the open doesn't wait for a writer of a FIFO or the carrier
+// of a device.
+func openChecked(r hostRoot, p string, is func(fs.FileMode) bool, notIs error) (*os.File, error) {
+	f, err := r.OpenFile(filepath.FromSlash(p), os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && !is(fi.Mode()) {
+		err = &fs.PathError{Op: "open", Path: p, Err: notIs}
+	}
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }
 
 func (d *dir) Write(ctx context.Context, p string, src io.Reader, mode fs.FileMode, ifVersion string) (info Info, err error) {

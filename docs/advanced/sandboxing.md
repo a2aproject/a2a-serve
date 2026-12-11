@@ -72,7 +72,7 @@ The agent can reach the fs socket directly. The server applies the masks and the
 
 Files are written whole. The writes to an open file go to a buffer in the container, and reach the program when the agent closes, flushes or syncs the file. The last write wins. Many network file systems use these close-to-open semantics, and they suit editors and build tools. A program that changes a file in place through `mmap`, such as a database, changes it in the tree when it closes the file. The buffers are bounded per file and per container, as [Limits](../reference/limits.md#live-workspace) lists.
 
-With `a2aserve.Live`, the masks of the workspace apply to the tree before the agent sees it. `.mcp.json` and the agent's configuration files appear empty and read-only, the agent's configuration folders, such as `.opencode`, start empty and keep the agent's writes in the container, and `.a2a` directories are hidden at any depth.
+With `a2aserve.Live`, the masks of the workspace apply to the tree before the agent sees it. `.mcp.json` and the agent's configuration files appear empty and read-only, the agent's configuration folders, such as `.opencode`, start empty and keep the agent's writes to themselves, and `.a2a` directories are hidden at any depth. The server keeps those writes in its memory, up to a [limit](../reference/limits.md#live-workspace), or on disk with `LiveOptions.PrivateDirsOnDisk`, and drops them when the agent's process stops.
 
 A live workspace needs the launcher, so it runs only behind the egress boundary. With `--egress unrestricted`, or where the boundary can't work, the container doesn't start, and the error says so. Syncing the workspace at turn boundaries works on every runtime.
 

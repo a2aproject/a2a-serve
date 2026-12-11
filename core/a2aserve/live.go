@@ -32,6 +32,11 @@ type LiveOptions struct {
 	// At is where the processes see the tree, an absolute path in the
 	// sandbox; "/workspace" if empty.
 	At string
+	// PrivateDirsOnDisk keeps what the process writes to the private
+	// configuration folders of its agent in the StateDir of the Agent,
+	// removed when the process stops. Without it, the server keeps them
+	// in memory, up to a limit.
+	PrivateDirsOnDisk bool
 }
 
 // defaultLiveAt is where the processes see a Live tree by default.
@@ -55,15 +60,16 @@ const defaultLiveAt = "/workspace"
 // the mount. Attach outside an Agent fails, since the sandbox mounts tree
 // over an empty directory in the StateDir of the Agent.
 func Live(tree fsys.FS, opts LiveOptions) Workspace {
-	return &liveWorkspace{tree: tree, at: cmp.Or(opts.At, defaultLiveAt)}
+	return &liveWorkspace{tree: tree, at: cmp.Or(opts.At, defaultLiveAt), privateOnDisk: opts.PrivateDirsOnDisk}
 }
 
 type liveWorkspace struct {
-	tree fsys.FS
-	at   string
+	tree          fsys.FS
+	at            string
+	privateOnDisk bool
 }
 
-func (l *liveWorkspace) served() fsys.FS { return l.tree }
+func (l *liveWorkspace) served() (fsys.FS, bool) { return l.tree, l.privateOnDisk }
 
 func (l *liveWorkspace) Attach(ctx context.Context, key string) (Attachment, error) {
 	return l.attachIn(ctx, key, "")

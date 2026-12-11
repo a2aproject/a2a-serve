@@ -26,18 +26,19 @@ import (
 // the masks that Prepare lays over a workspace in a host directory:
 // .mcp.json with no MCP servers and the configuration files of p empty,
 // both read-only, the configuration folders of p private to the sandbox
-// and empty, and the agent directories (.a2a) hidden at any depth. Unlike
-// a container's mask, a private .opencode folder doesn't show its skills.
-func MaskServed(p Profile, tree fsys.FS) fsys.FS {
+// and empty, kept in private, and the agent directories (.a2a) hidden at
+// any depth. Unlike a container's mask, a private .opencode folder doesn't
+// show its skills.
+func MaskServed(p Profile, tree, private fsys.FS) fsys.FS {
 	files := map[string][]byte{projectfiles.MCPFile: []byte(emptyMCP)}
-	var private []string
+	var dirs []string
 	entries, _ := configFiles(p)
 	for _, entry := range entries {
 		if name, isDir := strings.CutSuffix(entry, "/"); isDir {
-			private = append(private, name)
+			dirs = append(dirs, name)
 		} else {
 			files[name] = []byte(emptyConfig)
 		}
 	}
-	return fsysmask.New(tree, fsysmask.Rules{Files: files, Private: private, Hidden: projectfiles.IsAgentEntry})
+	return fsysmask.New(tree, fsysmask.Rules{Files: files, Private: dirs, PrivateTree: private, Hidden: projectfiles.IsAgentEntry})
 }

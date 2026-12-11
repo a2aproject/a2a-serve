@@ -221,7 +221,8 @@ These apply to the [workspace protocol](workspace-protocol.md) in `fsys.Handler`
 | A file the agent has open for writing | 1 GiB. Past that, its writes fail with "file too large". |
 | Files the agent has open for writing in one container, together | 2 GiB. Past that, their writes fail with "no space left on device". |
 | Changes of the tree that the agent sees late | Up to 1 second, for an entry the agent looked at just before |
-| Entries a removal of a directory checks for hidden ones | 200,000 |
+| Entries a removal or a rename of a directory checks for hidden and masked ones | 200,000 |
+| The agent's configuration folders, such as `.opencode`, of one process together | 1 GiB in 200,000 entries, kept in the server's memory. With `a2aserve.LiveOptions.PrivateDirsOnDisk`, they stay on disk in the state directory. |
 
 ## Logs
 
