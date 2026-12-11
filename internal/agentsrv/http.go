@@ -177,8 +177,22 @@ func hostPort(host string) string {
 // a body over the limit as an error of p. The bodies of guests are charged
 // to bodies, the budget of the listener.
 func (s *Server) a2aRoute(kind string, p a2aProtocol, bodies *guestBodies, h http.Handler) http.Handler {
-	limit := jsonhttp.Limit{Max: jsonhttp.MaxBody, Idle: s.timings.BodyIdleTimeout, TooLarge: p.tooLarge}
-	return jsonhttp.RequireJSON(limit.Handler(s.authenticate(kind, bodies.handler(p, p.readBody(h)))))
+	return jsonhttp.RequireJSON(s.a2aLimit(p).Handler(s.authenticate(kind, bodies.handler(p, p.readBody(h)))))
+}
+
+// nodeRoute serves the A2A transport of a webhook node at the path of the
+// request to authenticated callers, and answers a body over the limit as
+// an error of the transport.
+func (s *Server) nodeRoute(kind string, h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := protocolOf(r)
+		s.a2aLimit(p).Handler(s.authenticate(kind, p.readBody(h))).ServeHTTP(w, r)
+	})
+}
+
+// a2aLimit bounds the request bodies of an A2A transport.
+func (s *Server) a2aLimit(p a2aProtocol) jsonhttp.Limit {
+	return jsonhttp.Limit{Max: jsonhttp.MaxBody, Idle: s.timings.BodyIdleTimeout, TooLarge: p.tooLarge}
 }
 
 // base returns the configured base URL or derives it from the request.
@@ -232,6 +246,9 @@ func (s *Server) authenticate(kind string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p, err := s.chain.Authenticate(r.Context(), auth.Request{Listener: kind, RemoteAddr: r.RemoteAddr, Header: r.Header})
 		proto := protocolOf(r)
+		if err != nil {
+			jsonhttp.SkipBody(w, r)
+		}
 		var refused *auth.RefusedError
 		switch {
 		case errors.As(err, &refused):

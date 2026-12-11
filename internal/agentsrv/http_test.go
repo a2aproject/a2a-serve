@@ -303,6 +303,117 @@ func TestCardSignInScheme(t *testing.T) {
 	}
 }
 
+func TestRefusalsDoNotWaitForBody(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	addNode(t, ts, "grok", 0)
+	jsonType := http.Header{"Content-Type": {"application/json"}}
+	tests := []struct {
+		name   string
+		path   string
+		header http.Header
+		want   int
+	}{
+		{name: "pairing as text", path: "/pair", header: http.Header{"Content-Type": {"text/plain"}}, want: http.StatusUnsupportedMediaType},
+		{name: "JSON-RPC without a token", path: "/", header: jsonType, want: http.StatusUnauthorized},
+		{name: "REST without a token", path: "/message:send", header: jsonType, want: http.StatusUnauthorized},
+		{name: "node without a token", path: "/n/grok", header: jsonType, want: http.StatusUnauthorized},
+		{name: "unknown node", path: "/n/missing", header: jsonType, want: http.StatusNotFound},
+		{name: "mailbox without a token", path: "/mailbox/api/tasks/t1/events", header: jsonType, want: http.StatusUnauthorized},
+	}
+	for _, tc := range tests {
+		for _, framing := range []string{"Content-Length: 1000", "Transfer-Encoding: chunked"} {
+			t.Run(tc.name+" "+framing, func(t *testing.T) {
+				t.Parallel()
+				conn := postWithoutBody(t, ts.localURL(), tc.path, framing, tc.header)
+
+				resp, _ := stalledResponse(t, conn, 2*time.Second)
+
+				if resp == nil {
+					t.Fatalf("POST %s got no response, want %d", tc.path, tc.want)
+				}
+				if resp.StatusCode != tc.want {
+					t.Fatalf("POST %s status = %d, want %d", tc.path, resp.StatusCode, tc.want)
+				}
+				if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("reading after the response to POST %s error = %v, want %v", tc.path, err, io.EOF)
+				}
+			})
+		}
+	}
+}
+
+// postWithoutBody sends the headers of a POST of path with framing, a
+// Content-Length or Transfer-Encoding line, on a new connection to u and
+// never sends its body.
+func postWithoutBody(t *testing.T, u, path, framing string, header http.Header) net.Conn {
+	t.Helper()
+	parsed, err := url.Parse(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", parsed.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("closing the connection: %v", err)
+		}
+	})
+	var lines strings.Builder
+	if err := header.Write(&lines); err != nil {
+		t.Fatal(err)
+	}
+	req := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: %s\r\n%s\r\n%s\r\n", path, parsed.Host, framing, lines.String())
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func TestChunkedBodyOverLimit(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	node := addNode(t, ts, "grok", 0)
+	node.mu.Lock()
+	nodeToken := node.token
+	node.mu.Unlock()
+	tests := []struct {
+		name   string
+		path   string
+		header http.Header
+		size   int
+	}{
+		{name: "pairing", path: "/pair", size: 4 << 10},
+		{name: "mailbox event", path: "/mailbox/api/tasks/t1/events", header: http.Header{"Authorization": {"Bearer " + nodeToken}}, size: jsonhttp.MaxBody},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := io.MultiReader(strings.NewReader(`{"padding":"` + strings.Repeat("a", tc.size) + `"}`))
+			req, err := http.NewRequest(http.MethodPost, ts.localURL()+tc.path, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			maps.Copy(req.Header, tc.header)
+			req.Header.Set("Content-Type", "application/json")
+
+			resp, err := testHTTP.Do(req)
+
+			if err != nil {
+				t.Fatalf("POST %s error = %v", tc.path, err)
+			}
+			if err := resp.Body.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("POST %s status = %d, want %d", tc.path, resp.StatusCode, http.StatusRequestEntityTooLarge)
+			}
+		})
+	}
+}
+
 // postOversized declares a body over jsonhttp.MaxBody to u without sending
 // it and returns the status of the response.
 func postOversized(t *testing.T, u, authorization string) int {

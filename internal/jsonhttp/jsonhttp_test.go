@@ -84,6 +84,78 @@ func TestRequireJSON(t *testing.T) {
 	}
 }
 
+func TestRead(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name          string
+		body          string
+		contentLength int64
+		want          int
+	}{
+		{name: "JSON", body: `{"a":"b"}`, contentLength: -1, want: http.StatusOK},
+		{name: "invalid JSON", body: `{`, contentLength: -1, want: http.StatusBadRequest},
+		{name: "chunked over the limit", body: `{"a":"` + strings.Repeat("b", 20) + `"}`, contentLength: -1, want: http.StatusRequestEntityTooLarge},
+	}
+	h := LimitBodyTo(16, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var v map[string]string
+		if Read(w, r, &v) {
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r.ContentLength = tc.contentLength
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("Read() status = %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequireJSONDoesNotWaitForBody(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(RequireJSON(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+	t.Cleanup(srv.Close)
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("closing the connection: %v", err)
+		}
+	})
+	if _, err := io.WriteString(conn, "POST / HTTP/1.1\r\nHost: test\r\nContent-Type: text/plain\r\nContent-Length: 1000\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+
+	if err != nil {
+		t.Fatalf("reading the response error = %v", err)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("reading the response body error = %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("RequireJSON() status = %d, want %d", resp.StatusCode, http.StatusUnsupportedMediaType)
+	}
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Fatalf("reading after the response error = %v, want %v", err, io.EOF)
+	}
+}
+
 func TestLimitBody(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

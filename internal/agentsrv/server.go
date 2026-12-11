@@ -445,6 +445,7 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 		Runtime:        s.rt,
 		BaseURL:        s.bestURL,
 		Authenticate:   s.authenticate,
+		A2ARoute:       s.nodeRoute,
 		WebhookRetries: s.timings.WebhookRetries,
 		Advertised:     s.ads.Advertised,
 	})
