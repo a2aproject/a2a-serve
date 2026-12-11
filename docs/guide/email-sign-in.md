@@ -14,7 +14,7 @@ a2a-serve config set --google-client-id env:GOOGLE_CLIENT_ID \
   --google-client-secret env:GOOGLE_CLIENT_SECRET
 ```
 
-When using your own Google app, add `<agent-url>/oauth/callback` to its authorized redirect URIs. Use the URL people call, usually the public one.
+When using your own Google app, add `<agent-url>/oauth/callback` to its authorized redirect URIs. Use the URL people call, usually the public one. People then sign in only through your app, so the limits you set on it, such as the users it admits, apply to everyone.
 
 `*@example.com` admits everyone of the example.com Google Workspace, and anyone who can send verified mail for that domain counts as any of its addresses. Tailnet and relay logins match only full addresses.
 
