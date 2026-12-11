@@ -15,6 +15,7 @@
 package chat
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -298,7 +299,7 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 	if in.Prepare != nil && !c.prepare(ctx, ch, &in, p) {
 		return
 	}
-	releaseFiles, ok := c.takeGuestFiles(ctx, ch, in, p)
+	releaseFiles, ok := c.takeGuestFiles(ctx, ch, &in, p)
 	if !ok {
 		return
 	}
@@ -450,27 +451,38 @@ func (c *ChatTurns) prepare(ctx context.Context, ch messenger.Messenger, in *mes
 }
 
 // takeGuestFiles charges the attachments of a guest's message to the
-// budget of guests' files. It reports false, and tells the sender, if the
-// message is refused.
-func (c *ChatTurns) takeGuestFiles(ctx context.Context, ch messenger.Messenger, in messenger.Inbound, p auth.Principal) (func(), bool) {
-	var size int64
-	for _, f := range in.Files {
-		size += int64(len(f.Data))
-	}
-	if p.Role != auth.RoleGuest || size == 0 {
+// budget of guests' files, file by file. It drops the files that don't fit,
+// and tells the sender. It reports false if nothing of the message is left.
+func (c *ChatTurns) takeGuestFiles(ctx context.Context, ch messenger.Messenger, in *messenger.Inbound, p auth.Principal) (func(), bool) {
+	if p.Role != auth.RoleGuest || len(in.Files) == 0 {
 		return func() {}, true
 	}
-	release, err := c.guestFiles.take(ctx, in.Messenger+"\x00"+in.Identity, size)
-	switch {
-	case errors.Is(err, errGuestFilesTooLarge):
-		over := (&messenger.TooLargeError{Limit: c.guestFiles.perGuest}).Over()
-		c.reply(ctx, ch, in, "⚠ Your attachments add up to "+over+", so I ignored your message.")
-		return nil, false
-	case errors.Is(err, errGuestFilesOwn):
-		c.reply(ctx, ch, in, "⚠ Your earlier attachments still wait for the agent, so I ignored this message. Send it again once the agent answers.")
-		return nil, false
-	case err != nil:
-		c.reply(ctx, ch, in, "⚠ The agent is busy with other guests' attachments, so I ignored your message. Try again in a few minutes.")
+	var releases []func()
+	var kept []messenger.File
+	var dropped []string
+	for _, f := range in.Files {
+		release, err := c.guestFiles.take(ctx, in.Messenger+"\x00"+in.Identity, int64(len(f.Data)))
+		if err != nil {
+			dropped = append(dropped, cmp.Or(f.Name, "file"))
+			continue
+		}
+		releases = append(releases, release)
+		kept = append(kept, f)
+	}
+	in.Files = kept
+	release := func() {
+		for _, r := range releases {
+			r()
+		}
+	}
+	if len(dropped) == 0 {
+		return release, true
+	}
+	over := (&messenger.TooLargeError{Limit: c.guestFiles.perGuest}).Over()
+	notice := "⚠ The agent doesn't see " + strings.Join(dropped, ", ") + ": guests' attachments are " + over + " per guest, or the server holds too many of them right now. Send them again once the agent answers."
+	c.reply(ctx, ch, *in, notice)
+	if in.Text == "" && len(in.Files) == 0 {
+		release()
 		return nil, false
 	}
 	return release, true

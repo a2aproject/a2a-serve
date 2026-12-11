@@ -101,7 +101,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Guest tasks running at once | 2, for the public URL and for each messenger |
 | Attachments of guest tasks | 1 GiB in all. Past that, the oldest finished guest tasks show `[attachment unavailable]`. |
 | Guest request bodies the public URL holds at once | 64 MiB. A request past that waits up to 30 seconds, then fails with 503. |
-| Attachments of guest messages in chats | 32 MiB for one guest's waiting and running messages, and 64 MiB for all guests across messengers. A message past the guest's part is refused. A message past the total waits up to 30 seconds, then is refused. |
+| Attachments of guest messages in chats | 32 MiB for one guest's waiting and running messages, and 64 MiB for all guests across messengers. A guest's first waiting message waits up to 30 seconds for room. The agent gets the message without the files that don't fit, and the guest is told which ones. |
 | Guest messages in one turn | 10. Later messages start the next turn, which counts as a new guest task. |
 
 ## Messengers

@@ -36,11 +36,8 @@ const (
 	GuestFilesWait = 30 * time.Second
 )
 
-var (
-	errGuestFilesBusy     = errors.New("guest files busy")
-	errGuestFilesOwn      = errors.New("guest's own files over the limit")
-	errGuestFilesTooLarge = errors.New("guest's message files over the limit")
-)
+// errGuestFilesFull is the error of files that don't fit the budget.
+var errGuestFilesFull = errors.New("guests' files over the limit")
 
 // GuestFiles limits the bytes of attachments that the messages of guests
 // hold while they wait for and run their turns. Messengers download
@@ -64,28 +61,33 @@ func NewGuestFiles(size, perGuest int64, wait time.Duration) *GuestFiles {
 }
 
 // take charges n bytes to guest, and returns the function that gives them
-// back. It fails at once with errGuestFilesTooLarge if n is over a guest's
-// part, and with errGuestFilesOwn if guest's messages would hold more than
-// their part; and with errGuestFilesBusy if others' don't make room in time.
+// back. It fails at once if guest's messages would hold more than their
+// part. It waits for others' messages to make room, unless guest already
+// holds bytes: those belong to messages that wait behind this one, so they
+// can't make room.
 func (g *GuestFiles) take(ctx context.Context, guest string, n int64) (func(), error) {
 	if n == 0 {
 		return func() {}, nil
 	}
 	if n > g.perGuest {
-		return nil, errGuestFilesTooLarge
+		return nil, errGuestFilesFull
 	}
 	g.mu.Lock()
-	if g.held[guest]+n > g.perGuest {
+	holds := g.held[guest]
+	if holds+n > g.perGuest {
 		g.mu.Unlock()
-		return nil, errGuestFilesOwn
+		return nil, errGuestFilesFull
 	}
 	g.held[guest] += n
 	g.mu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, g.wait)
-	defer cancel()
-	if err := g.sem.Acquire(ctx, n); err != nil {
+	if holds > 0 {
+		if !g.sem.TryAcquire(n) {
+			g.forget(guest, n)
+			return nil, errGuestFilesFull
+		}
+	} else if err := g.acquire(ctx, n); err != nil {
 		g.forget(guest, n)
-		return nil, errGuestFilesBusy
+		return nil, errGuestFilesFull
 	}
 	var once sync.Once
 	return func() {
@@ -94,6 +96,12 @@ func (g *GuestFiles) take(ctx context.Context, guest string, n int64) (func(), e
 			g.forget(guest, n)
 		})
 	}, nil
+}
+
+func (g *GuestFiles) acquire(ctx context.Context, n int64) error {
+	ctx, cancel := context.WithTimeout(ctx, g.wait)
+	defer cancel()
+	return g.sem.Acquire(ctx, n)
 }
 
 func (g *GuestFiles) forget(guest string, n int64) {

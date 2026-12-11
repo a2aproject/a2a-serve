@@ -1344,14 +1344,16 @@ func TestChatTurnsLimitsGuestFiles(t *testing.T) {
 		name string
 		// held are the sizes of the files of messages whose turns run, by
 		// sender.
-		held       map[string]int
-		size       int
-		wantNotice string
+		held      map[string]int
+		text      string
+		size      int
+		wantParts int
 	}{
-		{name: "files of a guest within the budget", size: testGuestFiles / 4},
-		{name: "files of a guest over their part", size: testGuestFiles/2 + 1, wantNotice: "⚠ Your attachments add up to over 512 bytes"},
-		{name: "files of a guest whose earlier files wait", held: map[string]int{"telegram:9": testGuestFiles / 2}, size: 1, wantNotice: "⚠ Your earlier attachments still wait"},
-		{name: "files of a guest while others hold the budget", held: map[string]int{"telegram:7": testGuestFiles / 2, "telegram:8": testGuestFiles / 2}, size: 1, wantNotice: "⚠ The agent is busy with other guests' attachments"},
+		{name: "files of a guest within the budget", text: "look", size: testGuestFiles / 4, wantParts: 2},
+		{name: "files of a guest over their part", text: "look", size: testGuestFiles/2 + 1, wantParts: 1},
+		{name: "files of a guest whose earlier files wait", held: map[string]int{"telegram:9": testGuestFiles / 2}, text: "look", size: 1, wantParts: 1},
+		{name: "files of a guest while others hold the budget", held: map[string]int{"telegram:7": testGuestFiles / 2, "telegram:8": testGuestFiles / 2}, text: "look", size: 1, wantParts: 1},
+		{name: "only files of a guest over their part", size: testGuestFiles/2 + 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1360,21 +1362,26 @@ func TestChatTurnsLimitsGuestFiles(t *testing.T) {
 			fx.sender.hold = make(chan struct{})
 			defer close(fx.sender.hold)
 			for identity, size := range tc.held {
-				conv := "dm-" + identity
-				fx.ch.Deliver(withFiles(fx.ch.Message(identity, conv, "hold"), size))
+				fx.ch.Deliver(withFiles(fx.ch.Message(identity, "dm-"+identity, "hold"), size))
 				fx.sender.nextStream(t)
 			}
 
-			fx.ch.Deliver(withFiles(fx.ch.Message("telegram:9", "dm9", "look"), tc.size))
+			fx.ch.Deliver(withFiles(fx.ch.Message("telegram:9", "dm9", tc.text), tc.size))
 
-			if tc.wantNotice == "" {
-				if got := fx.sender.nextStream(t); len(got.req.Message.Parts) != 2 {
-					t.Fatalf("SendStreamingMessage() parts = %d, want the text and the file", len(got.req.Message.Parts))
+			if tc.wantParts == 2 {
+				if got := len(fx.sender.nextStream(t).req.Message.Parts); got != 2 {
+					t.Fatalf("SendStreamingMessage() parts = %d, want the text and the file", got)
 				}
 				return
 			}
-			fx.ch.WaitFor(t, "dm9", messengertest.HasText(tc.wantNotice))
-			fx.sender.wantIdle(t)
+			fx.ch.WaitFor(t, "dm9", messengertest.HasText("⚠ The agent doesn't see a.bin"))
+			if tc.wantParts == 0 {
+				fx.sender.wantIdle(t)
+				return
+			}
+			if got := len(fx.sender.nextStream(t).req.Message.Parts); got != tc.wantParts {
+				t.Fatalf("SendStreamingMessage() parts = %d, want %d", got, tc.wantParts)
+			}
 		})
 	}
 }
