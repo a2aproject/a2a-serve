@@ -62,6 +62,9 @@ type Tailscale struct {
 	public  *splitListener
 	url     *url.URL
 	cards   *CardCache
+	// client dials through srv. It is shared so that gossip and peer probes
+	// reuse connections.
+	client *http.Client
 }
 
 var _ Provider = (*Tailscale)(nil)
@@ -118,6 +121,10 @@ func (t *Tailscale) start(ctx context.Context) error {
 		logf("tailscale: the name %q is taken on this tailnet, so this machine is %q; remove the old machine and rename this one %s", dnsname.SanitizeHostname(t.Hostname), name, where)
 	}
 	t.srv = srv
+	t.client = &http.Client{Transport: &http.Transport{
+		DialContext:     srv.Dial,
+		IdleConnTimeout: 90 * time.Second,
+	}}
 	t.url = u
 	t.cards = newCardCache()
 	slog.Info("joined tailnet", "host", u.Host, "ip", st.TailscaleIPs)
@@ -424,7 +431,7 @@ func (t *Tailscale) HTTPClient() *http.Client {
 	if !t.started.Load() {
 		return http.DefaultClient
 	}
-	return t.srv.HTTPClient()
+	return t.client
 }
 
 // Close implements [Provider].
@@ -434,6 +441,9 @@ func (t *Tailscale) Close() error {
 	var errs []error
 	if t.private != nil {
 		errs = append(errs, t.private.Close(), t.public.Close())
+	}
+	if t.client != nil {
+		t.client.CloseIdleConnections()
 	}
 	if t.srv != nil {
 		errs = append(errs, t.srv.Close())

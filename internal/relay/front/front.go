@@ -78,7 +78,13 @@ type Front struct {
 	// transport is shared by the proxies of each Open, so a reopened front
 	// reuses its connections.
 	transport *http.Transport
+	// enrollBody bounds the bodies of enrollments, which come before
+	// authentication.
+	enrollBody jsonhttp.Limit
 }
+
+// maxEnrollBody bounds the body of an enrollment.
+const maxEnrollBody = 1 << 20
 
 // maxProxiedPerClient is how many requests to the backend one client may
 // have open, WebSockets of agents included.
@@ -118,11 +124,12 @@ const (
 // agents can't sign in. It answers 503 on proxied routes until
 // [Front.Open].
 func New(info any, routes Routes, ctl, signIn http.Handler) *Front {
-	return newFront(info, routes, ctl, signIn, time.Now)
+	return newFront(info, routes, ctl, signIn, time.Now, jsonhttp.UnauthenticatedReadTimeout)
 }
 
-// newFront is [New] with the clock of its rate limits.
-func newFront(info any, routes Routes, ctl, signIn http.Handler, now func() time.Time) *Front {
+// newFront is [New] with the clock of its rate limits, and the time an
+// enrollment's body may take.
+func newFront(info any, routes Routes, ctl, signIn http.Handler, now func() time.Time, enrollRead time.Duration) *Front {
 	// The control API and the identity provider serve callers before they
 	// authenticate, so they share a pool of their own.
 	unauthenticated := httpserver.NewKeyedLimiter(httpserver.MaxUnauthenticated, httpserver.MaxUnauthenticatedPerClient, client)
@@ -134,6 +141,7 @@ func newFront(info any, routes Routes, ctl, signIn http.Handler, now func() time
 		onboarding:  httpserver.NewKeyedLimiter(httpserver.MaxConcurrent, maxOnboardingPerClient, client),
 		enrollments: httpserver.NewKeyedRateAt(enrollmentRate, enrollmentBurst, maxRateClients, client, now),
 		transport:   upstreamTransport(),
+		enrollBody:  jsonhttp.Limit{Max: maxEnrollBody, Total: enrollRead},
 	}
 	f.ingress = httpserver.NewKeyedRateAt(ingressRate, ingressBurst, maxRateClients, f.clientOfAgent, now)
 	f.ingressClient = httpserver.NewKeyedRateAt(ingressClientRate, ingressClientBurst, maxRateClients, client, now)
@@ -240,7 +248,7 @@ func (f *Front) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case f.routes.Enrollment(p):
-		h = f.enrollments.Handler(h)
+		h = f.enrollments.Handler(f.enrollBody.Handler(h))
 	case under(p, "/ingress"):
 		h = f.ingressClient.Handler(f.ingress.Handler(refuseLongAgent(h)))
 	}

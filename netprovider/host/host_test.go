@@ -305,3 +305,66 @@ cat >/dev/null
 		t.Fatalf("Process.Err() = %q, want the log without escapes", got)
 	}
 }
+
+func TestDoneWaitsForQueuedNotifications(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	script := filepath.Join(t.TempDir(), "provider")
+	body := `#!/bin/sh
+printf '%s\n' '{"jsonrpc":"2.0","method":"notice","params":{"message":"one"}}'
+printf '%s\n' '{"jsonrpc":"2.0","method":"notice","params":{"message":"two"}}'
+`
+	testutil.WriteExecutable(t, script, []byte(body))
+	entered, unblock := make(chan struct{}, 2), make(chan struct{})
+	var got []string
+	p, err := host.Start(host.Config{
+		Path: script, RunDir: runDir(t), Env: host.Environ(os.Environ()), Stderr: io.Discard,
+		OnNotice: func(n netprovider.Notice) {
+			entered <- struct{}{}
+			<-unblock
+			got = append(got, n.Message)
+		},
+	})
+	if err != nil {
+		t.Fatalf("host.Start() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := p.Close(); err != nil {
+			t.Errorf("Process.Close() error = %v", err)
+		}
+	})
+	<-entered
+
+	select {
+	case <-p.Done():
+		t.Fatalf("Process.Done() closed while a notification callback ran")
+	case <-time.After(time.Second):
+	}
+	close(unblock)
+	select {
+	case <-p.Done():
+	case <-time.After(20 * time.Second):
+		t.Fatalf("Process.Done() didn't close after the provider exited")
+	}
+
+	if diff := cmp.Diff([]string{"one", "two"}, got); diff != "" {
+		t.Fatalf("notices before Process.Done() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestListenTwiceKeepsTheSockets(t *testing.T) {
+	t.Parallel()
+	a := join(t, "loopnet://"+runDir(t), "coder", false)
+
+	if _, err := a.p.Listen(t.Context(), true, false); err == nil {
+		t.Fatalf("Process.Listen() again error = nil, want an error")
+	}
+
+	for _, name := range []string{"connect.sock", "private.sock"} {
+		if _, err := os.Stat(filepath.Join(a.runDir, name)); err != nil {
+			t.Fatalf("os.Stat(%s) after a second Process.Listen() error = %v", name, err)
+		}
+	}
+}

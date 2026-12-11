@@ -17,9 +17,16 @@ package front
 import (
 	"net/http"
 	"time"
+
+	"github.com/a2aproject/a2a-serve/internal/jsonhttp"
 )
 
 // NewAt is [New] with the clock of its rate limits.
 func NewAt(info any, routes Routes, ctl, signIn http.Handler, now func() time.Time) *Front {
-	return newFront(info, routes, ctl, signIn, now)
+	return newFront(info, routes, ctl, signIn, now, jsonhttp.UnauthenticatedReadTimeout)
+}
+
+// NewWithEnrollRead is [New] with the time an enrollment's body may take.
+func NewWithEnrollRead(info any, routes Routes, ctl, signIn http.Handler, enrollRead time.Duration) *Front {
+	return newFront(info, routes, ctl, signIn, time.Now, enrollRead)
 }

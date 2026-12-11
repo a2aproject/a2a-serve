@@ -15,6 +15,7 @@
 package slimbackend
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -94,22 +95,28 @@ func openStore(path string, now func() time.Time) (*store, error) {
 	return s, nil
 }
 
-// update applies fn to a copy of the state and saves it, unless fn fails.
+// update applies fn to a copy of the state without expired invites, and
+// saves it, unless fn fails or the state stays the same.
 func (s *store) update(fn func(st *state) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := state{Invites: slices.Clone(s.st.Invites), Members: slices.Clone(s.st.Members)}
+	now := s.now()
+	st := state{
+		Invites: slices.DeleteFunc(slices.Clone(s.st.Invites), func(i invite) bool { return !now.Before(i.Expires) }),
+		Members: slices.Clone(s.st.Members),
+	}
 	if err := fn(&st); err != nil {
 		return err
 	}
-	now := s.now()
-	st.Invites = slices.DeleteFunc(st.Invites, func(i invite) bool { return !now.Before(i.Expires) })
 	if n := countFunc(st.Members, member.removed); n > maxRemovedMembers {
 		st.Members = dropOldestRemoved(st.Members, n-maxRemovedMembers)
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
+	}
+	if old, err := json.MarshalIndent(s.st, "", "  "); err == nil && bytes.Equal(old, data) {
+		return nil
 	}
 	if err := fsutil.WriteAtomic(s.path, data, 0o600); err != nil {
 		return err

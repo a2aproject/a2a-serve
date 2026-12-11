@@ -30,10 +30,24 @@ import (
 // forwarder serves A2A requests by sending them on, with the params that
 // params returns for the request, with a transport that open returns for
 // each request. release is called once the request is done, after the last
-// event of a stream.
+// event of a stream. Requests end once base, if set, is done.
 type forwarder struct {
+	base   context.Context
 	open   func(ctx context.Context) (t a2aclient.Transport, release func(), err error)
 	params func(ctx context.Context) a2aclient.ServiceParams
+}
+
+// bind returns ctx, which also ends once f.base is done.
+func (f *forwarder) bind(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	if f.base == nil {
+		return ctx, func() { cancel(nil) }
+	}
+	stop := context.AfterFunc(f.base, func() { cancel(context.Cause(f.base)) })
+	return ctx, func() {
+		stop()
+		cancel(nil)
+	}
 }
 
 // callHeaders are the headers of a2a-serve agents calling each other that
@@ -74,6 +88,8 @@ func inboundParams(ctx context.Context) a2aclient.ServiceParams {
 var _ a2asrv.RequestHandler = (*forwarder)(nil)
 
 func unary[Req, Resp any](ctx context.Context, f *forwarder, req Req, call func(a2aclient.Transport, context.Context, a2aclient.ServiceParams, Req) (Resp, error)) (Resp, error) {
+	ctx, cancel := f.bind(ctx)
+	defer cancel()
 	t, release, err := f.open(ctx)
 	if err != nil {
 		var zero Resp
@@ -85,14 +101,52 @@ func unary[Req, Resp any](ctx context.Context, f *forwarder, req Req, call func(
 
 func stream[Req any](ctx context.Context, f *forwarder, req Req, call func(a2aclient.Transport, context.Context, a2aclient.ServiceParams, Req) iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
+		ctx, cancel := f.bind(ctx)
+		defer cancel()
 		t, release, err := f.open(ctx)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
-		defer release()
-		for ev, err := range call(t, ctx, f.params(ctx), req) {
+		for ev, err := range untilDone(ctx, call(t, ctx, f.params(ctx), req), release) {
 			if !yield(ev, err) || err != nil {
+				return
+			}
+		}
+	}
+}
+
+// untilDone returns the events of seq until ctx is done. seq runs in a
+// goroutine of its own, because SLIM streams block on reads that ignore ctx;
+// done is called once seq returns.
+func untilDone(ctx context.Context, seq iter.Seq2[a2a.Event, error], done func()) iter.Seq2[a2a.Event, error] {
+	type item struct {
+		ev  a2a.Event
+		err error
+	}
+	return func(yield func(a2a.Event, error) bool) {
+		items := make(chan item)
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			defer close(items)
+			defer done()
+			for ev, err := range seq {
+				select {
+				case items <- item{ev, err}:
+				case <-stop:
+					return
+				}
+			}
+		}()
+		for {
+			select {
+			case it, ok := <-items:
+				if !ok || !yield(it.ev, it.err) {
+					return
+				}
+			case <-ctx.Done():
+				yield(nil, context.Cause(ctx))
 				return
 			}
 		}

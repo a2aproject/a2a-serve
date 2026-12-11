@@ -253,7 +253,7 @@ func (e *external) watchAnswers(proc *host.Process) {
 		}
 		if errors.Is(err, context.DeadlineExceeded) {
 			if misses++; misses >= pingMisses {
-				e.setStalled(true)
+				e.setStalledUntilExit(proc)
 			}
 		} else {
 			misses = 0
@@ -280,6 +280,18 @@ func (e *external) setHealth(h netprovider.Health) {
 
 func (e *external) setStalled(stalled bool) {
 	e.updateHealth(func() { e.stalled = stalled })
+}
+
+// setStalledUntilExit reports proc stalled unless it exited, so that the
+// health shows why it exited.
+func (e *external) setStalledUntilExit(proc *host.Process) {
+	e.updateHealth(func() {
+		select {
+		case <-proc.Done():
+		default:
+			e.stalled = true
+		}
+	})
 }
 
 func (e *external) isStalled() bool {

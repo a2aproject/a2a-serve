@@ -713,3 +713,50 @@ func TestFrontReusesUpstreamConnectionsAfterABurst(t *testing.T) {
 		t.Fatalf("connections to Agent Mesh after two bursts of %d = %d, want %d", burst, got, burst)
 	}
 }
+
+func TestFrontEndsEnrollmentsWhoseBodyStalls(t *testing.T) {
+	t.Parallel()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			http.Error(w, "short body", http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(backend.Close)
+	u, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := front.NewWithEnrollRead(info, meshbackend.Routes{}, echo(t, "control"), echo(t, "signin"), 200*time.Millisecond)
+	f.Open(u)
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("closing the connection: %v", err)
+		}
+	})
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(c, "POST /enroll HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("POST /enroll with a stalled body: reading the answer: %v", err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("POST /enroll with a stalled body got status %d, want an error", resp.StatusCode)
+	}
+}

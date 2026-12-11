@@ -651,3 +651,45 @@ func TestSignInDropsBodiesSentTooSlowly(t *testing.T) {
 		t.Fatalf("reading the connection of a stalled body error = %v, want the server to close it", err)
 	}
 }
+
+func TestStalledApprovalLeavesOtherSignInsWorking(t *testing.T) {
+	t.Parallel()
+	r := newRelay(t, anna, relayOptions{readTimeout: time.Minute})
+	u, err := url.Parse(r.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("tcp", u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Errorf("closing the connection: %v", err)
+		}
+	})
+	req := fmt.Sprintf("POST %s/approve HTTP/1.1\r\nHost: %s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\ntoken=", signin.Path, u.Host)
+	if _, err := io.WriteString(conn, req); err != nil {
+		t.Fatal(err)
+	}
+	// Gives the server time to start reading the stalled body.
+	time.Sleep(200 * time.Millisecond)
+
+	started := make(chan error, 1)
+	go func() {
+		resp, err := r.hc.PostForm(signin.URL(r.url)+"/device/authorize", url.Values{"client_id": {signin.ClientID}, "scope": {"openid email"}})
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		started <- err
+	}()
+
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("starting a sign-in during a stalled approval error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("starting a sign-in waited for a stalled approval")
+	}
+}

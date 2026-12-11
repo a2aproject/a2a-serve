@@ -152,6 +152,26 @@ func restoreMeshCredential(stateDir string) (bool, error) {
 	return true, removeFile(path)
 }
 
+// keepCredential ends the invite switch sw after a join that failed for
+// another reason than the invite, such as the network. A join that enrolled
+// spent the invite, so the agent keeps the new credential and records the
+// invite; otherwise it puts back the credential of the last invite.
+func (j *join) keepCredential(sw *inviteSwitch) error {
+	if !hasMeshIdentity(j.req.StateDir) {
+		if _, err := restoreMeshCredential(j.req.StateDir); err != nil {
+			return fmt.Errorf("restoring the relay credential of the last invite: %w", err)
+		}
+		return nil
+	}
+	if err := sw.record(); err != nil {
+		slog.Warn("recording the relay invite", "error", err)
+	}
+	if err := removeFile(filepath.Join(j.req.StateDir, setAsideCredentialFile)); err != nil {
+		slog.Warn("removing the relay credential of the last invite", "error", err)
+	}
+	return nil
+}
+
 // settleInvite ends the invite switch sw after the join srv tried. A join
 // records the invite and drops the credential set aside for it. When the
 // relay refuses the invite, the agent joins again with that credential,
@@ -170,9 +190,12 @@ func (j *join) settleInvite(ctx context.Context, sw *inviteSwitch, srv meshServe
 		}
 		return srv, st, nil
 	}
-	var invite *inviteError
-	if sw == nil || !errors.As(err, &invite) {
+	if sw == nil {
 		return srv, st, err
+	}
+	var invite *inviteError
+	if !errors.As(err, &invite) {
+		return srv, st, errors.Join(err, j.keepCredential(sw))
 	}
 	restored, rerr := restoreMeshCredential(j.req.StateDir)
 	if rerr != nil {
