@@ -135,8 +135,10 @@ type Env struct {
 	// ServiceUnit returns the path of the agent's installed service unit,
 	// or "" if none is installed. Optional.
 	ServiceUnit func(agentdir.Dir) (string, error)
-	// ValidateMessenger checks the credentials of a messenger. Optional.
-	ValidateMessenger func(ctx context.Context, cfg *agentdir.Config, secrets agentdir.Secrets, kind string) error
+	// ValidateMessenger checks the credentials of a messenger, and stores
+	// with saveSecret a secret that the check replaced, such as a rotated
+	// OAuth refresh token. Optional.
+	ValidateMessenger func(ctx context.Context, cfg *agentdir.Config, secrets agentdir.Secrets, kind string, saveSecret func(name, value string) error) error
 	// RelayStatus returns the status of the running relay, or
 	// [control.ErrNotRunning]. Optional.
 	RelayStatus func(context.Context, relaydir.Dir) (*control.Status, error)

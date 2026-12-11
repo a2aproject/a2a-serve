@@ -74,7 +74,7 @@ func TestAll(t *testing.T) {
 
 func TestValidateInvalidConfig(t *testing.T) {
 	t.Parallel()
-	err := Validate(context.Background(), &agentdir.Config{}, agentdir.Secrets{}, agentdir.MessengerTelegram)
+	err := Validate(context.Background(), &agentdir.Config{}, agentdir.Secrets{}, agentdir.MessengerTelegram, nil)
 	var invalid *agenterr.InvalidError
 	if !errors.As(err, &invalid) {
 		t.Fatalf("Validate() error = %v, want an InvalidError", err)

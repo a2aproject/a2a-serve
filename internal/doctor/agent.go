@@ -658,6 +658,9 @@ func messengerChecks(ctx context.Context, env Env, d agentdir.Dir, cfg *agentdir
 	if err != nil {
 		return nil
 	}
+	saveSecret := func(name, value string) error {
+		return d.LockConfig(func() error { return d.SaveSecrets(agentdir.Secrets{name: value}) })
+	}
 	var results []Result
 	for _, kind := range []string{agentdir.MessengerTelegram, agentdir.MessengerDiscord, agentdir.MessengerEmail} {
 		if !cfg.HasMessenger(kind) {
@@ -681,7 +684,7 @@ func messengerChecks(ctx context.Context, env Env, d agentdir.Dir, cfg *agentdir
 				continue
 			}
 		}
-		if err := env.ValidateMessenger(ctx, cfg, secrets, kind); err != nil {
+		if err := env.ValidateMessenger(ctx, cfg, secrets, kind, saveSecret); err != nil {
 			r.Status, r.Message, r.Fix = StatusFail, kind+": "+err.Error(), fix
 		} else {
 			r.Status, r.Message = StatusOK, what+" valid"

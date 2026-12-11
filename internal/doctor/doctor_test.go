@@ -58,6 +58,8 @@ type fakeMachine struct {
 	busy      map[int]bool
 	unit      string
 	messenger error
+	// rotated are the secrets the messenger replaced while it was checked.
+	rotated agentdir.Secrets
 	// launcher is why a2a-serve can't be the launcher of containers, and
 	// tun why the host's TUN device can't be used.
 	launcher, tun error
@@ -164,7 +166,12 @@ func (m *fakeMachine) Env() Env {
 		},
 		PortFree:    func(port int) bool { return !m.busy[port] },
 		ServiceUnit: func(agentdir.Dir) (string, error) { return m.unit, nil },
-		ValidateMessenger: func(context.Context, *agentdir.Config, agentdir.Secrets, string) error {
+		ValidateMessenger: func(_ context.Context, _ *agentdir.Config, _ agentdir.Secrets, _ string, save func(name, value string) error) error {
+			for name, value := range m.rotated {
+				if err := save(name, value); err != nil {
+					return err
+				}
+			}
 			return m.messenger
 		},
 	}
@@ -1181,6 +1188,28 @@ func TestEmailMessengerFix(t *testing.T) {
 				t.Fatalf("messengerChecks() = %+v, want one result with the fix %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestMessengerChecksSaveRotatedSecrets(t *testing.T) {
+	t.Parallel()
+	m := newFakeMachine(t)
+	m.rotated = agentdir.Secrets{"EMAIL_OAUTH_REFRESH_TOKEN": "refresh-2"}
+	email := agentdir.EmailConfig{Address: "a@x", IMAP: "imap:993", SMTP: "smtp:465", TrustedAuthServ: "x", OAuthTokenURL: "https://login.example.com/token", OAuthClientID: "app", OAuthRefreshToken: "secret:EMAIL_OAUTH_REFRESH_TOKEN"}
+	cfg := &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: agentdir.SandboxLocal, Messengers: agentdir.MessengersConfig{Email: &email}}
+	d := newAgent(t, cfg)
+	if err := d.SaveSecrets(agentdir.Secrets{"EMAIL_OAUTH_REFRESH_TOKEN": "refresh-1", "OTHER": "kept"}); err != nil {
+		t.Fatalf("SaveSecrets() error = %v", err)
+	}
+
+	messengerChecks(t.Context(), m.Env(), d, cfg)
+
+	got, err := d.LoadSecrets()
+	if err != nil {
+		t.Fatalf("LoadSecrets() error = %v", err)
+	}
+	if diff := cmp.Diff(agentdir.Secrets{"EMAIL_OAUTH_REFRESH_TOKEN": "refresh-2", "OTHER": "kept"}, got); diff != "" {
+		t.Fatalf("messengerChecks() saved secrets wrong result (-want +got) diff = %s", diff)
 	}
 }
 

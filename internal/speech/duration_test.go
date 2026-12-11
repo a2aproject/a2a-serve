@@ -103,6 +103,18 @@ func oggOpusStream(serial uint32, d time.Duration) [][]byte {
 	return pages
 }
 
+// wavWithBlockAlign returns wav(d) whose fmt chunk claims align.
+func wavWithBlockAlign(d time.Duration, align uint16) []byte {
+	data := wav(d)
+	binary.LittleEndian.PutUint16(data[32:], align)
+	return data
+}
+
+// mp3WithTag returns mp3(n) behind an ID3v2 tag whose header holds size.
+func mp3WithTag(n int, size [4]byte, body int) []byte {
+	return concat([]byte("ID3\x04\x00\x00"), size[:], make([]byte, body), mp3(n)[12:])
+}
+
 func concat(parts ...[]byte) []byte {
 	var out []byte
 	for _, p := range parts {
@@ -149,6 +161,10 @@ func TestDurationOfCraftedAudio(t *testing.T) {
 		{name: "wav with a second data chunk", data: append(wav(time.Second), wavChunk("data", make([]byte, 6*60*8000))...), want: 6*time.Minute + time.Second, wantOK: true},
 		{name: "wav with a data chunk after a list chunk", data: concat(wav(time.Second), wavChunk("LIST", []byte("INFOabc")), wavChunk("data", make([]byte, 8000))), want: 2 * time.Second, wantOK: true},
 		{name: "wav with a second fmt chunk", data: concat(wav(time.Second), wavChunk("fmt ", wav(0)[20:36]), wavChunk("data", make([]byte, 8000)))},
+		{name: "wav whose block align exceeds its samples", data: wavWithBlockAlign(6*time.Minute, 64)},
+		{name: "mp3 with an id3v2 tag", data: mp3WithTag(10, [4]byte{0, 0, 1, 0}, 128), want: 10 * mp3Frame, wantOK: true},
+		{name: "mp3 with an id3v2 size that isn't synchsafe", data: mp3WithTag(1000, [4]byte{0, 0, 0x81, 0}, 128)},
+		{name: "mp3 with an id3v2 tag over the size limit", data: mp3WithTag(10, [4]byte{0, 0x40, 0, 1}, 1<<20+1)},
 		{name: "mp3 with an ape tag", data: append(mp3(10), apeTag(apeItems, true)...), want: 10 * mp3Frame, wantOK: true},
 		{name: "mp3 with an ape tag without a header", data: append(mp3(10), apeTag(nil, false)...), want: 10 * mp3Frame, wantOK: true},
 		{name: "mp3 with an ape tag and an id3v1 tag", data: concat(mp3(10), apeTag(apeItems, true), []byte("TAG"), make([]byte, 125)), want: 10 * mp3Frame, wantOK: true},

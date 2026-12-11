@@ -117,6 +117,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Size of a recording | 25 MiB, 14 MiB with `gemini`, and the attachment size of the messenger |
 | Length of a recording | 5 minutes |
 | Formats of a recording | Ogg Opus, MP3 and WAV. Owners can send other formats, which aren't measured. |
+| ID3 tag of an MP3 recording | 1 MiB. Only owners can send an MP3 with a larger tag. |
 | Recordings in one message | 10 |
 | Call of the speech service | 60 seconds |
 | Speech calls of one person | 60 an hour, transcriptions and voice replies together. Guests share 60 an hour, for the public URL and for each messenger. Owners have no limit. |

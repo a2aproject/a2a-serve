@@ -184,11 +184,13 @@ func (c *geminiClient) Speak(ctx context.Context, text string, accepted []string
 	if len(p.samples) == 0 {
 		return Audio{}, &Error{Reason: "the speech service sent no audio"}
 	}
-	data := p.wav()
+	var data []byte
 	if mediaType == MediaOgg {
 		if data, err = oggOpus(ctx, p); err != nil {
 			return Audio{}, &Error{Reason: "couldn't encode the spoken reply", err: err}
 		}
+	} else {
+		data = p.wav()
 	}
 	if len(data) > maxSpeech {
 		return Audio{}, &Error{Reason: fmt.Sprintf("the speech service sent over %d MiB", maxSpeech>>20)}

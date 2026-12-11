@@ -323,7 +323,8 @@ func TestCursorOnlyAdvancesOnInboundMessages(t *testing.T) {
 		want string
 	}{
 		{name: "message sent by the bot keeps the cursor", init: map[string]string{lastKey("c1"): "1000"}, do: func(c *Messenger) { c.trackSent("c1", "1500") }, want: "1000"},
-		{name: "message sent to a new conversation starts the cursor", do: func(c *Messenger) { c.trackSent("c1", "1500") }, want: "1500"},
+		{name: "message sent to a new tracked conversation starts the cursor", do: func(c *Messenger) { c.remember("c1"); c.trackSent("c1", "1500") }, want: "1500"},
+		{name: "message sent to an untracked conversation starts no cursor", do: func(c *Messenger) { c.trackSent("c1", "1500") }},
 		{name: "inbound message moves the cursor", init: map[string]string{lastKey("c1"): "1000"}, do: func(c *Messenger) { c.trackInbound("c1", "1100") }, want: "1100"},
 		{name: "older inbound message keeps the cursor", init: map[string]string{lastKey("c1"): "1000"}, do: func(c *Messenger) { c.trackInbound("c1", "999") }, want: "1000"},
 		{name: "longer ID is newer", init: map[string]string{lastKey("c1"): "999"}, do: func(c *Messenger) { c.trackInbound("c1", "1000") }, want: "1000"},
@@ -461,6 +462,101 @@ func TestRememberDropsRowsOfEvictedConversations(t *testing.T) {
 	if len(convs) != maxConvs || slices.Contains(convs, "c1") {
 		t.Errorf("conversations = %d without c1: %v, want %d without c1", len(convs), !slices.Contains(convs, "c1"), maxConvs)
 	}
+}
+
+func TestStrangersDontEvictConversations(t *testing.T) {
+	t.Parallel()
+	kv := messengertest.NewKV(map[string]string{threadKey("t1"): "1", lastKey("t1"): "1000"})
+	c := New("token", kv, nil)
+	c.me = &discordgo.User{ID: botID}
+	in := make(chan messenger.Inbound, 1)
+	c.in, c.ctx, c.convs = in, t.Context(), []string{"t1"}
+
+	for i := range maxConvs + 1 {
+		m := message(2000+i, false)
+		m.ChannelID = "dm" + strconv.Itoa(i)
+		c.handleMessage(nil, m, true)
+		<-in
+		c.trackSent(m.ChannelID, strconv.Itoa(3000+i))
+	}
+
+	got := kv.All()
+	if diff := cmp.Diff(map[string]string{threadKey("t1"): "1", lastKey("t1"): "1000"}, got); diff != "" {
+		t.Fatalf("messages of strangers changed the stored conversations (-want +got) diff = %s", diff)
+	}
+}
+
+func TestPrepareAndLinkedTrackConversations(t *testing.T) {
+	t.Parallel()
+	kv := messengertest.NewKV(nil)
+	c := New("token", kv, nil)
+	c.me = &discordgo.User{ID: botID}
+	in := make(chan messenger.Inbound, 1)
+	c.in, c.ctx = in, t.Context()
+	m := message(1001, false)
+	c.handleMessage(nil, m, true)
+	prepared := <-in
+
+	if err := prepared.Prepare(t.Context(), &prepared); err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	joined := message(1002, false)
+	joined.ChannelID = "c2"
+	if err := c.Linked(t.Context(), messenger.Inbound{Conv: "c2", MessageID: joined.ID}); err != nil {
+		t.Fatalf("Linked() error = %v", err)
+	}
+	if err := c.Linked(t.Context(), messenger.Inbound{Conv: "c3", MessageID: interactionPrefix + "5"}); err != nil {
+		t.Fatalf("Linked() error = %v", err)
+	}
+
+	want := map[string]string{convsKey: "c1,c2,c3", lastKey("c1"): "1001", lastKey("c2"): "1002"}
+	if diff := cmp.Diff(want, kv.All()); diff != "" {
+		t.Fatalf("Prepare() and Linked() stored conversations wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestReadyBoundsConcurrentCatchUps(t *testing.T) {
+	t.Parallel()
+	const convs = 3 * maxCatchUps
+	api := &blockingAPI{fakeAPI: fakeAPI{channel: &discordgo.Channel{Type: discordgo.ChannelTypeDM}}, release: make(chan struct{})}
+	init := map[string]string{}
+	var names []string
+	for i := range convs {
+		conv := "c" + strconv.Itoa(i)
+		init[lastKey(conv)] = "1000"
+		names = append(names, conv)
+	}
+	c := New("token", messengertest.NewKV(init), nil)
+	c.me = &discordgo.User{ID: botID}
+	c.in, c.ctx, c.convs = make(chan messenger.Inbound), t.Context(), names
+
+	c.ready(api, discordgo.NewState(), botID)
+	deadline := time.Now().Add(5 * time.Second)
+	for api.running.Load() < maxCatchUps && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	got := api.running.Load()
+	close(api.release)
+
+	if got != maxCatchUps {
+		t.Fatalf("ready() read %d conversations at once, want %d", got, maxCatchUps)
+	}
+}
+
+// blockingAPI holds requests for messages until release is closed, and
+// counts the requests it holds.
+type blockingAPI struct {
+	fakeAPI
+	release chan struct{}
+	running atomic.Int32
+}
+
+func (f *blockingAPI) ChannelMessages(channelID string, limit int, beforeID, afterID, around string, opts ...discordgo.RequestOption) ([]*discordgo.Message, error) {
+	f.running.Add(1)
+	defer f.running.Add(-1)
+	<-f.release
+	return f.fakeAPI.ChannelMessages(channelID, limit, beforeID, afterID, around, opts...)
 }
 
 func TestConnectionEventsReportState(t *testing.T) {

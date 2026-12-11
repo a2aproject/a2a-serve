@@ -20,7 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -332,6 +334,47 @@ func TestValidateInvalidToken(t *testing.T) {
 				t.Fatalf("Validate() error = %v, want invalid Telegram bot token", err)
 			}
 		})
+	}
+}
+
+func TestDescribeDoesNotWaitForAnotherConnect(t *testing.T) {
+	t.Parallel()
+	api := telegramtest.NewServer(t, telegramtest.Options{})
+	release := make(chan struct{})
+	blocked := make(chan struct{})
+	var once sync.Once
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		first := false
+		if strings.HasSuffix(r.URL.Path, "/getMe") {
+			once.Do(func() { first = true })
+		}
+		if first {
+			close(blocked)
+			<-release
+		}
+		api.ServeHTTP(w, r)
+	}))
+	t.Cleanup(front.Close)
+	t.Cleanup(func() { close(release) })
+	c := New("123:abc", nil)
+	c.ServerURL = front.URL
+	go func() {
+		if err := c.Validate(t.Context()); err != nil {
+			t.Logf("Validate() error = %v", err)
+		}
+	}()
+	<-blocked
+
+	done := make(chan string, 1)
+	go func() { done <- c.Describe() }()
+
+	select {
+	case got := <-done:
+		if !strings.HasPrefix(got, "@") {
+			t.Fatalf("Describe() = %q, want the bot's username", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Describe() still waits 5s after another connect started")
 	}
 }
 

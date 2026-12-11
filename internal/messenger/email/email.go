@@ -288,6 +288,11 @@ func (c *Messenger) session(ctx context.Context, in chan<- messenger.Inbound, re
 		case <-ctx.Done():
 		case <-wake:
 		case <-time.After(idleLimit):
+		case <-client.Closed():
+			if ctx.Err() != nil {
+				return nil
+			}
+			return errors.New("IMAP IDLE: the connection closed")
 		}
 		if err := idle.Close(); err != nil {
 			return err
@@ -691,20 +696,24 @@ func body(raw []byte, reply, cut bool) (string, []messenger.File, []error, error
 		var readErr error
 		switch ph := p.Header.(type) {
 		case *mail.InlineHeader:
-			var data []byte
-			data, readErr = io.ReadAll(io.LimitReader(p.Body, maxPart))
-			if readErr != nil && !cut {
-				return "", nil, nil, readErr
-			}
 			ct, _, err := ph.ContentType()
 			if err != nil {
 				slog.Debug("email: inline part without a valid content type", "error", err)
 				continue
 			}
-			switch {
-			case ct == "text/plain" && plain == "":
+			// Only the first text part of each type is read, so inline
+			// images and later parts aren't buffered.
+			if (ct != "text/plain" || plain != "") && (ct != "text/html" || html != "") {
+				continue
+			}
+			var data []byte
+			data, readErr = io.ReadAll(io.LimitReader(p.Body, maxPart))
+			if readErr != nil && !cut {
+				return "", nil, nil, readErr
+			}
+			if ct == "text/plain" {
 				plain = string(data)
-			case ct == "text/html" && html == "":
+			} else {
 				html = string(data)
 			}
 		case *mail.AttachmentHeader:
@@ -941,6 +950,11 @@ func (c *Messenger) Validate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err := smtpClient.Close(); err != nil {
+			slog.Debug("email: closing SMTP", "error", err)
+		}
+	}()
 	return smtpClient.Quit()
 }
 

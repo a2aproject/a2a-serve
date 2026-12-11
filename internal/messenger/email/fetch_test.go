@@ -400,6 +400,44 @@ func TestSessionEndsWithContext(t *testing.T) {
 	}
 }
 
+func TestSessionEndsWhenIdleConnectionDrops(t *testing.T) {
+	t.Parallel()
+	srv := startIMAP(t, "coder@example.com", "pw", "")
+	conns := make(chan net.Conn, 1)
+	dial := func(ctx context.Context, addr string, opts *imapclient.Options) (*imapclient.Client, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		conns <- conn
+		return imapclient.New(conn, opts), nil
+	}
+	c := newMessenger(Config{Address: "coder@example.com", IMAP: srv.addr, Password: "pw", TrustedAuthServ: "mx.example.com"}, messengertest.NewKV(nil), dial)
+	errc := make(chan error, 1)
+	go func() { errc <- c.session(t.Context(), make(chan messenger.Inbound), func(error) {}) }()
+	conn := <-conns
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.sentCount("+ idling") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("session() didn't start IDLE within 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if err := conn.Close(); err != nil {
+		t.Fatalf("closing the connection: %v", err)
+	}
+
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatalf("session() error = nil, want the error of the dropped connection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("session() still idles 5s after its connection dropped")
+	}
+}
+
 func TestRunReportsFailedSessions(t *testing.T) {
 	t.Parallel()
 	ln := hangUpListener(t)

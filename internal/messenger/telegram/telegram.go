@@ -88,10 +88,13 @@ func (c *Messenger) Caps() messenger.Caps {
 
 // connect creates the bot client once it succeeds; failures are retried on
 // the next call, so that a brief outage doesn't break the messenger for good.
+// It checks the token outside the lock, so that a slow check doesn't hold
+// up callers with a shorter deadline; concurrent calls may each check it.
 func (c *Messenger) connect(ctx context.Context) error {
 	c.connMu.Lock()
-	defer c.connMu.Unlock()
-	if c.bot != nil {
+	connected := c.bot != nil
+	c.connMu.Unlock()
+	if connected {
 		return nil
 	}
 	opts := []bot.Option{
@@ -122,7 +125,11 @@ func (c *Messenger) connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("telegram getMe: %w", err)
 	}
-	c.bot, c.me = b, me
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.bot == nil {
+		c.bot, c.me = b, me
+	}
 	return nil
 }
 
