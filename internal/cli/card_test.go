@@ -24,6 +24,8 @@ import (
 
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/clierr"
+	"github.com/a2aproject/a2a-serve/internal/controlapi"
+	"github.com/a2aproject/a2a-serve/internal/network"
 )
 
 func TestCardStopped(t *testing.T) {
@@ -67,6 +69,36 @@ func TestCardStopped(t *testing.T) {
 			want := []a2a.AgentSkill{{ID: "release-notes", Name: "Release notes", Description: "Writes release notes from merged pull requests.", Tags: []string{"git", "docs"}}}
 			if diff := cmp.Diff(want, card.Skills); diff != "" {
 				t.Fatalf("a2a-serve card skills wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestCardListener(t *testing.T) {
+	t.Parallel()
+	funnel := &controlapi.Status{Local: "http://127.0.0.1:4000", Private: "https://coder.tail.ts.net", Public: "https://coder.tail.ts.net"}
+	tests := []struct {
+		name   string
+		status *controlapi.Status
+		scope  string
+		want   string
+	}{
+		{name: "private behind Funnel", status: funnel, scope: scopePrivate, want: network.ListenerPrivate},
+		{name: "public behind Funnel", status: funnel, scope: scopePublic, want: network.ListenerPublic},
+		{name: "furthest behind Funnel", status: funnel, want: network.ListenerPublic},
+		{name: "local", status: funnel, scope: scopeLocal, want: network.ListenerLocal},
+		{name: "furthest without a public URL", status: &controlapi.Status{Local: "http://127.0.0.1:4000", Private: "https://coder.tail.ts.net"}, want: network.ListenerPrivate},
+		{name: "furthest with only a local URL", status: &controlapi.Status{Local: "http://127.0.0.1:4000"}, want: network.ListenerLocal},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := cardListener(tc.status, tc.scope)
+			if err != nil {
+				t.Fatalf("cardListener(%q) error = %v, want nil", tc.scope, err)
+			}
+			if got != tc.want {
+				t.Fatalf("cardListener(%q) = %q, want %q", tc.scope, got, tc.want)
 			}
 		})
 	}

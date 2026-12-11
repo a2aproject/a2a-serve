@@ -95,16 +95,25 @@ func agentCard(ctx context.Context, d agentdir.Dir, client *controlapi.Client, s
 	if err != nil {
 		return nil, err
 	}
-	u, err := statusURL(st, scope)
+	kind, err := cardListener(st, scope)
 	if err != nil {
 		return nil, clierr.Usage(err.Error())
 	}
-	kind := network.ListenerLocal
-	switch u {
-	case st.Public:
-		kind = network.ListenerPublic
-	case st.Private:
-		kind = network.ListenerPrivate
-	}
 	return client.Card(ctx, kind)
+}
+
+// cardListener returns the listener that serves the URL in scope. The
+// private and public URLs can be the same, as with Tailscale Funnel, so
+// the listener follows the scope.
+func cardListener(st *controlapi.Status, scope string) (string, error) {
+	if _, err := statusURL(st, scope); err != nil {
+		return "", err
+	}
+	switch {
+	case scope == scopePublic, scope == "" && st.Public != "":
+		return network.ListenerPublic, nil
+	case scope == scopePrivate, scope == "" && st.Private != "":
+		return network.ListenerPrivate, nil
+	}
+	return network.ListenerLocal, nil
 }

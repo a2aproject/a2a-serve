@@ -26,6 +26,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/a2aproject/a2a-serve/internal/agenterr"
 )
 
 // gitRepo is a repository for fetch tests, served through file://.
@@ -191,9 +193,10 @@ func TestFetchErrors(t *testing.T) {
 	}))
 	t.Cleanup(private.Close)
 	tests := []struct {
-		name    string
-		src     Source
-		wantErr string
+		name        string
+		src         Source
+		wantErr     string
+		wantRequest bool
 	}{
 		{name: "missing path", src: Source{Repo: repo.url(), Path: "nope"}, wantErr: "at HEAD has no directory nope"},
 		{name: "path is a file", src: Source{Repo: repo.url(), Ref: "main", Path: "README.md"}, wantErr: "at main has no directory README.md"},
@@ -201,8 +204,8 @@ func TestFetchErrors(t *testing.T) {
 		{name: "tree rest without a known ref", src: Source{Repo: repo.url(), treeRest: "nope/elk"}, wantErr: `no branch or tag that starts "nope/elk"`},
 		{name: "missing repository", src: Source{Repo: "file://" + filepath.Join(t.TempDir(), "nope")}, wantErr: "fetching"},
 		{name: "repository that needs credentials", src: Source{Repo: private.URL + "/acme/agents.git"}, wantErr: "the repository doesn't exist, or git has no credentials for it"},
-		{name: "missing local directory", src: Source{Dir: filepath.Join(t.TempDir(), "nope")}, wantErr: "no such file or directory"},
-		{name: "local file", src: Source{Dir: filepath.Join(repo.dir, "README.md")}, wantErr: "is not a directory"},
+		{name: "missing local directory", src: Source{Dir: filepath.Join(t.TempDir(), "nope")}, wantErr: "doesn't exist", wantRequest: true},
+		{name: "local file", src: Source{Dir: filepath.Join(repo.dir, "README.md")}, wantErr: "is not a directory", wantRequest: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,6 +213,9 @@ func TestFetchErrors(t *testing.T) {
 			_, err := Fetcher{Git: ExecGit(false)}.Fetch(t.Context(), tc.src, t.TempDir())
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("Fetcher.Fetch() error = %v, want %q", err, tc.wantErr)
+			}
+			if got := agenterr.IsRequest(err); got != tc.wantRequest {
+				t.Fatalf("agenterr.IsRequest(%v) = %v, want %v", err, got, tc.wantRequest)
 			}
 		})
 	}

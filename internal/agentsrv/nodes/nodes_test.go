@@ -668,14 +668,67 @@ func TestHandlePeers(t *testing.T) {
 				Name:        "alpha",
 				URL:         "https://assistant.example.com/n/alpha",
 				Description: "Alpha node",
+				Skills:      []mailboxapi.PeerSkill{nodePeerSkill("alpha")},
 			},
 			{
 				Name:        "instinct",
 				URL:         "https://assistant.example.com/n/instinct",
 				Description: "Sister's Instinct",
+				Skills:      []mailboxapi.PeerSkill{nodePeerSkill("instinct")},
 			},
 		},
 	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("handlePeers() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func nodePeerSkill(name string) mailboxapi.PeerSkill {
+	return mailboxapi.PeerSkill{ID: "node", Name: name, Description: "Works asynchronously: a task stays submitted until the agent wakes up."}
+}
+
+func TestHandlePeersDefaults(t *testing.T) {
+	t.Parallel()
+	st := storetest.Open(t)
+	for _, n := range []store.Node{
+		{ID: "node1", Name: "node1", Webhook: "https://node1.example/hook", Secret: "s1"},
+		{ID: "node2", Name: "node2", Webhook: "https://node2.example/hook", Secret: "s2"},
+	} {
+		if err := st.PutNode(t.Context(), n); err != nil {
+			t.Fatalf("store.PutNode(%s) error = %v", n.ID, err)
+		}
+	}
+	h := New(t.Context(), Config{
+		Store:      st,
+		Viewer:     viewer,
+		Runtime:    agentdir.NewRuntime(agentdir.Dir{}, &agentdir.Config{Name: "coder", Harness: "opencode"}, nil),
+		BaseURL:    func() string { return "https://coder.example.com/" },
+		Advertised: func(id string) bool { return id == "node2" },
+	})
+	t.Cleanup(h.Stop)
+
+	r := httptest.NewRequest(http.MethodGet, "/mailbox/api/peers", nil)
+	w := httptest.NewRecorder()
+	h.handlePeers(w, r, "https://coder.example.com/", store.Node{ID: "node1", Name: "node1"})
+
+	var got mailboxapi.Peers
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("json.Unmarshal(%q) error = %v", w.Body.String(), err)
+	}
+	want := mailboxapi.Peers{Peers: []mailboxapi.Peer{
+		{
+			Name:        "coder",
+			URL:         "https://coder.example.com",
+			Description: "coder is an opencode coding agent reached through `a2a-serve`.",
+			Skills:      []mailboxapi.PeerSkill{{ID: "coding", Name: "Coding agent", Description: "Works in its project workspace with opencode."}},
+		},
+		{
+			Name:        "node2",
+			URL:         "https://coder.example.com/n/node2",
+			Description: "node2 is a webhook node hosted by coder.",
+			Skills:      []mailboxapi.PeerSkill{nodePeerSkill("node2")},
+		},
+	}}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("handlePeers() wrong result (-want +got) diff = %s", diff)
 	}

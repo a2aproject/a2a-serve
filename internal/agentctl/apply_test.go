@@ -53,6 +53,9 @@ type fakeServer struct {
 	noConfig   bool
 	messengers []controlapi.MessengerStatus
 	access     *controlapi.Access
+	// pendingSecrets are the secrets the server reports waiting for a
+	// restart.
+	pendingSecrets []string
 }
 
 func (f *fakeServer) record(r *http.Request) {
@@ -93,7 +96,7 @@ func serveFake(t *testing.T, d agentdir.Dir, f *fakeServer) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
-		jsonhttp.Write(w, http.StatusOK, controlapi.Status{Name: "coder", PID: f.pid, Messengers: f.messengers, Access: f.access})
+		jsonhttp.Write(w, http.StatusOK, controlapi.Status{Name: "coder", PID: f.pid, Messengers: f.messengers, Access: f.access, PendingSecrets: f.pendingSecrets})
 	})
 	mux.HandleFunc("GET /config", func(w http.ResponseWriter, r *http.Request) {
 		f.record(r)
@@ -893,17 +896,32 @@ func TestSetBackToTheRunningSettingWaitsForNothing(t *testing.T) {
 
 func TestPending(t *testing.T) {
 	t.Parallel()
-	d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: "local"}, nil)
-	serveFake(t, d, &fakeServer{running: &agentdir.Config{Name: "coder", Harness: "opencode"}})
-	got, running, err := Pending(t.Context(), d, controlapi.NewClient(d))
-	if err != nil {
-		t.Fatalf("Pending() error = %v", err)
+	tests := []struct {
+		name           string
+		pendingSecrets []string
+		want           []string
+	}{
+		{name: "setting", want: []string{"sandbox"}},
+		{name: "setting and a secret", pendingSecrets: []string{"API_KEY"}, want: []string{"sandbox", "secret"}},
 	}
-	if !running {
-		t.Fatalf("Pending() running = false, want true")
-	}
-	if diff := cmp.Diff([]string{"sandbox"}, got); diff != "" {
-		t.Fatalf("Pending() wrong result (-want +got) diff = %s", diff)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: "local"}, nil)
+			serveFake(t, d, &fakeServer{running: &agentdir.Config{Name: "coder", Harness: "opencode"}, pendingSecrets: tc.pendingSecrets})
+
+			got, running, err := Pending(t.Context(), d, controlapi.NewClient(d))
+
+			if err != nil {
+				t.Fatalf("Pending() error = %v", err)
+			}
+			if !running {
+				t.Fatalf("Pending() running = false, want true")
+			}
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("Pending() wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }
 

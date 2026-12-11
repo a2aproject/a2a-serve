@@ -37,6 +37,8 @@ func TestBuildDescription(t *testing.T) {
 		{name: "opencode", cfg: &agentdir.Config{Name: "coder", Harness: "opencode"}, want: "coder is an opencode coding agent reached through `a2a-serve`. " + inputRequiredNote},
 		{name: "claude", cfg: &agentdir.Config{Name: "coder", Harness: "claude"}, want: "coder is a claude coding agent reached through `a2a-serve`. " + inputRequiredNote},
 		{name: "configured", cfg: &agentdir.Config{Name: "coder", Harness: "claude", Description: "Writes Go."}, want: "Writes Go. " + inputRequiredNote},
+		{name: "configured without a period", cfg: &agentdir.Config{Name: "coder", Harness: "claude", Description: "Reviews code and checks files"}, want: "Reviews code and checks files. " + inputRequiredNote},
+		{name: "configured question", cfg: &agentdir.Config{Name: "coder", Harness: "claude", Description: "Need a review?"}, want: "Need a review? " + inputRequiredNote},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

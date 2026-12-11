@@ -308,7 +308,7 @@ type Options struct {
 	// reads it like any other answer.
 	ReadSecret func(prompt string) (string, error)
 	// Command validates the settings and returns the commands which create
-	// the same agent, `a2a-serve start <agent>` first, shown before saving.
+	// the same agent, `a2a-serve start` last, shown before saving.
 	Command func(agentdir.Settings) ([]string, error)
 	// Workspace is the project directory, whose MCP servers and skills are
 	// shown. Empty skips them.
@@ -421,7 +421,7 @@ func (p *Prompter) confirm(res Result, command func(agentdir.Settings) ([]string
 		return err
 	}
 	if res.Mode != ModeForeground && len(lines) > 0 {
-		lines[0] += " --" + res.Mode
+		lines[len(lines)-1] += " --" + res.Mode
 	}
 	if _, err := fmt.Fprintf(p.out, "\nThis is the same as running:\n  %s\n\n", strings.Join(lines, "\n  ")); err != nil {
 		return err

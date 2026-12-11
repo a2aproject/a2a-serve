@@ -71,7 +71,9 @@ func installNetworkProvider(ctx context.Context, cfg *globalConfig, spec string,
 	}
 	if !yes {
 		if !cfg.isTerminal() {
-			return "", fmt.Errorf("%s\nrun the command again with --yes to install it, or from a terminal to confirm", what)
+			ce := clierr.UsageNoHint(what)
+			ce.Hint = "run the command again with --yes to install it, or from a terminal to confirm"
+			return "", ce
 		}
 		if _, err := fmt.Fprintf(cfg.stderr(), "%s\nIt runs as you, with the agent's network token. Install it? [y/N] ", what); err != nil {
 			return "", err

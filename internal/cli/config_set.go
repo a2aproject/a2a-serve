@@ -17,6 +17,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -100,12 +101,21 @@ func withCreateHint(err error) error {
 	return ce
 }
 
+// isAgentStart reports whether cmd is `start <agent>`, whose agent `config
+// set --agent` takes, unlike the test servers of `start`.
+func isAgentStart(cmd *cobra.Command) bool {
+	if !cmd.HasParent() || cmd.Parent().Name() != "start" {
+		return false
+	}
+	return cmd.Name() == agentdir.HarnessACP || slices.Contains(agentprofile.ProfileNames(), cmd.Name())
+}
+
 // configSetOnlyHint points an unknown flag of `start`, given in msg, at
 // `config set` if it takes the flag, or returns "". Where `start` finds no
 // agent, `config set` needs --agent to create it first.
 func configSetOnlyHint(cmd *cobra.Command, msg string) string {
 	name, ok := strings.CutPrefix(msg, "unknown flag: --")
-	if !ok || (cmd.Name() != "start" && (!cmd.HasParent() || cmd.Parent().Name() != "start")) {
+	if !ok || (cmd.Name() != "start" && !isAgentStart(cmd)) {
 		return ""
 	}
 	set, _, err := cmd.Root().Find([]string{"config", "set"})

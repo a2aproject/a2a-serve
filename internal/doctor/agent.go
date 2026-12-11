@@ -49,9 +49,12 @@ func agentChecks(ctx context.Context, env Env, d agentdir.Dir, online bool) ([]R
 	group := fmt.Sprintf("Agent (%s)", d.Root)
 	var results []Result
 	cfg, err := d.ReadConfig()
-	if err != nil {
+	switch {
+	case errors.Is(err, agentdir.ErrNotFound):
+		results = append(results, Result{ID: "config", Status: StatusFail, Message: d.ConfigPath() + " is missing; its port and settings are lost with it", Fix: "a2a-serve start <agent>"})
+	case err != nil:
 		results = append(results, Result{ID: "config", Status: StatusFail, Message: err.Error(), Fix: fixEdit})
-	} else {
+	default:
 		group = fmt.Sprintf("Agent %s (%s)", cfg.Name, d.Root)
 		results = append(results, checkConfig(cfg)...)
 		results = append(results, checkModel(cfg)...)
@@ -662,7 +665,10 @@ func messengerChecks(ctx context.Context, env Env, d agentdir.Dir, cfg *agentdir
 		}
 		what, fix := kind+" bot token", fmt.Sprintf("a2a-serve messenger add %s --token -", kind)
 		if kind == agentdir.MessengerEmail {
-			what, fix = "email IMAP and SMTP login", "a2a-serve messenger add email --email-username <user> --email-password -"
+			what, fix = "email IMAP and SMTP login", "a2a-serve messenger add email --email-password -"
+			if cfg.Messengers.Email.OAuthRefreshToken != "" {
+				fix = "a2a-serve messenger add email --email-oauth-refresh-token -"
+			}
 		}
 		r := Result{ID: kind}
 		if env.ValidateMessenger == nil {

@@ -256,6 +256,19 @@ func (q *Question) Words() string {
 	return strings.Join(words, ", ")
 }
 
+// Replies lists the option IDs that answer q, as its text does: the always
+// option with the rule it allows.
+func (q *Question) Replies() string {
+	ids := make([]string, len(q.Options))
+	for i, o := range q.Options {
+		ids[i] = o.ID
+		if o.ID == a2aacp.OptionAlways && q.Rule != "" {
+			ids[i] = alwaysReply(o.ID, q.Rule)
+		}
+	}
+	return strings.Join(ids, ", ")
+}
+
 // answer is the structured input that answers a question: the option and
 // the number of the question, if it has one.
 type answer struct {

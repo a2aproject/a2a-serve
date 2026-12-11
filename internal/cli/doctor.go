@@ -96,10 +96,11 @@ relay answers at its URL with the Agent Mesh version this a2a-serve pins.`,
 	return cmd
 }
 
-// doctorRun returns the checks of the agent of --dir or the cwd, of the
-// relay there if there is no agent, or of the machine only.
+// doctorRun returns the checks of the agent of --dir or the cwd, also one
+// whose config.yaml is gone, of the relay there if there is no agent, or of
+// the machine only.
 func doctorRun(env doctor.Env, sf *serverFlags, online bool) (func(context.Context) []doctor.Result, error) {
-	d, err := sf.agentDir()
+	d, err := sf.serverDir()
 	if err == nil {
 		return func(ctx context.Context) []doctor.Result {
 			return doctor.Run(ctx, env, doctor.Options{Dir: &d, Online: online})

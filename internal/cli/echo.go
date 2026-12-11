@@ -28,9 +28,13 @@ func newEchoCmd(cfg *globalConfig) *cobra.Command {
 		Example: "  a2a-serve start echo --port 9000\n  a2a send -a http://127.0.0.1:9000 hello",
 		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			o, err := tf.options(cfg)
+			if err != nil {
+				return err
+			}
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return localsrv.RunEcho(ctx, tf.options(cfg))
+			return localsrv.RunEcho(ctx, o)
 		},
 	}
 	tf.register(cmd)

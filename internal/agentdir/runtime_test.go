@@ -191,3 +191,32 @@ func TestRuntimeConcurrentReplaceSecretKeepsFileAndMemoryEqual(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimePendingSecrets(t *testing.T) {
+	t.Parallel()
+	d, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	cfg := &Config{Name: "coder", Harness: "opencode", Secrets: []string{"API_KEY", "OTHER_KEY"}}
+	if err := d.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig() error = %v", err)
+	}
+	running := Secrets{"API_KEY": "old", "OTHER_KEY": "same", "TELEGRAM_TOKEN": "old"}
+	if err := d.SaveSecrets(Secrets{"API_KEY": "new", "OTHER_KEY": "same", "TELEGRAM_TOKEN": "new", SecretTailscaleKey: "tskey"}); err != nil {
+		t.Fatalf("SaveSecrets() error = %v", err)
+	}
+	rt := NewRuntime(d, cfg.Clone(), running)
+	if err := rt.SaveSecrets(Secrets{"TELEGRAM_TOKEN": "newer"}); err != nil {
+		t.Fatalf("Runtime.SaveSecrets() error = %v", err)
+	}
+
+	got, err := rt.PendingSecrets()
+
+	if err != nil {
+		t.Fatalf("Runtime.PendingSecrets() error = %v", err)
+	}
+	if diff := cmp.Diff([]string{"API_KEY", SecretTailscaleKey}, got); diff != "" {
+		t.Fatalf("Runtime.PendingSecrets() wrong result (-want +got) diff = %s", diff)
+	}
+}

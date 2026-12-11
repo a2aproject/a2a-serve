@@ -136,7 +136,7 @@ func TestUnknownApprovalReplyKeepsQuestionPending(t *testing.T) {
 		if q == nil || q.ID != asked.ID {
 			t.Fatalf("send(aprove) status = %+v, want question %s asked again", got.Status, asked.ID)
 		}
-		if text := a2atext.Message(got.Status.Message); strings.Count(text, `"aprove"`) != 1 || !strings.Contains(text, "once, always, reject") {
+		if text := a2atext.Message(got.Status.Message); strings.Count(text, `"aprove"`) != 1 || !strings.Contains(text, "options, so the question still waits for an answer. Reply with one of: once, always (allows git push * in this conversation), reject.") {
 			t.Fatalf("send(aprove) status text = %q, want one refusal of \"aprove\" that lists the options", text)
 		}
 	}

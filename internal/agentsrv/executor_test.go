@@ -816,9 +816,28 @@ func TestVoiceNoteReplyToApproval(t *testing.T) {
 	if got.Status.State != a2a.TaskStateInputRequired {
 		t.Fatalf("task state = %s (%s), want %s", got.Status.State, a2atext.Message(got.Status.Message), a2a.TaskStateInputRequired)
 	}
-	const want = "A voice note can't answer this question, so it still waits for an answer. Reply with one of: once, always, reject."
+	const want = "A voice note can't answer this question, so it still waits for an answer. Reply with one of: once, always (allows git push * in this conversation), reject."
 	if text := a2atext.Message(got.Status.Message); !strings.Contains(text, want) {
 		t.Fatalf("task text = %q, want it to contain %q", text, want)
+	}
+}
+
+func TestRefusedRepliesLeadTheQuestion(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	c := ts.client(ts.pair("me", auth.RoleOwner))
+	asked := send(t, c, userText("ask", "", ""))
+	askedText := asked.Status.Message.Parts[0].Text()
+
+	send(t, c, userText("maybe", string(asked.ID), asked.ContextID))
+	got := send(t, c, userText("nope", string(asked.ID), asked.ContextID))
+
+	want := `I couldn't use the reply "nope": it isn't one of the options, so the question still waits for an answer. Reply with one of: once, always (allows git push * in this conversation), reject.` + "\n" + askedText
+	if diff := cmp.Diff(want, got.Status.Message.Parts[0].Text()); diff != "" {
+		t.Fatalf("question asked again wrong text (-want +got) diff = %s", diff)
+	}
+	if diff := cmp.Diff(len(asked.Status.Message.Parts), len(got.Status.Message.Parts)); diff != "" {
+		t.Fatalf("question asked again wrong number of parts (-want +got) diff = %s", diff)
 	}
 }
 

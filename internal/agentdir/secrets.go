@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -164,4 +165,10 @@ func StoreSecretValues(old, next *Config) (Secrets, error) {
 		f.put(next, []string{ref})
 	}
 	return secrets, nil
+}
+
+// RestartSecrets are the stored secrets that the server reads only when it
+// starts: those passed to the agent, and the Tailscale auth key.
+func (c *Config) RestartSecrets() []string {
+	return append(slices.Clone(c.Secrets), SecretTailscaleKey)
 }

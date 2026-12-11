@@ -34,6 +34,10 @@ func newProxyCmd(cfg *globalConfig) *cobra.Command {
 		Example: "  a2a-serve start proxy https://agent.example.com --auth \"Bearer env:AGENT_TOKEN\"",
 		Args:    namedArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			o, err := tf.options(cfg)
+			if err != nil {
+				return err
+			}
 			p.URL = args[0]
 			r := cfg.secretReader(cfg.stderr())
 			if err := p.SvcParams.ResolveAuth(func(v string) (string, error) {
@@ -44,7 +48,7 @@ func newProxyCmd(cfg *globalConfig) *cobra.Command {
 			}
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return localsrv.RunProxy(ctx, tf.options(cfg), p)
+			return localsrv.RunProxy(ctx, o, p)
 		},
 	}
 	tf.register(cmd)

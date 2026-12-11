@@ -92,13 +92,24 @@ func printConfigChange(ctx context.Context, cfg *globalConfig, sf *serverFlags, 
 	if !restart && len(res.Restart) > 0 {
 		hint = restartHint(ctx, sf, d)
 	}
+	restartNow := func() error {
+		if !restart || len(res.Restart) == 0 {
+			return nil
+		}
+		return lifecycle.Restart(ctx, d, sf.controlClient(d), service.System{}, false, cfg.progress())
+	}
+	// JSON output is one document: the result, or the error of a failed
+	// restart.
+	if cfg.IsJSON() {
+		if err := restartNow(); err != nil {
+			return err
+		}
+		return printConfigResult(cfg, res, hint)
+	}
 	if err := printConfigResult(cfg, res, hint); err != nil {
 		return err
 	}
-	if !restart || len(res.Restart) == 0 {
-		return nil
-	}
-	return lifecycle.Restart(ctx, d, sf.controlClient(d), service.System{}, false, cfg.progress())
+	return restartNow()
 }
 
 // restartHint returns how to restart the agent in d to apply settings.

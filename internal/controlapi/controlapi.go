@@ -81,6 +81,9 @@ type Status struct {
 	Backup     *BackupStatus `json:"backup,omitempty"`
 	Access     *Access       `json:"access,omitempty"`
 	Egress     *EgressStatus `json:"egress,omitempty"`
+	// PendingSecrets name the secrets stored since the server started that
+	// it loads only at start.
+	PendingSecrets []string `json:"pendingSecrets,omitempty"`
 }
 
 // EgressBlock is a refused destination and the --egress-allow rule that

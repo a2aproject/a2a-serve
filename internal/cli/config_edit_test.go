@@ -15,12 +15,14 @@
 package cli
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
+	"github.com/a2aproject/a2a-serve/internal/credstore"
 )
 
 func TestEditorCommand(t *testing.T) {
@@ -61,5 +63,22 @@ func TestConfigEditWithoutTerminalFails(t *testing.T) {
 
 	if !isUsage(err) || !strings.Contains(err.Error(), "no terminal") {
 		t.Fatalf("a2a-serve config edit without a terminal error = %v, want a usage error about the missing terminal", err)
+	}
+}
+
+func TestConfigEditWithoutTerminalShowsTheErrorOnce(t *testing.T) {
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", `sh -c 'printf "name: [coder\n" > "$1"' sh`)
+	d := newTestAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode"})
+	var stderr strings.Builder
+	cfg := &globalConfig{credentials: &credstore.Store{Path: filepath.Join(t.TempDir(), "credentials.json")}, errOut: &stderr}
+
+	_, err := runCMDWith(t, cfg, "config", "edit", "--dir", d.Root)
+
+	if err == nil {
+		t.Fatalf("a2a-serve config edit of invalid YAML error = nil, want the YAML error")
+	}
+	if got := strings.Count(stderr.String()+err.Error(), "yaml: line"); got != 1 {
+		t.Fatalf("a2a-serve config edit printed %q and returned %q, want the YAML error once", stderr.String(), err)
 	}
 }

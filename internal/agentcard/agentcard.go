@@ -18,6 +18,7 @@ package agentcard
 
 import (
 	"cmp"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aext/structuredinput"
@@ -44,7 +45,10 @@ const inputRequiredNote = "Tool calls may pause a task in input-required until w
 
 // Build returns the card of the agent cfg configures, served on l.
 func Build(cfg *agentdir.Config, l Listener) *a2a.AgentCard {
-	desc := cmp.Or(cfg.Description, cfg.Name+" is "+output.WithArticle(cfg.Harness)+" coding agent reached through `a2a-serve`.")
+	desc := Description(cfg)
+	if !strings.HasSuffix(desc, ".") && !strings.HasSuffix(desc, "!") && !strings.HasSuffix(desc, "?") {
+		desc += "."
+	}
 	card := &a2a.AgentCard{
 		Name:        cfg.Name,
 		Description: desc + " " + inputRequiredNote,
@@ -59,7 +63,7 @@ func Build(cfg *agentdir.Config, l Listener) *a2a.AgentCard {
 		},
 		DefaultInputModes:  []string{"text/plain", "application/octet-stream"},
 		DefaultOutputModes: []string{"text/plain", "application/json"},
-		Skills:             skills(cfg),
+		Skills:             Skills(cfg),
 	}
 	if cfg.Voice.On() {
 		card.DefaultInputModes = append(card.DefaultInputModes, speech.InputModes...)
@@ -80,8 +84,14 @@ func Build(cfg *agentdir.Config, l Listener) *a2a.AgentCard {
 	return card
 }
 
-// skills returns the skills config.yaml sets, or the default skill.
-func skills(cfg *agentdir.Config) []a2a.AgentSkill {
+// Description returns the description config.yaml sets, or the default
+// description.
+func Description(cfg *agentdir.Config) string {
+	return cmp.Or(cfg.Description, cfg.Name+" is "+output.WithArticle(cfg.Harness)+" coding agent reached through `a2a-serve`.")
+}
+
+// Skills returns the skills config.yaml sets, or the default skill.
+func Skills(cfg *agentdir.Config) []a2a.AgentSkill {
 	if len(cfg.Card.Skills) == 0 {
 		return []a2a.AgentSkill{{
 			ID:          "coding",

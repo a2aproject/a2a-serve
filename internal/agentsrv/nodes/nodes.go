@@ -40,6 +40,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 	"github.com/a2aproject/a2a-serve/internal/a2alimit"
 	"github.com/a2aproject/a2a-serve/internal/a2atext"
+	"github.com/a2aproject/a2a-serve/internal/agentcard"
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/auth"
 	"github.com/a2aproject/a2a-serve/internal/cryptoutil"
@@ -378,13 +379,9 @@ func (n *Host) serveCard(w http.ResponseWriter, r *http.Request, kind string, ba
 
 func (n *Host) card(baseURL string, node store.Node) *a2a.AgentCard {
 	u := mailboxapi.NodeURL(baseURL, node.ID)
-	desc := node.Description
-	if desc == "" {
-		desc = node.Name + " is a webhook node hosted by " + n.cfg.Runtime.Config().Name + "."
-	}
 	return &a2a.AgentCard{
 		Name:        node.Name,
-		Description: desc,
+		Description: n.description(node),
 		Version:     "1.0.0",
 		SupportedInterfaces: []*a2a.AgentInterface{
 			a2a.NewAgentInterface(u, a2a.TransportProtocolJSONRPC),
@@ -393,11 +390,34 @@ func (n *Host) card(baseURL string, node store.Node) *a2a.AgentCard {
 		Capabilities:       a2a.AgentCapabilities{Streaming: true},
 		DefaultInputModes:  []string{"text/plain", "application/json"},
 		DefaultOutputModes: []string{"text/plain", "application/json"},
-		Skills: []a2a.AgentSkill{{
-			ID: "node", Name: node.Name, Tags: []string{"async"},
-			Description: "Works asynchronously: a task stays submitted until the agent wakes up.",
-		}},
+		Skills:             []a2a.AgentSkill{nodeSkill(node)},
 	}
+}
+
+// description is the description of node's card: its own, or one that
+// names the hosting agent.
+func (n *Host) description(node store.Node) string {
+	if node.Description != "" {
+		return node.Description
+	}
+	return node.Name + " is a webhook node hosted by " + n.cfg.Runtime.Config().Name + "."
+}
+
+// nodeSkill is the skill of a node's card.
+func nodeSkill(node store.Node) a2a.AgentSkill {
+	return a2a.AgentSkill{
+		ID: "node", Name: node.Name, Tags: []string{"async"},
+		Description: "Works asynchronously: a task stays submitted until the agent wakes up.",
+	}
+}
+
+// peerSkills returns the skills of a card as a peer lists them.
+func peerSkills(skills []a2a.AgentSkill) []mailboxapi.PeerSkill {
+	out := make([]mailboxapi.PeerSkill, len(skills))
+	for i, sk := range skills {
+		out[i] = mailboxapi.PeerSkill{ID: sk.ID, Name: sk.Name, Description: sk.Description}
+	}
+	return out
 }
 
 // Mailbox counts the wakes of node id not delivered yet, and its tasks
@@ -459,17 +479,8 @@ func (n *Host) handlePeers(w http.ResponseWriter, r *http.Request, baseURL strin
 	host := mailboxapi.Peer{
 		Name:        cfg.Name,
 		URL:         strings.TrimRight(baseURL, "/"),
-		Description: cfg.Description,
-	}
-	if len(cfg.Card.Skills) > 0 {
-		host.Skills = make([]mailboxapi.PeerSkill, len(cfg.Card.Skills))
-		for i, sk := range cfg.Card.Skills {
-			host.Skills[i] = mailboxapi.PeerSkill{
-				ID:          sk.ID,
-				Name:        cmp.Or(sk.Name, sk.ID),
-				Description: sk.Description,
-			}
-		}
+		Description: agentcard.Description(cfg),
+		Skills:      peerSkills(agentcard.Skills(cfg)),
 	}
 	allNodes, err := n.cfg.Store.Nodes(r.Context())
 	if err != nil {
@@ -499,7 +510,8 @@ func (n *Host) handlePeers(w http.ResponseWriter, r *http.Request, baseURL strin
 		peers = append(peers, mailboxapi.Peer{
 			Name:        other.Name,
 			URL:         mailboxapi.NodeURL(baseURL, other.ID),
-			Description: other.Description,
+			Description: n.description(other),
+			Skills:      peerSkills([]a2a.AgentSkill{nodeSkill(other)}),
 		})
 	}
 	jsonhttp.Write(w, http.StatusOK, mailboxapi.Peers{Peers: peers})

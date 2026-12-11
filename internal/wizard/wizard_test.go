@@ -32,11 +32,11 @@ func TestRun(t *testing.T) {
 	env := map[string]string{"OPENROUTER_API_KEY": "x"}
 	getenv := func(k string) string { return env[k] }
 	command := func(s agentdir.Settings) ([]string, error) {
-		lines := []string{"a2a-serve start " + s.Harness + " --name " + s.Name}
+		lines := []string{"a2a-serve config set --agent " + s.Harness + " --name " + s.Name}
 		if s.Telegram != "" {
 			lines = append(lines, "a2a-serve messenger add telegram --token env:TELEGRAM_BOT_TOKEN")
 		}
-		return lines, nil
+		return append(lines, "a2a-serve start"), nil
 	}
 	tests := []struct {
 		name       string
@@ -54,7 +54,7 @@ func TestRun(t *testing.T) {
 			want: Result{Mode: ModeForeground, Settings: agentdir.Settings{
 				Harness: "opencode", Name: "app", Secrets: []string{"OPENROUTER_API_KEY"}, Private: "none", Public: "none",
 			}},
-			wantOut: []string{"Sandbox (docker, local) [docker]", "  a2a-serve start opencode --name app\n"},
+			wantOut: []string{"Sandbox (docker, local) [docker]", "  a2a-serve config set --agent opencode --name app\n  a2a-serve start\n"},
 		},
 		{
 			name:      "choices with retries without Docker",
@@ -65,7 +65,7 @@ func TestRun(t *testing.T) {
 				Harness: "claude", Name: "coder", Sandbox: agentdir.SandboxLocal, Secrets: []string{"OPENROUTER_API_KEY"}, Private: "tailscale", Public: "tailscale",
 				Telegram: "123:telegram-token",
 			}},
-			wantOut:    []string{"Docker is not available", "Sandbox (docker, local) [local]", "Telegram bot token", "  a2a-serve start claude --name coder --service\n  a2a-serve messenger add telegram --token env:TELEGRAM_BOT_TOKEN\n"},
+			wantOut:    []string{"Docker is not available", "Sandbox (docker, local) [local]", "Telegram bot token", "  a2a-serve config set --agent claude --name coder\n  a2a-serve messenger add telegram --token env:TELEGRAM_BOT_TOKEN\n  a2a-serve start --service\n"},
 			wantNotOut: "123:telegram-token",
 		},
 		{
@@ -75,7 +75,7 @@ func TestRun(t *testing.T) {
 			want: Result{Mode: ModeDetach, Settings: agentdir.Settings{
 				Harness: "opencode", Name: "app", Secrets: []string{"OPENROUTER_API_KEY"}, Private: "none", Public: "none",
 			}},
-			wantOut:    []string{"  a2a-serve start opencode --name app --detach\n"},
+			wantOut:    []string{"  a2a-serve config set --agent opencode --name app\n  a2a-serve start --detach\n"},
 			wantNotOut: "Run (",
 		},
 	}
