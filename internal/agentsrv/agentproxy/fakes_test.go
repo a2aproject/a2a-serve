@@ -136,6 +136,10 @@ type fakeContact struct {
 	URL     string
 	Handler a2asrv.RequestHandler
 
+	// Card is the agent card the fake serves; tests change it before the
+	// first request.
+	Card *a2a.AgentCard
+
 	release  chan struct{}
 	gets     atomic.Int64
 	mu       sync.Mutex
@@ -151,9 +155,8 @@ func newFakeContact(t *testing.T) *fakeContact {
 	fc := &fakeContact{release: make(chan struct{})}
 	fc.Handler = &countingHandler{RequestHandler: a2asrv.NewHandler(fc), gets: &fc.gets, seen: fc.recordGet}
 	mux := http.NewServeMux()
-	var card *a2a.AgentCard
 	mux.Handle("/.well-known/agent-card.json", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a2asrv.NewStaticAgentCardHandler(card).ServeHTTP(w, r)
+		a2asrv.NewStaticAgentCardHandler(fc.Card).ServeHTTP(w, r)
 	}))
 	mux.Handle("/", a2asrv.NewJSONRPCHandler(fc.Handler))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -164,7 +167,7 @@ func newFakeContact(t *testing.T) *fakeContact {
 	}))
 	t.Cleanup(srv.Close)
 	t.Cleanup(fc.releaseHeld)
-	card = &a2a.AgentCard{
+	fc.Card = &a2a.AgentCard{
 		Name:                "fake",
 		Version:             "1.0.0",
 		SupportedInterfaces: []*a2a.AgentInterface{a2a.NewAgentInterface(srv.URL, a2a.TransportProtocolJSONRPC)},

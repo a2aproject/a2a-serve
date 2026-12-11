@@ -424,6 +424,64 @@ func TestRepeatedAnswerToRemoteApprovalOnTheCallersTask(t *testing.T) {
 	}
 }
 
+func TestRemoteProgressAfterAnswerOnTheCallersTask(t *testing.T) {
+	t.Parallel()
+	coder := startServer(t, serverOpts{name: "coder"})
+	assistant := startServer(t, serverOpts{name: "assistant"})
+	addContact(t, assistant, coder, "coder", auth.RoleOwner)
+	c := assistant.client(assistant.pair("me", auth.RoleOwner))
+	task := send(t, c, userText("call coder ask", "", ""))
+
+	var streamed []string
+	for ev, err := range c.SendStreamingMessage(context.Background(), &a2a.SendMessageRequest{Message: userText("approve", string(task.ID), task.ContextID)}) {
+		if err != nil {
+			t.Fatalf("SendStreamingMessage() error = %v", err)
+		}
+		if u, ok := ev.(*a2a.TaskStatusUpdateEvent); ok && u.Status.State == a2a.TaskStateWorking && u.Status.Message != nil {
+			streamed = append(streamed, a2atext.Message(u.Status.Message))
+		}
+	}
+
+	const want = "[coder] Finished git push"
+	if !slices.Contains(streamed, want) {
+		t.Fatalf("streamed progress = %q, want %q", streamed, want)
+	}
+	done, err := c.GetTask(context.Background(), &a2a.GetTaskRequest{ID: task.ID, HistoryLength: new(a2alimit.MaxHistoryLength)})
+	if err != nil {
+		t.Fatalf("GetTask() error = %v", err)
+	}
+	if !slices.Contains(historyTexts(done), want) {
+		t.Fatalf("task history = %q, want %q", historyTexts(done), want)
+	}
+}
+
+func TestRemoteApprovalOnTheCallersTaskKeepsOneResponse(t *testing.T) {
+	t.Parallel()
+	coder := startServer(t, serverOpts{name: "coder"})
+	assistant := startServer(t, serverOpts{name: "assistant"})
+	addContact(t, assistant, coder, "coder", auth.RoleOwner)
+	c := assistant.client(assistant.pair("me", auth.RoleOwner))
+	task := send(t, c, userText("call coder ask", "", ""))
+	if !slices.ContainsFunc(task.Artifacts, func(a *a2a.Artifact) bool { return a.Name == "response" }) {
+		t.Fatalf("artifacts before the answer = %v, want the response of the turn that called coder", task.Artifacts)
+	}
+
+	done := send(t, c, userText("approve", string(task.ID), task.ContextID))
+
+	if done.Status.State != a2a.TaskStateCompleted {
+		t.Fatalf("task state = %s (%s), want completed", done.Status.State, a2atext.Message(done.Status.Message))
+	}
+	var responses []string
+	for _, a := range done.Artifacts {
+		if a.Name == "response" {
+			responses = append(responses, a2atext.Parts(a.Parts))
+		}
+	}
+	if diff := cmp.Diff([]string{"Hello from fakeacp."}, responses); diff != "" {
+		t.Fatalf("response artifacts wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestStopDoesNotWaitForRemoteResult(t *testing.T) {
 	t.Parallel()
 	coder := startServer(t, serverOpts{name: "coder"})
