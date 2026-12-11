@@ -17,6 +17,7 @@ package fsys_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -876,4 +878,116 @@ func TestMemoryWithLimitsCountsReplacedFilesThatGo(t *testing.T) {
 			write(t, f, "a", "4321", 0o644)
 		})
 	}
+}
+
+func TestTreesOpenRangesWithoutReadingWhatComesBefore(t *testing.T) {
+	t.Parallel()
+	trees := map[string]fsys.FS{
+		"memory": fsys.Memory(),
+		"dir":    fsys.Dir(t.TempDir()),
+	}
+	tests := []struct {
+		offset, length int64
+		want           string
+	}{
+		{0, -1, "0123456789"},
+		{3, -1, "3456789"},
+		{3, 4, "3456"},
+		{8, 10, "89"},
+		{10, -1, ""},
+		{20, 5, ""},
+		{0, 0, ""},
+	}
+	for name, f := range trees {
+		ro, ok := f.(fsys.RangeOpener)
+		if !ok {
+			t.Fatalf("%s is not a fsys.RangeOpener", name)
+		}
+		write(t, f, "f", "0123456789", 0o644)
+		for _, tc := range tests {
+			rc, err := ro.OpenRange(context.Background(), "f", tc.offset, tc.length)
+			if err != nil {
+				t.Fatalf("%s.OpenRange(%d, %d) error = %v", name, tc.offset, tc.length, err)
+			}
+			got, err := io.ReadAll(rc)
+			if err != nil {
+				t.Fatalf("reading the range error = %v", err)
+			}
+			if err := rc.Close(); err != nil {
+				t.Fatalf("closing the range error = %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("%s.OpenRange(%d, %d) = %q, want %q", name, tc.offset, tc.length, got, tc.want)
+			}
+		}
+		if _, err := ro.OpenRange(context.Background(), "f", -1, 1); !errors.Is(err, fs.ErrInvalid) {
+			t.Fatalf("%s.OpenRange(-1, 1) error = %v, want %v", name, err, fs.ErrInvalid)
+		}
+		if _, err := ro.OpenRange(context.Background(), "missing", 0, 1); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s.OpenRange(missing) error = %v, want %v", name, err, fs.ErrNotExist)
+		}
+	}
+}
+
+func TestReadDirDescribesEntriesAsStat(t *testing.T) {
+	t.Parallel()
+	forEach(t, func(t *testing.T, newFS func(int) fsys.FS) {
+		f := newTree(t, newFS)
+		ctx := context.Background()
+		write(t, f, "d/file", "data", 0o755)
+		if err := f.Symlink(ctx, "file", "d/link"); err != nil {
+			t.Fatalf("FS.Symlink() error = %v", err)
+		}
+		if err := f.Mkdir(ctx, "d/sub", 0o700); err != nil {
+			t.Fatalf("FS.Mkdir() error = %v", err)
+		}
+		got, err := f.ReadDir(ctx, "d")
+		if err != nil {
+			t.Fatalf("FS.ReadDir() error = %v", err)
+		}
+		var want []fsys.Info
+		for _, p := range []string{"d/file", "d/link", "d/sub"} {
+			want = append(want, stat(t, f, p))
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Fatalf("FS.ReadDir() wrong result (-want +got) diff = %s", diff)
+		}
+	})
+}
+
+func TestChangesOfManyWaitersSeeEveryWrite(t *testing.T) {
+	t.Parallel()
+	forEach(t, func(t *testing.T, newFS func(int) fsys.FS) {
+		f := newTree(t, newFS)
+		_, start := changes(t, f, "")
+		const waiters, files = 8, 20
+		var wg sync.WaitGroup
+		seen := make([]map[string]bool, waiters)
+		for i := range waiters {
+			seen[i] = map[string]bool{}
+			wg.Go(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cursor := start
+				for len(seen[i]) < files {
+					got, next, err := f.Changes(ctx, cursor)
+					if err == nil && ctx.Err() != nil {
+						err = ctx.Err()
+					}
+					if err != nil {
+						t.Errorf("FS.Changes() error = %v, saw %d of %d files", err, len(seen[i]), files)
+						return
+					}
+					for _, c := range got {
+						seen[i][c.Path] = true
+					}
+					cursor = next
+				}
+			})
+		}
+		for i := range files {
+			write(t, f, fmt.Sprintf("f%02d", i), "x", 0o644)
+		}
+		wg.Wait()
+	})
 }

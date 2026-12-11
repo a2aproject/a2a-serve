@@ -19,12 +19,17 @@ package fsys
 import (
 	"io/fs"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // inode returns the inode of fi, which changes when Write renames a new
 // file into place.
 func inode(fi fs.FileInfo) uint64 {
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+	switch st := fi.Sys().(type) {
+	case *syscall.Stat_t:
+		return uint64(st.Ino)
+	case *unix.Stat_t:
 		return uint64(st.Ino)
 	}
 	return 0

@@ -19,10 +19,12 @@ package fusefs
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -72,13 +74,17 @@ func serveForTest(spec string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	srv := &http.Server{Handler: fsys.Handler(tree), ReadHeaderTimeout: time.Minute}
+	pt := &probedTree{FS: tree}
+	mux := http.NewServeMux()
+	mux.Handle("/", fsys.Handler(tree))
+	mux.HandleFunc("GET "+probePath, pt.serveCounts)
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: time.Minute}
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, err)
 		}
 	}()
-	server, err := mount(s.Dir, tree, s.Opts, false)
+	server, err := mount(s.Dir, pt, s.Opts, false)
 	if err != nil {
 		fmt.Printf("skip: %v\n", err)
 		return 0
@@ -102,6 +108,14 @@ func serveForTest(spec string) int {
 // also serves the mount from its own process. It skips the test where this
 // host can't mount FUSE.
 func mountTree(t *testing.T, opts Options) (string, fsys.FS) {
+	t.Helper()
+	dir, tree, _ := mountProbedTree(t, opts)
+	return dir, tree
+}
+
+// mountProbedTree is mountTree that also returns a function that reads
+// what the mount asked of the tree so far.
+func mountProbedTree(t *testing.T, opts Options) (string, fsys.FS, func() probeCounts) {
 	t.Helper()
 	if _, err := os.Stat("/dev/fuse"); err != nil {
 		t.Skipf("no /dev/fuse: %v", err)
@@ -200,7 +214,116 @@ func mountTree(t *testing.T, opts Options) (string, fsys.FS) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return dir, tree
+	return dir, tree, func() probeCounts { return readProbe(t, socket) }
+}
+
+// probePath is where the server of a test serves its probeCounts.
+const probePath = "/probe"
+
+// probeCounts are what a mount asked of its tree.
+type probeCounts struct {
+	Stats, ReadDirs, Opens int64
+	// UnboundedRanges counts the ranges opened to the end of the file,
+	// and Streamed the bytes that the mount read of what it opened.
+	UnboundedRanges, Streamed int64
+	// Held counts the writes of held that wait for release.
+	Held int64
+}
+
+// probedTree counts what a mount asks of the tree, and holds an
+// unconditional write of a file named held until the tree has a file named
+// release.
+type probedTree struct {
+	fsys.FS
+	stats, readDirs, opens, unbounded, streamed, held atomic.Int64
+}
+
+var _ fsys.RangeOpener = (*probedTree)(nil)
+
+func (p *probedTree) serveCounts(w http.ResponseWriter, _ *http.Request) {
+	c := probeCounts{
+		Stats: p.stats.Load(), ReadDirs: p.readDirs.Load(), Opens: p.opens.Load(),
+		UnboundedRanges: p.unbounded.Load(), Streamed: p.streamed.Load(), Held: p.held.Load(),
+	}
+	if err := json.NewEncoder(w).Encode(c); err != nil {
+		fmt.Fprintln(os.Stderr, "serving the probe:", err)
+	}
+}
+
+func (p *probedTree) Stat(ctx context.Context, path string) (fsys.Info, error) {
+	p.stats.Add(1)
+	return p.FS.Stat(ctx, path)
+}
+
+func (p *probedTree) ReadDir(ctx context.Context, path string) ([]fsys.Info, error) {
+	p.readDirs.Add(1)
+	return p.FS.ReadDir(ctx, path)
+}
+
+func (p *probedTree) Open(ctx context.Context, path string) (io.ReadCloser, error) {
+	p.opens.Add(1)
+	return p.count(p.FS.Open(ctx, path))
+}
+
+func (p *probedTree) OpenRange(ctx context.Context, path string, offset, length int64) (io.ReadCloser, error) {
+	if length < 0 {
+		p.unbounded.Add(1)
+	}
+	return p.count(fsys.OpenRange(ctx, p.FS, path, offset, length))
+}
+
+func (p *probedTree) count(rc io.ReadCloser, err error) (io.ReadCloser, error) {
+	if err != nil {
+		return nil, err
+	}
+	return countingReader{ReadCloser: rc, n: &p.streamed}, nil
+}
+
+func (p *probedTree) Write(ctx context.Context, path string, r io.Reader, mode fs.FileMode, ifVersion string) (fsys.Info, error) {
+	if path == "held" && ifVersion == "" {
+		p.held.Add(1)
+		deadline := time.Now().Add(mountWatchdog)
+		for _, err := p.FS.Stat(ctx, "release"); err != nil && time.Now().Before(deadline); _, err = p.FS.Stat(ctx, "release") {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	return p.FS.Write(ctx, path, r, mode, ifVersion)
+}
+
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (c countingReader) Read(b []byte) (int, error) {
+	n, err := c.ReadCloser.Read(b)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+// readProbe reads the probeCounts of the server of a test on socket.
+func readProbe(t *testing.T, socket string) probeCounts {
+	t.Helper()
+	client := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		},
+	}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("http://fusefs" + probePath)
+	if err != nil {
+		t.Fatalf("reading the probe error = %v", err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			t.Errorf("closing the probe error = %v", err)
+		}
+	}()
+	var c probeCounts
+	if err := json.NewDecoder(resp.Body).Decode(&c); err != nil {
+		t.Fatalf("decoding the probe error = %v", err)
+	}
+	return c
 }
 
 // detach lazily unmounts dir if it is still mounted, such as after a test

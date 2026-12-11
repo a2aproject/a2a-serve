@@ -233,8 +233,16 @@ func (m *memory) ReadDir(ctx context.Context, p string) ([]Info, error) {
 }
 
 func (m *memory) Open(ctx context.Context, p string) (io.ReadCloser, error) {
+	return m.OpenRange(ctx, p, 0, -1)
+}
+
+// OpenRange implements [RangeOpener].
+func (m *memory) OpenRange(ctx context.Context, p string, offset, length int64) (io.ReadCloser, error) {
 	if err := checkPath("open", p); err != nil {
 		return nil, err
+	}
+	if offset < 0 {
+		return nil, &fs.PathError{Op: "open", Path: p, Err: fmt.Errorf("%w: negative offset", fs.ErrInvalid)}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -245,7 +253,11 @@ func (m *memory) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	case !n.mode.IsRegular():
 		return nil, &fs.PathError{Op: "open", Path: p, Err: errNotFile}
 	}
-	return io.NopCloser(bytes.NewReader(n.data)), nil
+	data := n.data[min(offset, int64(len(n.data))):]
+	if length >= 0 {
+		data = data[:min(length, int64(len(data)))]
+	}
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 // checkWriteLocked fails if a write of p with ifVersion can't replace

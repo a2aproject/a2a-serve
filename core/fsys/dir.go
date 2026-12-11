@@ -24,7 +24,6 @@ import (
 	"io/fs"
 	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -72,11 +71,31 @@ type dir struct {
 	poll       time.Duration
 	log        *changeLog
 
-	// mu orders the checks of Write with its renames and the comparisons
-	// of Changes, and guards seen.
+	// mu orders the checks of Write with its renames.
 	mu sync.Mutex
-	// seen is the directory as Changes saw it last; nil before.
+
+	// cmpMu guards walking and next.
+	cmpMu sync.Mutex
+	// walking is the comparison that runs, and next the one that starts
+	// after it, which the callers that came after walking started wait
+	// for together.
+	walking, next *comparison
+	// seen is the directory as Changes saw it last, nil before. Only the
+	// comparison that runs uses it.
 	seen map[string]Info
+}
+
+var (
+	_ RangeOpener = (*dir)(nil)
+	_ RangeOpener = (*memory)(nil)
+)
+
+// comparison is a run of compare, which closes done once err is set.
+// cmpMu guards started.
+type comparison struct {
+	started bool
+	done    chan struct{}
+	err     error
 }
 
 // in runs f with the root of the directory and the host form of p, once
@@ -149,22 +168,31 @@ func checkParents(r hostRoot, name string) error {
 
 // infoOf describes the entry at p, which fi describes.
 func infoOf(r hostRoot, p string, fi fs.FileInfo) (Info, error) {
-	mode := fi.Mode() & (fs.ModeType | fs.ModePerm)
-	info := Info{Path: p, Mode: mode, Size: fi.Size(), ModTime: fi.ModTime()}
-	switch {
-	case mode.IsDir():
-		// The time and size of a directory change with its entries.
-		info.Size, info.Version = 0, fmt.Sprintf("d%x.%x", uint32(mode), inode(fi))
-		return info, nil
-	case mode&fs.ModeSymlink != 0:
-		target, err := r.Readlink(filepath.FromSlash(p))
-		if err != nil {
+	var target string
+	if fi.Mode()&fs.ModeSymlink != 0 {
+		var err error
+		if target, err = r.Readlink(filepath.FromSlash(p)); err != nil {
 			return Info{}, err
 		}
+	}
+	return infoFrom(p, fi, target), nil
+}
+
+// infoFrom describes the entry at p, which fi describes, a symlink to
+// target.
+func infoFrom(p string, fi fs.FileInfo, target string) Info {
+	mode := fi.Mode() & (fs.ModeType | fs.ModePerm)
+	info := Info{Path: p, Mode: mode, Size: fi.Size(), ModTime: fi.ModTime()}
+	if mode.IsDir() {
+		// The time and size of a directory change with its entries.
+		info.Size, info.Version = 0, fmt.Sprintf("d%x.%x", uint32(mode), inode(fi))
+		return info
+	}
+	if mode&fs.ModeSymlink != 0 {
 		info.Target = target
 	}
 	info.Version = fmt.Sprintf("%x.%x.%x.%x", fi.ModTime().UnixNano(), fi.Size(), uint32(mode), inode(fi))
-	return info, nil
+	return info
 }
 
 // lstat describes the entry at p. A path under a file doesn't exist, as
@@ -210,17 +238,26 @@ func readDir(r hostRoot, p string) ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := f.ReadDir(-1)
-	err = errors.Join(err, f.Close())
+	out, err := readEntries(r, f, p)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return nil, err
+	}
+	slices.SortFunc(out, func(a, b Info) int { return strings.Compare(a.Path, b.Path) })
+	return out, nil
+}
+
+// readEntries describes the entries of the open directory f, at p.
+func readEntries(r hostRoot, f *os.File, p string) ([]Info, error) {
+	names, err := f.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Info, 0, len(entries))
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), tempPrefix) {
+	out := make([]Info, 0, len(names))
+	for _, name := range names {
+		if strings.HasPrefix(name, tempPrefix) {
 			continue
 		}
-		info, err := lstat(r, path.Join(p, e.Name()))
+		info, err := entryInfo(r, f, p, name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -229,11 +266,18 @@ func readDir(r hostRoot, p string) ([]Info, error) {
 		}
 		out = append(out, info)
 	}
-	slices.SortFunc(out, func(a, b Info) int { return strings.Compare(a.Path, b.Path) })
 	return out, nil
 }
 
-func (d *dir) Open(ctx context.Context, p string) (rc io.ReadCloser, err error) {
+func (d *dir) Open(ctx context.Context, p string) (io.ReadCloser, error) {
+	return d.OpenRange(ctx, p, 0, -1)
+}
+
+// OpenRange implements [RangeOpener] by seeking the file.
+func (d *dir) OpenRange(ctx context.Context, p string, offset, length int64) (rc io.ReadCloser, err error) {
+	if offset < 0 {
+		return nil, &fs.PathError{Op: "open", Path: p, Err: fmt.Errorf("%w: negative offset", fs.ErrInvalid)}
+	}
 	err = d.in("open", p, func(r hostRoot, name string) error {
 		fi, err := r.Lstat(name)
 		if err != nil {
@@ -242,8 +286,20 @@ func (d *dir) Open(ctx context.Context, p string) (rc io.ReadCloser, err error) 
 		if !fi.Mode().IsRegular() {
 			return &fs.PathError{Op: "open", Path: p, Err: errNotFile}
 		}
-		rc, err = openChecked(r, p, fs.FileMode.IsRegular, errNotFile)
-		return err
+		f, err := openChecked(r, p, fs.FileMode.IsRegular, errNotFile)
+		if err != nil {
+			return err
+		}
+		if offset > 0 {
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				return errors.Join(err, f.Close())
+			}
+		}
+		rc = f
+		if length >= 0 {
+			rc = limitedReadCloser{Reader: io.LimitReader(f, length), Closer: f}
+		}
+		return nil
 	})
 	return rc, err
 }
@@ -452,15 +508,45 @@ func (d *dir) Remove(ctx context.Context, p string) error {
 }
 
 func (d *dir) Changes(ctx context.Context, cursor string) ([]Info, string, error) {
-	return waitChanges(ctx, d.log, cursor, d.compare, d.poll)
+	return waitChanges(ctx, d.log, cursor, d.refresh, d.poll)
+}
+
+// refresh runs a comparison that starts after it is called. Callers that
+// come while one runs share the next one, so that many waiters and a burst
+// of writes don't each walk the directory.
+func (d *dir) refresh() error {
+	d.cmpMu.Lock()
+	if d.next == nil {
+		d.next = &comparison{done: make(chan struct{})}
+	}
+	c := d.next
+	for !c.started && d.walking != nil {
+		cur := d.walking
+		d.cmpMu.Unlock()
+		<-cur.done
+		d.cmpMu.Lock()
+	}
+	if c.started {
+		d.cmpMu.Unlock()
+		<-c.done
+		return c.err
+	}
+	c.started = true
+	d.walking, d.next = c, nil
+	d.cmpMu.Unlock()
+	c.err = d.compare()
+	d.cmpMu.Lock()
+	d.walking = nil
+	d.cmpMu.Unlock()
+	close(c.done)
+	return c.err
 }
 
 // compare adds the differences between the directory and what it was the
-// last time to the feed. The first time, it only looks.
+// last time to the feed. The first time, it only looks. Only refresh runs
+// it, one at a time.
 func (d *dir) compare() error {
 	return d.in("changes", ".", func(r hostRoot, _ string) error {
-		d.mu.Lock()
-		defer d.mu.Unlock()
 		now := map[string]Info{}
 		if err := d.walk(r, ".", now); err != nil {
 			return err
