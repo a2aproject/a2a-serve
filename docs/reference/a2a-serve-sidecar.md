@@ -54,7 +54,7 @@ With `--egress-proxy`, an HTTP proxy of the host decides every connection that t
 $ a2a-serve-sidecar --agent claude --workspace dir:$PWD \
     --egress-proxy unix:///run/host/egress.sock \
     --listen unix:///tmp/a2a-serve-sidecar.sock
-{"ready":true,"a2a":"unix:///tmp/a2a-serve-sidecar.sock","sandbox":"docker (rootless)","workspace":"dir","egress":"proxy"}
+{"ready":true,"a2a":"unix:///tmp/a2a-serve-sidecar.sock","sandbox":"docker (rootless)","workspace":"dir","workspace_sync":"turn","egress":"proxy"}
 ```
 
 The agent gets placeholder model keys, and the proxy adds the real ones. `--egress-proxy` needs `--sandbox docker`, `gvisor` or `bwrap`, and replaces `--egress`, `--egress-allow`, `--egress-middleware`, `--model-endpoint`, `--inject-model-key` and `--egress-inject-header`. [a2a-serve-sidecar egress proxy protocol](a2a-serve-sidecar-egress-proxy.md) specifies what the proxy gets and answers.
@@ -134,7 +134,7 @@ $ a2a-serve-sidecar --agent claude --workspace dir:$PWD \
     --contact-auth reviewer="Bearer env:REVIEWER_TOKEN" \
     --contact planner=unix:///run/host/planner.sock \
     --listen unix:///tmp/a2a-serve-sidecar.sock
-{"ready":true,"a2a":"unix:///tmp/a2a-serve-sidecar.sock","sandbox":"docker (rootless)","workspace":"dir","egress":"policy","contacts":[{"name":"reviewer","card":"ok"},{"name":"planner","card":"ok"}]}
+{"ready":true,"a2a":"unix:///tmp/a2a-serve-sidecar.sock","sandbox":"docker (rootless)","workspace":"dir","workspace_sync":"turn","egress":"policy","contacts":[{"name":"reviewer","card":"ok"},{"name":"planner","card":"ok"}]}
 ```
 
 A contact is the `https://` URL of an agent card, a loopback `http://` URL, or a `unix://` socket that serves an agent. A loopback `http://` contact gets the host's [loopback token](#loopback-authentication). The value of `--contact-auth` may end in `env:VAR`, which reads the variable `VAR`, or `-`, which reads one line from stdin before the ready line. When stdin carries the loopback token, use `env:VAR`. The agent never sees the value.

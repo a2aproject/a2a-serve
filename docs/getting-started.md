@@ -53,6 +53,8 @@ For `opencode`, run `a2a-serve start opencode --model openrouter/~google/gemini-
 a2a send -a "$(a2a-serve status --url=local)" "What does this project do?"
 ```
 
+Some agents, such as `opencode`, ask before they run a command like `ls`, even for this prompt. The task then waits in `input-required`; approve it as shown below.
+
 Ask for something that changes a file:
 
 ```bash

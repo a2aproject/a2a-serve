@@ -12,7 +12,7 @@ The agent calls other agents with `a2a send`. The server sets these variables fo
 
 | Variable | Value |
 | --- | --- |
-| `A2ACLI_UNIX_SOCKET` | The server's control socket. The `a2a` CLI sends every request through it, whatever the host of the URL. Set on Linux and with `--sandbox local`. |
+| `A2ACLI_UNIX_SOCKET` | A socket of the server for this agent process. The `a2a` CLI sends every request through it, whatever the host of the URL, to reach contacts and peers. Set on Linux and with `--sandbox local`. |
 | `A2ACLI_CREDENTIAL_HELPER` | `host.docker.internal=<path>` on Docker Desktop, where the agent reaches the server over a TCP bridge. The helper script prints the bridge key, and only for that host. |
 | `A2ACLI_TIMEOUT` | `5m`, unless `--env` sets it. |
 
