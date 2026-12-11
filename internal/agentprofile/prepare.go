@@ -194,7 +194,7 @@ func Prepare(ctx context.Context, spec Spec) (*Prepared, error) {
 		warnings = append(warnings, &NestedAgentsWarning{Roots: agentRoots(nested)})
 		spec.Hidden = append(slices.Clone(spec.Hidden), nested...)
 	}
-	ws := Workspace{Dir: spec.Mounts[0].Src, Home: spec.Home}
+	ws := Workspace{Dir: spec.Mounts[0].Src, Src: spec.WorkspaceSrc, Home: spec.Home}
 	if err := spec.Profile.Bootstrap(ws); err != nil {
 		return nil, fmt.Errorf("bootstrapping %s: %w", spec.Profile.Name(), err)
 	}
@@ -504,6 +504,10 @@ func maskMCP(mask string, mounts []Mount) ([]sandboxrt.Mask, error) {
 		return nil, fmt.Errorf("writing %s: %w", mask, err)
 	}
 	file := filepath.Join(mounts[0].Src, projectfiles.MCPFile)
+	// Docker would follow a symlink to put the mask somewhere else.
+	if fi, err := os.Lstat(file); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%s is a symlink, which the agent could repoint to read the project's MCP servers; replace it with the file it points to", file)
+	}
 	if err := writeIfMissing(file, []byte(emptyMCP)); err != nil {
 		return nil, fmt.Errorf("creating %s with no servers, which hides the project's MCP servers from the agent: %w", file, err)
 	}

@@ -132,6 +132,23 @@ func TestLinkSkills(t *testing.T) {
 	}
 }
 
+func TestLinkSkillsReadsTheWorkspaceSource(t *testing.T) {
+	t.Parallel()
+	seen, src, home := t.TempDir(), t.TempDir(), t.TempDir()
+	addSkill(t, seen, ".agents/skills", "original")
+	addSkill(t, src, ".agents/skills", "deploy")
+	ws := Workspace{Dir: seen, Src: src, Home: home}
+
+	if err := LinkSkills(Claude(), ws); err != nil {
+		t.Fatalf("LinkSkills() error = %v", err)
+	}
+
+	want := map[string]string{"deploy": filepath.Join(seen, ".agents/skills/deploy")}
+	if diff := cmp.Diff(want, homeSkills(t, filepath.Join(home, ".claude/skills"))); diff != "" {
+		t.Fatalf("LinkSkills() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestLinkSkillsRemovesGoneSkills(t *testing.T) {
 	t.Parallel()
 	root, home := t.TempDir(), t.TempDir()

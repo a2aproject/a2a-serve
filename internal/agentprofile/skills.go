@@ -15,6 +15,7 @@
 package agentprofile
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"maps"
@@ -50,7 +51,7 @@ func (agy) homeSkillDir() string       { return filepath.Join(".gemini", "config
 
 // LinkSkills links the project skills which p doesn't read from the
 // project into the skill folder of its home, so every harness gets every
-// project skill. It removes the links of skills which are gone, and leaves
+// project skill. It reads the skills in ws.Src and links to them in ws.Dir. It removes the links of skills which are gone, and leaves
 // the skills the user put there alone. The harness can change its home, so
 // symlinks that lead out of it are refused.
 func LinkSkills(p Profile, ws Workspace) (err error) {
@@ -61,7 +62,7 @@ func LinkSkills(p Profile, ws Workspace) (err error) {
 	if !ok {
 		return nil
 	}
-	skills, err := projectfiles.Skills(ws.Dir)
+	skills, err := projectfiles.Skills(cmp.Or(ws.Src, ws.Dir))
 	if err != nil {
 		return err
 	}

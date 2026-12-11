@@ -336,7 +336,11 @@ func (r *Runner) prepare(ctx context.Context, imageProgress, stderr io.Writer, k
 	}
 	if r.rt.isolated() {
 		spec.LockHome = proc.LockHome
-		if spec.PolicyDir, err = r.policies.write(r.cfg.Profile, r.askCommands(), spec.LockHome, r.mcpServerNames()); err != nil {
+		servers := r.mcpServerNames()
+		for _, srv := range env.MCPServers {
+			servers = append(servers, srv.Name)
+		}
+		if spec.PolicyDir, err = r.policies.write(r.cfg.Profile, r.askCommands(), spec.LockHome, servers); err != nil {
 			return nil, err
 		}
 	}
@@ -441,7 +445,7 @@ func (r *Runner) prepare(ctx context.Context, imageProgress, stderr io.Writer, k
 		// A container can still fall back to Docker's network at a later start.
 		forget = r.egress.watch(p.NoBoundary)
 	}
-	seen := spec.Mounts[0].Src
+	seen := &workspacePaths{seen: spec.Mounts[0].Src, dir: att.Dir}
 	r.workspaces.Store(key, seen)
 	detach := r.turns.attach(key, att)
 	stop := func(ctx context.Context) error {
@@ -712,13 +716,20 @@ func (r *Runner) listen(sandboxed bool) (*listeners, error) {
 	return listenTCP(bind, dial)
 }
 
-// workspaceOf returns where the process of key sees its workspace.
-func (r *Runner) workspaceOf(key string) (string, error) {
+// workspacePaths are where a process sees its workspace, and the host
+// directory that holds its files.
+type workspacePaths struct {
+	seen, dir string
+}
+
+// workspaceOf returns the workspace of the process of key.
+func (r *Runner) workspaceOf(key string) (workspacePaths, error) {
 	if ws, ok := r.workspaces.Load(key); ok {
-		return ws.(string), nil
+		return *ws.(*workspacePaths), nil
 	}
 	if len(r.cfg.Options.Mounts) > 0 {
-		return r.cfg.Options.Mounts[0].Src, nil
+		src := r.cfg.Options.Mounts[0].Src
+		return workspacePaths{seen: src, dir: src}, nil
 	}
-	return "", errors.New("no workspace to mount")
+	return workspacePaths{}, errors.New("no workspace to mount")
 }

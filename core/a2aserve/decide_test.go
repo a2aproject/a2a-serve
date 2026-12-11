@@ -124,3 +124,28 @@ func TestDecideToolsPassesTheCall(t *testing.T) {
 		t.Fatalf("decideTools()() passed a wrong call (-want +got) diff = %s", diff)
 	}
 }
+
+func TestAsksCommands(t *testing.T) {
+	t.Parallel()
+	hook := ToolDeciderFunc(func(context.Context, ToolCall) (ToolDecision, bool, error) { return ToolDecision{}, false, nil })
+	tests := []struct {
+		name string
+		ds   []ToolDecider
+		want bool
+	}{
+		{name: "none", want: false},
+		{name: "nil decider", ds: []ToolDecider{nil}, want: false},
+		{name: "rules that deny no command", ds: []ToolDecider{ToolRules{Allow: []string{"command:git *"}, Deny: []string{"edit"}}}, want: false},
+		{name: "rules that deny a command", ds: []ToolDecider{ToolRules{Deny: []string{"command:git push *"}}}, want: true},
+		{name: "rules that deny execute", ds: []ToolDecider{&ToolRules{Deny: []string{"execute"}}}, want: true},
+		{name: "own decider", ds: []ToolDecider{ToolRules{}, hook}, want: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := asksCommands(tc.ds); got != tc.want {
+				t.Fatalf("asksCommands() = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

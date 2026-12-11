@@ -127,11 +127,14 @@ func (s *Server) decideWithRules(ctx context.Context, contextID, user string, ca
 	return s.decider.decide(ctx, contextID, user, call)
 }
 
-// call returns the call of a permission, with the MCP servers of the
-// workspace.
+// call returns the call of a permission, with the MCP servers that the
+// sessions of the agent processes got, or those of the workspace before
+// the agent starts.
 func (s *Server) call(kind, title string, input any) toolrules.Call {
 	var servers []string
-	if mounts, err := s.dir.Mounts(s.rt.Config()); err == nil {
+	if s.engine != nil {
+		servers = s.engine.ToolServers()
+	} else if mounts, err := s.dir.Mounts(s.rt.Config()); err == nil {
 		servers = agentrun.MCPServerNames(mounts[0].Src)
 	}
 	return toolrules.NewCall(kind, title, input, servers)

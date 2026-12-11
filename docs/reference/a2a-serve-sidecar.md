@@ -122,7 +122,7 @@ $ a2a-serve-sidecar --agent opencode --workspace dir:$PWD \
     --tools unix:///run/host/tools.sock --listen unix:///tmp/a2a-serve-sidecar.sock
 ```
 
-The agent sees the host's tools as those of the MCP server `host`. When the host advertises hooks, `a2a-serve-sidecar` asks it about each tool call the agent asks permission for, and tells it the result of each tool call. [Tools endpoint](a2a-serve-sidecar-tools.md) specifies the protocol.
+The agent sees the host's tools as those of the MCP server `host`. When the host advertises hooks, `a2a-serve-sidecar` asks it about each tool call the agent asks permission for, and tells it the result of each tool call. With the `beforeTool` hook, the agent also asks before read-only shell commands, so the host sees every command. [Tools endpoint](a2a-serve-sidecar-tools.md) specifies the protocol.
 
 ## Contacts
 

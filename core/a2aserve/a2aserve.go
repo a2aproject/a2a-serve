@@ -93,7 +93,9 @@ type Config struct {
 	// fails to start with sandbox.ErrNoBoundary.
 	Egress *egress.Boundary
 	// Tools decide tool calls: the first that decides a call answers it.
-	// A call that none decides is asked about.
+	// A call that none decides is asked about. With a decider other than
+	// ToolRules, or ToolRules that deny a command, an agent that runs
+	// read-only shell commands without asking asks about every one.
 	Tools []ToolDecider
 	// Main is what the process of key "" gets: at its start, and for its
 	// turns and sessions.
@@ -327,6 +329,9 @@ func New(ctx context.Context, cfg Config) (*Agent, error) {
 	}
 	if cfg.options != nil {
 		rc.Options = *cfg.options
+	}
+	if rc.Options.AskCommands == nil && asksCommands(cfg.Tools) {
+		rc.Options.AskCommands = func() bool { return true }
 	}
 	if cfg.A2A.TaskStore == nil {
 		cfg.A2A.TaskStore = taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{Authenticator: a2asrv.NewTaskStoreAuthenticator()})

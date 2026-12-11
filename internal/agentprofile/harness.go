@@ -39,6 +39,9 @@ type Workspace struct {
 	// Dir is the workspace directory. It has the same path on the host and
 	// in a sandbox, because ACP sessions are created with it as cwd.
 	Dir string
+	// Src is the host directory with the files of Dir, when a sandbox
+	// mounts another one at Dir; empty means Dir.
+	Src string
 	// Home is the host directory holding the harness home: sessions,
 	// caches and config. Runners which isolate the harness mount it as its home.
 	Home string
