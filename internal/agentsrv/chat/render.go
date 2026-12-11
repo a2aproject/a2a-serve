@@ -202,17 +202,28 @@ func transcriptOf(msg *a2a.Message) (string, bool) {
 	return t, ok
 }
 
-func (rd *renderer) text() string {
+func (rd *renderer) text() string { return rd.textFrom(0) }
+
+// textFrom returns the text from the offset off on, without copying what
+// comes before it, which the user has seen in earlier messages.
+func (rd *renderer) textFrom(off int) string {
 	var sb strings.Builder
+	pos := 0
+	add := func(s string) {
+		if pos+len(s) > off {
+			sb.WriteString(s[max(off-pos, 0):])
+		}
+		pos += len(s)
+	}
 	for _, a := range rd.artifacts {
 		// Artifacts of files only, such as a voice reply, add no text.
 		if a.text.Len() == 0 {
 			continue
 		}
-		if sb.Len() > 0 {
-			sb.WriteString("\n\n")
+		if pos > 0 {
+			add("\n\n")
 		}
-		sb.WriteString(a.text.String())
+		add(a.text.String())
 	}
 	return sb.String()
 }
@@ -238,12 +249,12 @@ func (rd *renderer) flush(ctx context.Context, force bool) {
 		}
 	}
 	rd.mu.Lock()
-	done, text, progress := rd.done, rd.text(), rd.progress
+	done, tail, progress := rd.done, rd.textFrom(rd.segStart), rd.progress
 	rd.mu.Unlock()
 	if done {
 		return
 	}
-	rd.showLocked(ctx, text, progress, force)
+	rd.showLocked(ctx, tail, progress, force)
 }
 
 // schedule flushes again after wait, unless a flush is already scheduled.
@@ -262,13 +273,14 @@ func (rd *renderer) schedule(ctx context.Context, wait time.Duration) {
 }
 
 // showLocked edits or sends the streaming message, starting a new message
-// when the text outgrows the messenger's limit. It returns the offset in the
-// text from which the user doesn't see the current text, or -1. A reliable
-// call retries what the messenger refused.
-func (rd *renderer) showLocked(ctx context.Context, text, progress string, reliable bool) int {
+// when the text outgrows the messenger's limit. tail is the text from the
+// start of the streaming message on. It returns the offset in the text from
+// which the user doesn't see the current text, or -1. A reliable call
+// retries what the messenger refused.
+func (rd *renderer) showLocked(ctx context.Context, tail, progress string, reliable bool) int {
 	limit := max(rd.caps.MaxText-200, rd.caps.MaxText/2, 1)
-	for len(text)-rd.segStart > limit {
-		seg := text[rd.segStart:]
+	for len(tail) > limit {
+		seg := tail
 		cut := strings.LastIndex(seg[:limit], "\n")
 		if cut < limit/2 {
 			cut = len(messenger.Truncate(seg, limit))
@@ -280,9 +292,10 @@ func (rd *renderer) showLocked(ctx context.Context, text, progress string, relia
 			rd.lostFrom = rd.segStart
 		}
 		rd.segStart += cut
+		tail = tail[cut:]
 		rd.ref, rd.lastShown = messenger.Ref{}, ""
 	}
-	display := text[rd.segStart:]
+	display := tail
 	if progress != "" {
 		if display != "" {
 			display += "\n\n"
@@ -387,7 +400,7 @@ func (rd *renderer) final(ctx context.Context, st a2a.TaskStatus) {
 
 	lost := -1
 	if rd.caps.Stream {
-		lost = rd.showLocked(ctx, text, "", true)
+		lost = rd.showLocked(ctx, text[min(rd.segStart, len(text)):], "", true)
 	}
 	if !rd.caps.Stream && text != "" {
 		rd.send(ctx, text)

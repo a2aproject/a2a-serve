@@ -58,7 +58,9 @@ type ChatTurns struct {
 	budget     Budget
 	// downloads holds a place for each message being prepared.
 	downloads chan struct{}
-	config    func() *agentdir.Config
+	// guestFiles limits the attachments that guests' messages hold.
+	guestFiles *GuestFiles
+	config     func() *agentdir.Config
 	// turnsEnded returns once the turns that a stop ended stored their
 	// final events.
 	turnsEnded func(context.Context)
@@ -85,6 +87,9 @@ type ChatTurnsDeps struct {
 	// Budget is the budget of guests, which is checked before
 	// their attachments are downloaded.
 	Budget Budget
+	// GuestFiles limits the attachments that guests' messages hold while
+	// they wait for and run their turns.
+	GuestFiles *GuestFiles
 	// Posted are the turns posted into contexts, waiting to be sent.
 	Posted *PostedTurns
 	// Config returns the current config of the agent.
@@ -130,6 +135,7 @@ func NewChatTurns(deps ChatTurnsDeps) *ChatTurns {
 		unattended: deps.Unattended,
 		budget:     deps.Budget,
 		downloads:  make(chan struct{}, maxDownloads),
+		guestFiles: deps.GuestFiles,
 		posted:     deps.Posted,
 		config:     deps.Config,
 		turnsEnded: deps.TurnsEnded,
@@ -289,6 +295,17 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 	if in.Prepare != nil && !c.prepare(ctx, ch, &in, p) {
 		return
 	}
+	releaseFiles, ok := c.takeGuestFiles(ctx, ch, in, p)
+	if !ok {
+		return
+	}
+	// The files are given back when the turn that took the message ends.
+	ownFiles := true
+	defer func() {
+		if ownFiles {
+			releaseFiles()
+		}
+	}()
 	// A message that started a conversation of its own, such as a Discord
 	// thread, waits in that conversation's line from now on.
 	if in.Conv != arrivedIn {
@@ -321,10 +338,16 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 		return
 	}
 
-	batch := c.queue.waitTurn(t, &waitingMessage{in: in, p: p})
+	batch := c.queue.waitTurn(t, &waitingMessage{in: in, p: p, releaseFiles: releaseFiles})
 	if batch == nil {
+		ownFiles = false
 		return
 	}
+	defer func() {
+		for _, m := range batch[1:] {
+			m.releaseFiles()
+		}
+	}()
 	last := batch[len(batch)-1].in
 	if ctx.Err() != nil {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.stopGrace())
@@ -364,6 +387,9 @@ func (c *ChatTurns) handle(ctx context.Context, in messenger.Inbound, t *convTic
 type waitingMessage struct {
 	in messenger.Inbound
 	p  auth.Principal
+	// releaseFiles gives back what the message's attachments hold of the
+	// guests' budget, or does nothing.
+	releaseFiles func()
 }
 
 // joins reports whether next may reach the agent in the same turn as m:
@@ -418,6 +444,33 @@ func (c *ChatTurns) prepare(ctx context.Context, ch messenger.Messenger, in *mes
 	}
 	c.reply(ctx, ch, *in, notice)
 	return in.Text != "" || len(in.Files) > 0
+}
+
+// takeGuestFiles charges the attachments of a guest's message to the
+// budget of guests' files. It reports false, and tells the sender, if the
+// message is refused.
+func (c *ChatTurns) takeGuestFiles(ctx context.Context, ch messenger.Messenger, in messenger.Inbound, p auth.Principal) (func(), bool) {
+	var size int64
+	for _, f := range in.Files {
+		size += int64(len(f.Data))
+	}
+	if p.Role != auth.RoleGuest || size == 0 {
+		return func() {}, true
+	}
+	release, err := c.guestFiles.take(ctx, in.Messenger+"\x00"+in.Identity, size)
+	switch {
+	case errors.Is(err, errGuestFilesTooLarge):
+		over := (&messenger.TooLargeError{Limit: c.guestFiles.perGuest}).Over()
+		c.reply(ctx, ch, in, "⚠ Your attachments add up to "+over+", so I ignored your message.")
+		return nil, false
+	case errors.Is(err, errGuestFilesOwn):
+		c.reply(ctx, ch, in, "⚠ Your earlier attachments still wait for the agent, so I ignored this message. Send it again once the agent answers.")
+		return nil, false
+	case err != nil:
+		c.reply(ctx, ch, in, "⚠ The agent is busy with other guests' attachments, so I ignored your message. Try again in a few minutes.")
+		return nil, false
+	}
+	return release, true
 }
 
 // canContinue reports whether p's message continues the task: p started it
