@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
 	"net/http"
@@ -1121,6 +1122,10 @@ func postWebhook(ctx context.Context, rt http.RoundTripper, node store.Node, wak
 		return withoutURL(err)
 	}
 	defer func() {
+		// Reading a short body lets the connection serve the next wake.
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10)); err != nil {
+			slog.Debug("reading webhook response", "error", err)
+		}
 		if err := resp.Body.Close(); err != nil {
 			slog.Debug("closing webhook response", "error", err)
 		}

@@ -579,12 +579,10 @@ func TestWakeLastErrorIsGeneric(t *testing.T) {
 func TestWakesReuseTheConnectionToTheWebhook(t *testing.T) {
 	t.Parallel()
 	var conns atomic.Int32
-	woken := make(chan struct{}, 2)
 	hook := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, err := io.Copy(io.Discard, r.Body); err != nil {
 			t.Errorf("reading the wake error = %v", err)
 		}
-		woken <- struct{}{}
 	}))
 	hook.Config.ConnState = func(_ net.Conn, s http.ConnState) {
 		if s == http.StateNew {
@@ -601,12 +599,29 @@ func TestWakesReuseTheConnectionToTheWebhook(t *testing.T) {
 	t.Cleanup(h.Stop)
 
 	for range 2 {
-		h.wake("grok", mailboxapi.Envelope{Kind: mailboxapi.KindPing})
-		<-woken
+		entry := h.wake("grok", mailboxapi.Envelope{Kind: mailboxapi.KindPing})
+		waitDelivered(t, h, entry)
 	}
 
 	if got := conns.Load(); got != 1 {
 		t.Fatalf("connections to the webhook = %d, want 1", got)
+	}
+}
+
+func waitDelivered(t *testing.T, h *Host, entry *inboxEntry) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h.mu.Lock()
+		delivered, lastErr := entry.Delivered, entry.LastError
+		h.mu.Unlock()
+		if delivered {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wake not delivered within 10s, last error %q", lastErr)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
