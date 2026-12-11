@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build linux
+
 // Command probe runs in the containers of the tests of the sandbox package
 // and prints, one line per argument, what it finds: "read:<path>" prints
 // the file, "write:<path>" whether creating it works, "ls:<dir>" its
