@@ -279,6 +279,12 @@ func (g *guard) DeleteTaskPushConfig(ctx context.Context, req *a2a.DeleteTaskPus
 	return g.RequestHandler.DeleteTaskPushConfig(ctx, req)
 }
 
+// GetExtendedAgentCard refuses: the agent reads the contact's card that the
+// proxy serves, without the contact's own interfaces.
+func (g *guard) GetExtendedAgentCard(context.Context, *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
+	return nil, a2a.ErrExtendedCardNotConfigured
+}
+
 // record notes that this conversation started a task.
 func (g *guard) record(ctx context.Context, id a2a.TaskID, contextID string) {
 	c := Call{Contact: g.contact, TaskID: id, ContextID: contextID}

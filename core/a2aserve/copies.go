@@ -28,11 +28,11 @@ import (
 // Errors of [Copies]. They are the errors the copying returns, wrapped with
 // the reason.
 var (
-	// ErrWorkspaceTooLarge is returned for a directory over the limits of a
-	// copy.
+	// ErrWorkspaceTooLarge is wrapped by the error of a directory over the
+	// limits of a copy.
 	ErrWorkspaceTooLarge = workspaces.ErrTooLarge
-	// ErrTooManyCopies is returned for a new copy once Copies keeps the
-	// most it may.
+	// ErrTooManyCopies is wrapped by the error of a new copy once Copies
+	// keeps the most it may.
 	ErrTooManyCopies = workspaces.ErrTooMany
 )
 
@@ -42,7 +42,7 @@ type CopyOptions struct {
 	// after it: the key with the characters outside letters, digits, "." and
 	// "-" replaced by "_", cut to 40 characters, and the first 16 hex digits
 	// of its SHA-256 hash. Keys that differ in any character get different
-	// directories.
+	// directories. Attach fails without one.
 	Dir string
 	// MaxBytes bounds the size of the regular files of a copy, MaxEntries
 	// its files, directories and symlinks, and MaxCopies the copies in Dir.
@@ -68,9 +68,9 @@ func Copies(src string, opts CopyOptions) Workspace {
 }
 
 // EmptyDir returns the workspace that gives each key an empty directory
-// under dir, named as the copies of Copies are. The process sees it at the path at,
-// or at its place on the host if at is empty. Release marks the directory as
-// used and keeps it.
+// under dir, named as the copies of Copies are; Attach fails without dir.
+// The process sees it at the path at, or at its place on the host if at is
+// empty. Release marks the directory as used and keeps it.
 func EmptyDir(dir string, at string) Workspace {
 	return &privateWorkspace{
 		engine: workspaces.NewCopies(dir),
@@ -95,8 +95,8 @@ type keyLock struct {
 }
 
 func (p *privateWorkspace) Attach(ctx context.Context, key string) (Attachment, error) {
-	if key == "" {
-		return Attachment{}, errors.New("a2aserve: empty workspace key")
+	if p.engine.Root == "" {
+		return Attachment{}, errors.New("a2aserve: the workspace has no directory to keep its copies in")
 	}
 	name := dirName(key)
 	unlock := p.lock(name)

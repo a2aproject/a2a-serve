@@ -144,6 +144,8 @@ func errno(err error) syscall.Errno {
 		return syscall.EACCES
 	case errors.Is(err, fs.ErrInvalid):
 		return syscall.EINVAL
+	case errors.Is(err, fsys.ErrFull):
+		return syscall.ENOSPC
 	case errors.Is(err, context.Canceled):
 		return syscall.EINTR
 	}

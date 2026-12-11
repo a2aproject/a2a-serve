@@ -402,6 +402,8 @@ func fail(w http.ResponseWriter, op, path string, err error) {
 	switch {
 	case code == codeBusy:
 		msg = errBusy.Error()
+	case code == codeFull:
+		msg = ErrFull.Error()
 	case status == http.StatusServiceUnavailable:
 		msg = "the request timed out or was canceled"
 	}

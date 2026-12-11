@@ -278,6 +278,31 @@ func TestStaticRefreshesCards(t *testing.T) {
 	})
 }
 
+func TestStaticRefreshesCardsAfterTheContextOfNewEnds(t *testing.T) {
+	t.Parallel()
+	fc := startTLSContact(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := NewStatic(ctx, StaticConfig{Contacts: []Entry{{Name: "reviewer", URL: fc.URL}}, Transport: fc.srv.Client().Transport, Refresh: 10 * time.Millisecond, Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatalf("NewStatic() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Static.Close() error = %v", err)
+		}
+	})
+	cancel()
+	card := fakeCard(fc.URL)
+	card.Description = "Plans work."
+
+	fc.setCard(card)
+
+	waitFor(t, "the new card", func() bool {
+		st := s.Status()[0]
+		return st.Card != nil && st.Card.Description == "Plans work."
+	})
+}
+
 func TestStaticRefusesUnknownNames(t *testing.T) {
 	t.Parallel()
 	s, _ := newTestStatic(t, StaticConfig{})

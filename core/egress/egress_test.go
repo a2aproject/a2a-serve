@@ -293,6 +293,7 @@ func TestOpenRefusesInvalidCredentials(t *testing.T) {
 		{name: "IP address", cred: egress.Header{Host: "10.0.0.1", Name: "X-Key", Value: "v"}, want: "IP address"},
 		{name: "reserved header", cred: egress.Header{Host: "api.test", Name: "Host", Value: "v"}, want: "can't set the header Host"},
 		{name: "line break", cred: egress.Header{Host: "api.test", Name: "X-Key", Value: "a\nb"}, want: "can't carry"},
+		{name: "nil", cred: nil, want: "nil credential"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -301,6 +302,28 @@ func TestOpenRefusesInvalidCredentials(t *testing.T) {
 				t.Fatalf("Boundary.Open(%+v) error = %v, want one that says %q", tc.cred, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestOpenRefusesCredentialsInUnrestrictedMode(t *testing.T) {
+	t.Parallel()
+	b := newBoundary(t, func() egress.Policy { return egress.Policy{Mode: egress.ModeUnrestricted} }, nil)
+	if _, err := b.Open("agent", "", egress.ModelKey{Provider: "anthropic", Key: "k"}); err == nil || !strings.Contains(err.Error(), "unrestricted") {
+		t.Fatalf("Boundary.Open() with a credential error = %v, want one that says %q", err, "unrestricted")
+	}
+	ep, err := b.Open("agent", "")
+	if err != nil {
+		t.Fatalf("Boundary.Open() without credentials error = %v", err)
+	}
+	if err := ep.Close(); err != nil {
+		t.Fatalf("Endpoint.Close() error = %v", err)
+	}
+}
+
+func TestPolicyRouterRefusesNilCredential(t *testing.T) {
+	t.Parallel()
+	if _, err := (egress.Policy{}).Router(nil); err == nil {
+		t.Fatal("Policy.Router(nil) error = nil, want one")
 	}
 }
 

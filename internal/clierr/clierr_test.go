@@ -67,6 +67,18 @@ func TestClassify(t *testing.T) {
 			wantExit: 2,
 		},
 		{
+			name:     "no agent directory",
+			err:      fmt.Errorf("finding the agent: %w", noAgent{}),
+			wantCode: CodeNoAgent,
+			wantExit: 7,
+		},
+		{
+			name:     "invalid request that says its fix",
+			err:      agenterr.InvalidWithFix("KEY is used by --inject-header; run `a2a-serve config unset inject-header` first"),
+			wantCode: CodeUsage,
+			wantExit: 2,
+		},
+		{
 			name:     "conflicting request",
 			err:      agenterr.Conflictf("anna is already paired"),
 			wantCode: CodeUsage,
@@ -195,6 +207,15 @@ func TestClassifyHint(t *testing.T) {
 			err:  &fs.PathError{Op: "open", Path: "/a/nope", Err: syscall.ENOENT},
 		},
 		{
+			name: "invalid request",
+			err:  agenterr.Invalidf("unknown messenger %s", "irc"),
+			want: UsageHint,
+		},
+		{
+			name: "invalid request that says its fix",
+			err:  fmt.Errorf("config unset: %w", agenterr.InvalidWithFix("KEY is used by a sandbox rule; edit it with `a2a-serve config edit` first")),
+		},
+		{
 			name: "file without permission",
 			err:  fmt.Errorf("reading the config: %w", &fs.PathError{Op: "open", Path: existing, Err: syscall.EACCES}),
 			want: "check the permissions of " + existing + " and the directories above it",
@@ -214,6 +235,11 @@ func TestClassifyHint(t *testing.T) {
 		})
 	}
 }
+
+type noAgent struct{}
+
+func (noAgent) Error() string        { return "no agent here" }
+func (noAgent) Is(target error) bool { return target == agenterr.ErrNoAgent }
 
 func TestClassifyWrapped(t *testing.T) {
 	t.Parallel()

@@ -161,6 +161,10 @@ func TestGuardRefusesWhatTheConversationDidNotStart(t *testing.T) {
 			}
 			return nil
 		}},
+		{name: "get the extended card", contextID: "c1", wantErr: a2a.ErrExtendedCardNotConfigured, call: func(g a2asrv.RequestHandler) error {
+			_, err := g.GetExtendedAgentCard(ctx, &a2a.GetExtendedAgentCardRequest{})
+			return err
+		}},
 		{name: "stream into another conversation's context", contextID: "c2", wantErr: a2a.ErrUnauthorized, call: func(g a2asrv.RequestHandler) error {
 			for _, err := range g.SendStreamingMessage(ctx, message("", "r1")) {
 				return err
@@ -203,6 +207,33 @@ func TestGuardRefusesTaskOfAnotherAgent(t *testing.T) {
 
 	if !errors.Is(err, a2a.ErrTaskNotFound) {
 		t.Fatalf("guard.GetTask() of a task started at another agent error = %v, want %v", err, a2a.ErrTaskNotFound)
+	}
+}
+
+func TestGuardOfAnEmptyTargetFails(t *testing.T) {
+	t.Parallel()
+	p, err := New(Config{Turns: noTurns{}, Directory: noDirectory{}, Calls: newMemoryCalls()})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	for name, target := range map[string]Target{"zero": {}, "nil client": Client(nil, nil), "nil remote": Remote(nil), "nil local": Local(nil)} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			g := p.Guard(Turn{ContextID: "c1"}, "coder", target)
+
+			_, err := g.SendMessage(context.Background(), message("", ""))
+
+			if err == nil {
+				t.Fatal("guard.SendMessage() to an empty target error = nil, want one")
+			}
+		})
+	}
+}
+
+func TestDialAnEmptyTargetFails(t *testing.T) {
+	t.Parallel()
+	if _, err := Dial(context.Background(), Turn{}, Target{}, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("yes"))); err == nil {
+		t.Fatal("Dial() to an empty target error = nil, want one")
 	}
 }
 

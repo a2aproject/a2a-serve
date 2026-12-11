@@ -223,6 +223,15 @@ func TestCopiesLimits(t *testing.T) {
 	}
 }
 
+func TestCopiesTooManyNamesTheLimit(t *testing.T) {
+	t.Parallel()
+	w := a2aserve.Copies(t.TempDir(), a2aserve.CopyOptions{Dir: newRoot(t), MaxCopies: 1})
+	attach(t, w, "a")
+	if _, err := w.Attach(context.Background(), "b"); err == nil || !strings.Contains(err.Error(), " 1 ") {
+		t.Fatalf("Attach() over MaxCopies error = %v, want one that names the limit 1", err)
+	}
+}
+
 func TestCopiesFailedCopyLeavesNone(t *testing.T) {
 	t.Parallel()
 	src := t.TempDir()
@@ -276,7 +285,7 @@ func TestCopiesMissingSource(t *testing.T) {
 	}
 }
 
-func TestAttachEmptyKey(t *testing.T) {
+func TestAttachKeyOfMain(t *testing.T) {
 	t.Parallel()
 	for name, w := range map[string]a2aserve.Workspace{
 		"copies": a2aserve.Copies(t.TempDir(), a2aserve.CopyOptions{Dir: newRoot(t)}),
@@ -284,8 +293,24 @@ func TestAttachEmptyKey(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			if a, err := w.Attach(context.Background(), ""); err == nil {
-				t.Fatalf("Attach() = %+v, nil, want an error", a)
+			main := attach(t, w, "")
+			if other := attach(t, w, "a"); other.Dir == main.Dir {
+				t.Fatalf("Attach(%q).Dir = %q, want a directory other than the one of the key \"\"", "a", other.Dir)
+			}
+		})
+	}
+}
+
+func TestAttachWithoutDir(t *testing.T) {
+	t.Parallel()
+	for name, w := range map[string]a2aserve.Workspace{
+		"copies": a2aserve.Copies(t.TempDir(), a2aserve.CopyOptions{}),
+		"empty":  a2aserve.EmptyDir("", ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := w.Attach(context.Background(), "a"); err == nil || !strings.Contains(err.Error(), "directory") {
+				t.Fatalf("Attach() error = %v, want one that says the workspace has no directory", err)
 			}
 		})
 	}

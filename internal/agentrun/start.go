@@ -597,6 +597,9 @@ func (r *Runner) egressSandbox(spec *agentprofile.Spec, custom *sandbox.Spec, ke
 	eg := r.egressSettings()
 	spec.EgressMode, spec.EgressAllow, spec.Inject = eg.Mode, eg.Allow, eg.Inject
 	if r.cfg.Egress == nil {
+		if len(env.Credentials) > 0 {
+			return nil, errors.New("the credentials need an egress boundary, and the agent has none")
+		}
 		return func() error { return nil }, nil
 	}
 	ep, err := r.cfg.Egress.Open(env.Name, key, env.Credentials...)
