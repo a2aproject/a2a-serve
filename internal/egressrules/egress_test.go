@@ -246,25 +246,24 @@ func TestLimitResponses(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tc.contentType)
-				body := tc.body
-				if tc.flushAfter != "" {
-					for _, part := range strings.SplitAfter(body, tc.flushAfter) {
-						if _, err := io.WriteString(w, part); err != nil {
-							t.Errorf("writing the response: %v", err)
-						}
+				var parts []string
+				switch {
+				case tc.flushAfter != "":
+					parts = strings.SplitAfter(tc.body, tc.flushAfter)
+				case tc.chunked:
+					parts = []string{tc.body[:1], tc.body[1:]}
+				default:
+					parts = []string{tc.body}
+				}
+				for _, part := range parts {
+					// The client hangs up once a response is over the limit.
+					if _, err := io.WriteString(w, part); err != nil {
+						t.Logf("writing the response: %v", err)
+						return
+					}
+					if len(parts) > 1 {
 						w.(http.Flusher).Flush()
 					}
-					return
-				}
-				if tc.chunked {
-					if _, err := io.WriteString(w, body[:1]); err != nil {
-						t.Errorf("writing the response: %v", err)
-					}
-					w.(http.Flusher).Flush()
-					body = body[1:]
-				}
-				if _, err := io.WriteString(w, body); err != nil {
-					t.Errorf("writing the response: %v", err)
 				}
 			}))
 			t.Cleanup(srv.Close)
