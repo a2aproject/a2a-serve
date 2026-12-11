@@ -75,6 +75,7 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 
 ### Performance
 
+- **`GET /mailbox/api/inbox` loads the whole task of each listed wake to read its message** (from #697: `loadMessages` in `internal/agentsrv/nodes/nodes.go`). The inbox lists at most 200 wakes, each task is read once per request, and the members' request limits bound how often a node asks. The inbox no longer keeps message bodies in memory, which was the larger cost. Reading one message needs a store query over event and snapshot JSON.
 - **The event bus subscription queue has no bound** (`internal/agentsrv/executor.go:504-533`). The length of one task bounds it.
 - **The `localsrv` test servers keep tasks and output in memory.** They are for development only.
 - **SQLite `auto_vacuum` is off.** SQLite reuses freed pages, so the file stops growing after the first prune.

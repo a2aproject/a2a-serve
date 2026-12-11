@@ -24,9 +24,8 @@ import (
 	"strconv"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"github.com/a2aproject/a2a-go/v2/errordetails"
 
-	"github.com/a2aproject/a2a-serve/internal/jsonhttp"
+	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 )
 
 // a2aProtocol is the transport of an A2A route. It decides the shape of
@@ -47,51 +46,10 @@ func protocolOf(r *http.Request) a2aProtocol {
 	return protocolREST
 }
 
-// a2aCodes are the JSON-RPC code and the google.rpc.Status name of the
-// errors the A2A routes answer themselves, as a2a-go maps them.
-var a2aCodes = map[error]struct {
-	jsonrpc int
-	status  string
-}{
-	a2a.ErrUnauthenticated: {jsonrpc: -31401, status: "UNAUTHENTICATED"},
-	a2a.ErrUnauthorized:    {jsonrpc: -31403, status: "PERMISSION_DENIED"},
-	a2a.ErrInvalidRequest:  {jsonrpc: -32600, status: "INVALID_ARGUMENT"},
-	a2a.ErrInternalError:   {jsonrpc: -32603, status: "INTERNAL"},
-}
-
-type rpcErrorResponse struct {
-	JSONRPC string   `json:"jsonrpc"`
-	ID      any      `json:"id"`
-	Error   rpcError `json:"error"`
-}
-
-type rpcError struct {
-	Code    int                   `json:"code"`
-	Message string                `json:"message"`
-	Data    []*errordetails.Typed `json:"data"`
-}
-
-type restErrorResponse struct {
-	Error restError `json:"error"`
-}
-
-type restError struct {
-	Code    int                   `json:"code"`
-	Status  string                `json:"status"`
-	Message string                `json:"message"`
-	Details []*errordetails.Typed `json:"details"`
-}
-
-// writeError answers with status and an A2A error of kind, one of
-// [a2aCodes], so that A2A clients show msg.
+// writeError answers with status and an A2A error of kind, one of the
+// kinds [a2aerr.WriteHTTP] takes, so that A2A clients show msg.
 func (p a2aProtocol) writeError(w http.ResponseWriter, status int, kind error, msg string) {
-	codes := a2aCodes[kind]
-	info := []*errordetails.Typed{errordetails.NewErrorInfo(a2a.ErrorReason(kind), a2a.ProtocolDomain, nil)}
-	if p == protocolJSONRPC {
-		jsonhttp.Write(w, status, rpcErrorResponse{JSONRPC: "2.0", Error: rpcError{Code: codes.jsonrpc, Message: msg, Data: info}})
-		return
-	}
-	jsonhttp.Write(w, status, restErrorResponse{Error: restError{Code: status, Status: codes.status, Message: msg, Details: info}})
+	a2aerr.WriteHTTP(w, p == protocolJSONRPC, status, kind, msg)
 }
 
 // tooLarge answers a request body over the limit.

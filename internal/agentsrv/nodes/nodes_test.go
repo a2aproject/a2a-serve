@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/auth"
 	"github.com/a2aproject/a2a-serve/internal/egressrules"
 	"github.com/a2aproject/a2a-serve/internal/mailboxapi"
+	"github.com/a2aproject/a2a-serve/internal/network"
 	"github.com/a2aproject/a2a-serve/internal/store"
 	"github.com/a2aproject/a2a-serve/internal/store/storetest"
 )
@@ -676,5 +678,264 @@ func TestHandlePeers(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("handlePeers() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func sendMessage(t *testing.T, h *Host, p auth.Principal, msg *a2a.Message) (*a2a.Task, error) {
+	t.Helper()
+	ctx := auth.WithPrincipal(t.Context(), p)
+	res, err := h.Handler("grok").SendMessage(ctx, &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
+	if err != nil {
+		return nil, err
+	}
+	task, ok := res.(*a2a.Task)
+	if !ok {
+		t.Fatalf("SendMessage() = %T, want a task", res)
+	}
+	return task, nil
+}
+
+func TestEventIsSavedWhenAnswered(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	task, err := sendMessage(t, h, auth.Owner(), a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+	if err != nil {
+		t.Fatalf("SendMessage() error = %v", err)
+	}
+	const steps = 50
+	for i := range steps {
+		if code, _ := postEvent(t, h, "grok", task.ID, mailboxapi.Event{State: "working", Text: fmt.Sprintf("step %d", i)}); code != http.StatusOK {
+			t.Fatalf("handleEvent() status = %d, want %d", code, http.StatusOK)
+		}
+	}
+	if code, _ := postEvent(t, h, "grok", task.ID, mailboxapi.Event{State: "completed", Text: "done"}); code != http.StatusOK {
+		t.Fatalf("handleEvent() status = %d, want %d", code, http.StatusOK)
+	}
+
+	got, err := h.tasks(t.Context(), "grok").Get(auth.WithPrincipal(t.Context(), auth.Owner()), task.ID)
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if got.Task.Status.State != a2a.TaskStateCompleted || len(got.Task.Artifacts) != 1 || len(got.Task.History) != steps+1 {
+		t.Fatalf("Get() = state %v, %d artifacts, %d messages, want %v, 1 artifact, %d messages", got.Task.Status.State, len(got.Task.Artifacts), len(got.Task.History), a2a.TaskStateCompleted, steps+1)
+	}
+}
+
+func TestNodeCallerChecks(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	anna := auth.Principal{ID: "pair:anna", Role: auth.RoleMember}
+	ownerTask, err := sendMessage(t, h, auth.Owner(), a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+	if err != nil {
+		t.Fatalf("SendMessage() as owner error = %v", err)
+	}
+	annaTask, err := sendMessage(t, h, anna, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hi")))
+	if err != nil {
+		t.Fatalf("SendMessage() as member error = %v", err)
+	}
+	inContext := func(contextID string) *a2a.Message {
+		msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("more"))
+		msg.ContextID = contextID
+		return msg
+	}
+	toTask := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("more"))
+	toTask.TaskID = ownerTask.ID
+	tests := []struct {
+		name    string
+		caller  auth.Principal
+		msg     *a2a.Message
+		wantErr error
+	}{
+		{name: "member in another caller's conversation", caller: anna, msg: inContext(ownerTask.ContextID), wantErr: a2a.ErrUnauthorized},
+		{name: "member to another caller's running task", caller: anna, msg: toTask, wantErr: a2a.ErrTaskNotFound},
+		{name: "member past the hop limit", caller: auth.Principal{ID: "pair:anna", Role: auth.RoleMember, Identity: auth.Identity{Hops: auth.MaxHops + 1}}, msg: inContext(""), wantErr: a2a.ErrUnauthorized},
+		{name: "member in own conversation", caller: anna, msg: inContext(annaTask.ContextID)},
+		{name: "owner in a member's conversation", caller: auth.Owner(), msg: inContext(annaTask.ContextID)},
+		{name: "hosting agent in another caller's conversation", caller: auth.Principal{ID: "agent:assistant", Role: auth.RoleMember, Identity: auth.Identity{Network: network.ListenerHarness}}, msg: inContext(ownerTask.ContextID)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := sendMessage(t, h, tc.caller, tc.msg)
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil) != (err == nil) {
+				t.Fatalf("SendMessage() error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// readRecorder is a request body that records whether it was read.
+type readRecorder struct {
+	r    io.Reader
+	read atomic.Bool
+}
+
+func (b *readRecorder) Read(p []byte) (int, error) {
+	b.read.Store(true)
+	return b.r.Read(p)
+}
+
+func TestNodeRefusesCallersBeforeReadingTheBody(t *testing.T) {
+	t.Parallel()
+	st := storetest.Open(t)
+	if err := st.PutNode(t.Context(), store.Node{ID: "grok", Name: "grok", Webhook: unreachableWebhook, Secret: "s"}); err != nil {
+		t.Fatalf("store.PutNode() error = %v", err)
+	}
+	h := New(t.Context(), Config{
+		Store:   st,
+		Viewer:  viewer,
+		Runtime: agentdir.NewRuntime(agentdir.Dir{}, &agentdir.Config{Name: "assistant"}, nil),
+		BaseURL: func() string { return "https://assistant.example.com" },
+		A2ARoute: func(_ string, admit func(http.Handler) http.Handler, next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				p := auth.Principal{ID: r.Header.Get("X-Caller"), Role: r.Header.Get("X-Role")}
+				read := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if _, err := io.ReadAll(r.Body); err != nil {
+						t.Errorf("reading the body error = %v", err)
+					}
+					next.ServeHTTP(w, r)
+				})
+				admit(read).ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), p)))
+			})
+		},
+		WebhookRetries: []time.Duration{0},
+	})
+	t.Cleanup(h.Stop)
+	mux := http.NewServeMux()
+	h.Register(mux, "private", func(*http.Request) string { return "https://assistant.example.com" }, func(_ string, h http.Handler) http.Handler { return h })
+	tests := []struct {
+		name       string
+		path       string
+		role       string
+		wantStatus string
+	}{
+		{name: "guest over JSON-RPC", path: "/n/grok/", role: auth.RoleGuest},
+		{name: "member of a node that isn't advertised over REST", path: "/n/grok/message:send", role: auth.RoleMember, wantStatus: "PERMISSION_DENIED"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const msg = `{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"m","role":"ROLE_USER","parts":[{"text":"hi"}]}}}`
+			body := &readRecorder{r: strings.NewReader(msg)}
+			r := httptest.NewRequest(http.MethodPost, tc.path, body)
+			r.ContentLength = int64(len(msg))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Caller", "pair:anna")
+			r.Header.Set("X-Role", tc.role)
+			w := httptest.NewRecorder()
+
+			mux.ServeHTTP(w, r)
+
+			if w.Code != http.StatusForbidden || w.Header().Get("Connection") != "close" {
+				t.Fatalf("POST %s = %d, Connection %q, want %d, close: %s", tc.path, w.Code, w.Header().Get("Connection"), http.StatusForbidden, w.Body)
+			}
+			if body.read.Load() {
+				t.Fatalf("POST %s read the body of a caller who may not call the node", tc.path)
+			}
+			if !strings.Contains(w.Body.String(), errNodeCaller) || !strings.Contains(w.Body.String(), tc.wantStatus) {
+				t.Fatalf("POST %s body = %s, want %q and %q", tc.path, w.Body, errNodeCaller, tc.wantStatus)
+			}
+		})
+	}
+}
+
+func TestEventIdempotencyKeyLimits(t *testing.T) {
+	t.Parallel()
+	h := New(t.Context(), Config{})
+	w := openTask(t, h, "t1")
+	defer h.closeTask("t1", w)
+	go func() {
+		for {
+			select {
+			case d := <-w.events:
+				d.result <- nil
+			case <-w.done:
+				return
+			}
+		}
+	}()
+	if code, _ := postEvent(t, h, "grok", "t1", mailboxapi.Event{IdempotencyKey: strings.Repeat("k", a2alimit.MaxID+1), State: "working"}); code != http.StatusBadRequest {
+		t.Fatalf("handleEvent() with a long key status = %d, want %d", code, http.StatusBadRequest)
+	}
+	key := func(i int) string { return fmt.Sprintf("k%d", i) }
+	for i := range maxTurnKeys + 1 {
+		if code, _ := postEvent(t, h, "grok", "t1", mailboxapi.Event{IdempotencyKey: key(i), State: "working"}); code != http.StatusOK {
+			t.Fatalf("handleEvent(%s) status = %d, want %d", key(i), code, http.StatusOK)
+		}
+	}
+	if _, res := postEvent(t, h, "grok", "t1", mailboxapi.Event{IdempotencyKey: key(maxTurnKeys), State: "working"}); !res.Duplicate {
+		t.Fatalf("handleEvent() with the newest key Duplicate = false, want true")
+	}
+	if _, res := postEvent(t, h, "grok", "t1", mailboxapi.Event{IdempotencyKey: key(0), State: "working"}); res.Duplicate {
+		t.Fatalf("handleEvent() with an evicted key Duplicate = true, want false")
+	}
+}
+
+func TestInboxReadsMessagesFromTheTaskStore(t *testing.T) {
+	t.Parallel()
+	h := newHost(t)
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("hello"))
+	if _, err := sendMessage(t, h, auth.Owner(), msg); err != nil {
+		t.Fatalf("SendMessage() error = %v", err)
+	}
+	var inbox mailboxapi.Inbox
+	deadline := time.Now().Add(5 * time.Second)
+	for len(inbox.Entries) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("handleInbox() has no entries, want the wake of the task")
+		}
+		time.Sleep(10 * time.Millisecond)
+		rec := httptest.NewRecorder()
+		h.handleInbox(rec, httptest.NewRequest(http.MethodGet, "/mailbox/api/inbox", nil), "", store.Node{ID: "grok"})
+		if err := json.Unmarshal(rec.Body.Bytes(), &inbox); err != nil {
+			t.Fatalf("json.Unmarshal() error = %v", err)
+		}
+	}
+	got := inbox.Entries[0].Envelope
+	if got.Message == nil || got.Message.ID != msg.ID || got.Text != "hello" {
+		t.Fatalf("handleInbox() envelope message = %+v, text %q, want message %s with text %q", got.Message, got.Text, msg.ID, "hello")
+	}
+	h.mu.Lock()
+	kept := h.inbox["grok"][0].Envelope
+	h.mu.Unlock()
+	if kept.Message != nil || kept.Text != "" {
+		t.Fatalf("inbox keeps message %+v, text %q in memory, want neither", kept.Message, kept.Text)
+	}
+}
+
+func TestRetryAfterTimeoutWaitsForFirstEvent(t *testing.T) {
+	t.Parallel()
+	h := New(t.Context(), Config{})
+	w := openTask(t, h, "t1")
+	defer h.closeTask("t1", w)
+	ev := mailboxapi.Event{IdempotencyKey: "k1", State: "working", Text: "on it"}
+	ctx, cancel := context.WithCancel(t.Context())
+	first := make(chan error, 1)
+	go func() {
+		_, err := h.postEvent(ctx, "grok", "t1", ev)
+		first <- err
+	}()
+	d := <-w.events
+	cancel()
+	if err := <-first; err == nil {
+		t.Fatalf("postEvent() with a canceled request error = nil, want an error")
+	}
+	retry := make(chan mailboxapi.EventResult, 1)
+	go func() {
+		res, err := h.postEvent(t.Context(), "grok", "t1", ev)
+		if err != nil {
+			t.Errorf("postEvent() retry error = %v", err)
+		}
+		retry <- res
+	}()
+	d.result <- nil
+	select {
+	case d := <-w.events:
+		d.result <- nil
+		t.Fatalf("postEvent() retry applied the event again, want a duplicate")
+	case res := <-retry:
+		if !res.Duplicate {
+			t.Fatalf("postEvent() retry Duplicate = false, want true")
+		}
 	}
 }
