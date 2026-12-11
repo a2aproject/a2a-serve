@@ -213,7 +213,9 @@ func TestMaskChangesWaitsPastHiddenChanges(t *testing.T) {
 	write(t, tree, "sub/.a2a/other", "x")
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		write(t, tree, "new.go", "x")
+		if _, err := tree.Write(ctx, "new.go", strings.NewReader("x"), 0o644, ""); err != nil {
+			t.Errorf("FS.Write(new.go) error = %v", err)
+		}
 	}()
 	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()

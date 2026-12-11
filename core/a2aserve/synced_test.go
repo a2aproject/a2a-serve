@@ -908,8 +908,7 @@ func TestTurnSyncedKeepsTheAgentDirectoriesOfTheTree(t *testing.T) {
 		{
 			name:      "agent removes the directory",
 			localEdit: func(t *testing.T, local fsys.FS) { remove(t, local, "d") },
-			wantPaths: []string{"d/e"},
-			wantLocal: map[string]string{"d": "dir", "d/e": "dir"},
+			wantLocal: map[string]string{},
 		},
 		{
 			name: "agent replaces the directory with a file",
@@ -947,6 +946,9 @@ func TestTurnSyncedKeepsTheAgentDirectoriesOfTheTree(t *testing.T) {
 			}
 			if got := snapshot(t, tree)["d/e/.a2a/config.yaml"]; got != "-rw-r--r-- config" {
 				t.Fatalf("tree d/e/.a2a/config.yaml after the turn = %q, want it kept", got)
+			}
+			if got, ok := snapshot(t, tree)["d/x.txt"]; ok == (tc.wantPaths == nil) {
+				t.Fatalf("tree d/x.txt after the turn = %q, want it only where the agent's change conflicts", got)
 			}
 			if diff := cmp.Diff(tc.wantLocal, snapshot(t, local)); diff != "" {
 				t.Fatalf("directory after the turn wrong entries (-want +got) diff = %s", diff)
