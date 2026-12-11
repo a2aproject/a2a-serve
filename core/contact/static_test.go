@@ -172,7 +172,7 @@ func TestStaticCallsContactsThroughTheProxy(t *testing.T) {
 
 func TestStaticSendsAuthOnlyToTheCardsHost(t *testing.T) {
 	t.Parallel()
-	elsewhere := startFakeContact(t)
+	elsewhere := startTLSContact(t)
 	fc := startTLSContact(t)
 	fc.setCard(fakeCard(elsewhere.URL))
 	s, _ := newTestStatic(t, StaticConfig{Contacts: []Entry{{Name: "reviewer", URL: fc.URL, Auth: secretAuth}}, Transport: fc.srv.Client().Transport})
@@ -193,6 +193,37 @@ func TestStaticSendsAuthOnlyToTheCardsHost(t *testing.T) {
 		if r.Authorization != "" {
 			t.Fatalf("request to another host has Authorization %q, want none", r.Authorization)
 		}
+	}
+}
+
+func TestStaticDefaultTransportReachesLoopbackContacts(t *testing.T) {
+	t.Parallel()
+	fc := startFakeContact(t)
+	s, _ := newTestStatic(t, StaticConfig{Contacts: []Entry{{Name: "reviewer", URL: fc.URL, Auth: secretAuth}}})
+	target, err := s.Target(context.Background(), Turn{}, "reviewer")
+	if err != nil {
+		t.Fatalf("Static.Target() error = %v", err)
+	}
+
+	if _, err := Dial(context.Background(), Turn{}, target, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(promptDone))); err != nil {
+		t.Fatalf("Dial() of a loopback contact error = %v", err)
+	}
+}
+
+func TestStaticRefusesPlainHTTPInterfacesOfAnHTTPSContact(t *testing.T) {
+	t.Parallel()
+	plain := startFakeContact(t)
+	fc := startTLSContact(t)
+	fc.setCard(fakeCard(plain.URL))
+
+	s, _ := newTestStatic(t, StaticConfig{Contacts: []Entry{{Name: "reviewer", URL: fc.URL, Auth: secretAuth}}, Transport: fc.srv.Client().Transport})
+
+	st := s.Status()
+	if len(st) != 1 || st[0].Ready || !strings.Contains(st[0].Reason, "https") {
+		t.Fatalf("Static.Status() = %+v, want the contact refused for its http interface", st)
+	}
+	if got := plain.received(); len(got) != 0 {
+		t.Fatalf("requests to the http interface = %+v, want none", got)
 	}
 }
 

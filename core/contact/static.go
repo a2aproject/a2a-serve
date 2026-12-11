@@ -74,8 +74,10 @@ type StaticConfig struct {
 	// Retry is how often a card that failed is fetched again; zero is a
 	// minute.
 	Retry time.Duration
-	// Transport sends the requests to https:// contacts; nil uses a clone
-	// of http.DefaultTransport.
+	// Transport sends the requests to https:// and loopback http://
+	// contacts; nil uses a transport per contact that keeps a contact on a
+	// public address out of private networks, as its card's interfaces,
+	// its redirects or its name resolved again could lead there.
 	Transport http.RoundTripper
 	// Log receives the records of the directory; nil uses the default
 	// logger.
@@ -120,6 +122,9 @@ type staticContact struct {
 	display string
 	secrets []string
 	http    *http.Client
+	// httpsOnly is set for an https:// contact, whose card may lead only
+	// to https:// interfaces.
+	httpsOnly bool
 
 	mu      sync.Mutex
 	card    *a2a.AgentCard
@@ -197,9 +202,10 @@ func newStaticContact(e Entry, transport http.RoundTripper) (*staticContact, err
 		if u.RawQuery != "" {
 			c.secrets = append(c.secrets, u.RawQuery)
 		}
+		c.httpsOnly = u.Scheme == "https"
 		rt = transport
 		if rt == nil {
-			rt = http.DefaultTransport.(*http.Transport).Clone()
+			rt = egressrules.Transport(e.URL)
 		}
 	case u.Scheme == "unix" && u.Host == "" && strings.HasPrefix(u.Path, "/"):
 		c.cardURL = "http://contact"
@@ -340,11 +346,30 @@ func (c *staticContact) connect(ctx context.Context) (*a2a.AgentCard, *a2aclient
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	client, err := a2aclient.NewFromCard(ctx, card, a2aclient.WithJSONRPCTransport(c.http), a2aclient.WithRESTTransport(c.http))
+	callable := card
+	if c.httpsOnly {
+		callable = httpsInterfaces(card)
+		if len(callable.SupportedInterfaces) == 0 {
+			return nil, nil, nil, errors.New("the card has no https:// interface; an https:// contact can't lead to another scheme")
+		}
+	}
+	client, err := a2aclient.NewFromCard(ctx, callable, a2aclient.WithJSONRPCTransport(c.http), a2aclient.WithRESTTransport(c.http))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("the card has no interface the server can call: %w", err)
 	}
 	return card, client, raw, nil
+}
+
+// httpsInterfaces returns a copy of card with only its https:// interfaces.
+func httpsInterfaces(card *a2a.AgentCard) *a2a.AgentCard {
+	out := *card
+	out.SupportedInterfaces = nil
+	for _, iface := range card.SupportedInterfaces {
+		if u, err := url.Parse(iface.URL); err == nil && u.Scheme == "https" {
+			out.SupportedInterfaces = append(out.SupportedInterfaces, iface)
+		}
+	}
+	return &out
 }
 
 // redact words a failed fetch without the contact's URL, which may carry
