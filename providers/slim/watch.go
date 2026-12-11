@@ -22,36 +22,52 @@ import (
 	"github.com/a2aproject/a2a-serve/netprovider"
 )
 
-// checkEvery is how often the provider checks the connection to the node,
-// and, while it is down, joins the node again.
-const checkEvery = 5 * time.Second
+const (
+	// checkEvery is how often the provider checks the connection to the
+	// node while it is up.
+	checkEvery = 5 * time.Second
+	// maxCheckEvery bounds the wait between attempts to join the node
+	// again, which doubles after each failed one.
+	maxCheckEvery = time.Minute
+)
 
 // watch checks the connection to the node until ctx is done.
 func (p *provider) watch(ctx context.Context, done chan<- struct{}) {
 	defer close(done)
-	t := time.NewTicker(checkEvery)
+	wait := checkEvery
+	t := time.NewTimer(wait)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			p.check(ctx)
+			wait = nextCheck(wait, p.check(ctx))
+			t.Reset(wait)
 		}
 	}
+}
+
+// nextCheck returns the wait before the next check after one that waited
+// wait and reported ok.
+func nextCheck(wait time.Duration, ok bool) time.Duration {
+	if ok {
+		return checkEvery
+	}
+	return min(2*wait, maxCheckEvery)
 }
 
 // check joins the node again when the connection to it is down, and tells
 // the server while it is. The bindings reconnect for a few seconds, and
 // subscribe the app again when they succeed; after that they drop the
 // connection, and the agent has to join the node anew: a new connection,
-// its subscription and its server.
-func (p *provider) check(ctx context.Context) {
+// its subscription and its server. It reports whether the connection is up.
+func (p *provider) check(ctx context.Context) bool {
 	p.mu.Lock()
 	cur, set, id, self := p.node, p.set, p.id, p.self
 	p.mu.Unlock()
 	if cur == nil || cur.connected() {
-		return
+		return true
 	}
 	if !p.lost {
 		p.lost = true
@@ -65,13 +81,13 @@ func (p *provider) check(ctx context.Context) {
 	n, err := p.open(ctx, set, id, self)
 	if err != nil {
 		slog.Debug("joining the SLIM node again", "error", err)
-		return
+		return false
 	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		closeNode(n)
-		return
+		return true
 	}
 	p.node = n
 	if p.handler != nil {
@@ -83,6 +99,7 @@ func (p *provider) check(ctx context.Context) {
 	p.lost = false
 	slog.Info("joined the SLIM node again", "node", set.endpoint)
 	p.host.Health(netprovider.Health{State: netprovider.HealthOK})
+	return true
 }
 
 func closeNode(n node) {

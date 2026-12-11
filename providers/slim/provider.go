@@ -56,8 +56,9 @@ type opener func(ctx context.Context, set settings, id identity, self name) (nod
 type node interface {
 	// connected reports whether the connection to the node is up.
 	connected() bool
-	// listen serves the agent's SLIMRPC calls with h until close.
-	listen(h a2asrv.RequestHandler)
+	// listen serves the agent's SLIMRPC calls until close with the handler
+	// that h returns for a context that is done once the node closes.
+	listen(h func(context.Context) a2asrv.RequestHandler)
 	// transport returns a transport to the agent n on the node.
 	transport(n name) (a2aclient.Transport, error)
 	// close leaves the node.
@@ -76,7 +77,7 @@ type provider struct {
 	self    name
 	id      identity
 	node    node
-	handler a2asrv.RequestHandler
+	handler func(context.Context) a2asrv.RequestHandler
 	stop    context.CancelFunc
 	watched chan struct{}
 
@@ -151,7 +152,8 @@ func (p *provider) Listen(_ context.Context, in *netprovider.Inbound) (netprovid
 	if !in.Private() {
 		return netprovider.ListenResult{}, errors.New("SLIM gives agents only a private URL")
 	}
-	p.handler = newInbound(in, p.self, p.id)
+	self, id := p.self, p.id
+	p.handler = func(ctx context.Context) a2asrv.RequestHandler { return newInbound(ctx, in, self, id) }
 	p.node.listen(p.handler)
 	return netprovider.ListenResult{PrivateURL: p.self.privateURL(), PrivateNote: "works only from other agents on the SLIM node"}, nil
 }
@@ -220,6 +222,9 @@ type slimNode struct {
 	app  *slim_bindings.App
 	name *slim_bindings.Name
 	conn uint64
+	// ctx is done once the node closes, and ends the calls it serves.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// mu guards the app against use after close, which the bindings answer
 	// with a panic.
@@ -264,7 +269,8 @@ func openNode(ctx context.Context, set settings, id identity, self name) (node, 
 		app.Destroy()
 		return nil, errors.Join(fmt.Errorf("connecting to the SLIM node at %s: %w", set.endpoint, err), stopService(svc))
 	}
-	s := &slimNode{svc: svc, app: app, name: n, conn: conn}
+	nctx, cancel := context.WithCancel(context.Background())
+	s := &slimNode{svc: svc, app: app, name: n, conn: conn, ctx: nctx, cancel: cancel}
 	if err := app.Subscribe(n, &conn); err != nil {
 		return nil, errors.Join(fmt.Errorf("subscribing to %s on the SLIM node: %w", self, err), s.close())
 	}
@@ -326,14 +332,14 @@ func (s *slimNode) hasConnLocked() bool {
 	return true
 }
 
-func (s *slimNode) listen(h a2asrv.RequestHandler) {
+func (s *slimNode) listen(h func(context.Context) a2asrv.RequestHandler) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing {
 		return
 	}
 	srv := slim_rpc.ServerNewWithConnection(s.app, s.name, &s.conn)
-	a2aslimrpc.NewHandler(h).RegisterWith(srv)
+	a2aslimrpc.NewHandler(h(s.ctx)).RegisterWith(srv)
 	s.server = srv
 	go s.serve(srv)
 }
@@ -383,6 +389,7 @@ func (s *slimNode) close() error {
 	s.closing = true
 	srv := s.server
 	s.mu.Unlock()
+	s.cancel()
 	if srv != nil {
 		shutdown(srv)
 	}

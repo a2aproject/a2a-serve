@@ -69,10 +69,12 @@ func echoNode(t *testing.T) *url.URL {
 func newTestGate(t *testing.T) (*service, *httptest.Server) {
 	t.Helper()
 	s := newTestService(t, &clock{testNow})
-	srv := httptest.NewServer(newGate(s, testAud, echoNode(t), func() time.Time { return testNow }))
+	srv := httptest.NewServer(newGate(s, testAud, echoNode(t), func() time.Time { return testNow }, testEnrollTimeout))
 	t.Cleanup(srv.Close)
 	return s, srv
 }
+
+const testEnrollTimeout = 200 * time.Millisecond
 
 // dialNode opens a connection to the node through the gate at addr with
 // token, and returns it after the upgrade, or the status the gate answered.
@@ -202,6 +204,38 @@ func TestGateEnrollsAndListsMembers(t *testing.T) {
 	want := MembersResponse{Members: []MemberInfo{{Agent: "coder", SLIMName: "a2a/relay/coder", Key: ed25519.PublicKey(pub)}}}
 	if diff := cmp.Diff(want, members); diff != "" {
 		t.Fatalf("GET %s wrong result (-want +got) diff = %s", MembersPath, diff)
+	}
+}
+
+func TestGateEndsEnrollmentsWhoseBodyStalls(t *testing.T) {
+	t.Parallel()
+	_, srv := newTestGate(t)
+	c, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("closing the connection: %v", err)
+		}
+	})
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(c, "POST "+EnrollPath+" HTTP/1.1\r\nHost: relay\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatalf("POST %s with a stalled body: reading the answer: %v", EnrollPath, err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST %s with a stalled body got status %d, want %d", EnrollPath, resp.StatusCode, http.StatusBadRequest)
 	}
 }
 

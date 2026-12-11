@@ -17,6 +17,8 @@ package slimbackend
 import (
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -241,5 +243,43 @@ func TestStoreKeepsItsStateAcrossRestarts(t *testing.T) {
 
 	if diff := cmp.Diff(st.snapshot(), reopened.snapshot()); diff != "" {
 		t.Fatalf("openStore() wrong state (-want +got) diff = %s", diff)
+	}
+}
+
+func TestInviteAfterManyInvitesExpired(t *testing.T) {
+	t.Parallel()
+	c := &clock{testNow}
+	s := newTestService(t, c)
+	for i := range maxUnusedInvites {
+		s.store.st.Invites = append(s.store.st.Invites, invite{ID: fmt.Sprint(i), Name: fmt.Sprint("agent-", i), Hash: fmt.Sprint(i), Expires: testNow.Add(time.Hour)})
+	}
+	c.t = testNow.Add(2 * time.Hour)
+
+	if _, err := s.Invite(t.Context(), control.InviteRequest{Name: "coder"}); err != nil {
+		t.Fatalf("service.Invite() after %d invites expired error = %v", maxUnusedInvites, err)
+	}
+}
+
+func TestEnrollRetryLeavesTheStoreFile(t *testing.T) {
+	t.Parallel()
+	s := newTestService(t, &clock{testNow})
+	inv, err := s.Invite(t.Context(), control.InviteRequest{Name: "coder"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := newKey(t)
+	if _, err := s.store.enroll(inv.Token, pub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(s.store.path); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.store.enroll(inv.Token, pub); err != nil {
+		t.Fatalf("store.enroll() again error = %v", err)
+	}
+
+	if _, err := os.Stat(s.store.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store.enroll() again wrote the store file: stat error = %v, want %v", err, os.ErrNotExist)
 	}
 }

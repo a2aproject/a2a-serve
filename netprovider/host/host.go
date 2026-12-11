@@ -87,6 +87,8 @@ type Process struct {
 	stderr *os.File
 	tail   *tailWriter
 	notes  chan *netprovider.Message
+	// notified is closed once the callbacks of all notes returned.
+	notified chan struct{}
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -101,9 +103,11 @@ type Process struct {
 	connectMu    sync.Mutex
 	connectPath  string
 	connectToken string
-	listeners    []*Listener
-	closeOnce    sync.Once
-	closeErr     error
+	// listening is set by the first Listen.
+	listening bool
+	listeners []*Listener
+	closeOnce sync.Once
+	closeErr  error
 }
 
 const (
@@ -148,6 +152,7 @@ func Start(cfg Config) (*Process, error) {
 	p := &Process{
 		cfg: cfg, cmd: cmd, stdin: stdin, stdout: outR, stderr: errR, tail: &tailWriter{w: cfg.Stderr},
 		notes: make(chan *netprovider.Message, maxQueuedNotes), pending: map[int64]chan *netprovider.Message{}, done: make(chan struct{}),
+		notified: make(chan struct{}),
 	}
 	readDone, logDone := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -228,6 +233,7 @@ func (p *Process) wait(readDone, logDone chan struct{}) {
 	for _, ch := range pending {
 		close(ch)
 	}
+	<-p.notified
 	for _, f := range []*os.File{p.stdout, p.stderr} {
 		if cerr := f.Close(); cerr != nil && !errors.Is(cerr, os.ErrClosed) {
 			slog.Debug("closing a pipe of the network provider", "error", cerr)
@@ -304,6 +310,7 @@ func (p *Process) describeExit(err error) error {
 }
 
 func (p *Process) notifyLoop() {
+	defer close(p.notified)
 	for m := range p.notes {
 		p.notify(m)
 	}
@@ -444,6 +451,21 @@ func (p *Process) Listen(ctx context.Context, private, public bool) (*Endpoints,
 	if err != nil {
 		return nil, err
 	}
+	p.connectMu.Lock()
+	if p.listening {
+		p.connectMu.Unlock()
+		return nil, errors.New("the network provider listens already")
+	}
+	p.listening = true
+	p.connectMu.Unlock()
+	listened := false
+	defer func() {
+		if !listened {
+			p.connectMu.Lock()
+			p.listening = false
+			p.connectMu.Unlock()
+		}
+	}()
 	req := netprovider.ListenRequest{Token: token, ConnectSocket: filepath.Join(p.cfg.RunDir, "connect.sock")}
 	if err := removeSocket(req.ConnectSocket); err != nil {
 		return nil, err
@@ -487,6 +509,7 @@ func (p *Process) Listen(ctx context.Context, private, public bool) (*Endpoints,
 	p.connectPath, p.connectToken = req.ConnectSocket, res.ConnectToken
 	p.listeners = append(p.listeners, opened...)
 	p.connectMu.Unlock()
+	listened = true
 	return ep, nil
 }
 

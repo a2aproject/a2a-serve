@@ -381,3 +381,68 @@ func TestJoinTwice(t *testing.T) {
 		t.Fatal("agentMesh.Join() again error = nil, want error")
 	}
 }
+
+func TestInviteSwitchKeepsAWorkingCredential(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		// stranded sets the saved credential aside before the join, as a
+		// start that stopped during an invite switch did.
+		stranded   bool
+		token      string
+		enrollErr  error
+		enrolled   string
+		joinErr    error
+		retryToken string
+		wantCred   string
+	}{
+		{name: "unreachable relay restores the last invite's credential", token: "new-invite", enrollErr: errors.New("dial tcp: i/o timeout"), retryToken: "old-invite", wantCred: "old"},
+		{name: "failed join after enrolling keeps the new credential", token: "new-invite", enrolled: "new", joinErr: errors.New("the relay is restarting"), retryToken: "new-invite", wantCred: "new"},
+		{name: "stranded credential is restored for the last invite", stranded: true, token: "old-invite", retryToken: "old-invite", wantCred: "old"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			relay := httptest.NewServer(http.NotFoundHandler())
+			t.Cleanup(relay.Close)
+			dir := t.TempDir()
+			recordInvite(t, dir, "old-invite")
+			if err := meshnet.WriteStateDir(dir, marshalLibp2pEd25519Key(t), &api.MemberCredential{ControlPlaneUrl: relay.URL, Biscuit: []byte("old")}); err != nil {
+				t.Fatalf("meshnet.WriteStateDir() error = %v", err)
+			}
+			if tc.stranded {
+				if err := setAsideMeshCredential(dir); err != nil {
+					t.Fatalf("setAsideMeshCredential() error = %v", err)
+				}
+			}
+			fake := &fakeMeshRelay{stateDir: dir, enrollErr: tc.enrollErr, joinErr: tc.joinErr}
+			if tc.enrolled != "" {
+				fake.enrolled = []byte(tc.enrolled)
+			}
+			first := newAgentMesh(&fakeHost{}, fake.serve)
+			closeMesh(t, first)
+			_, err := first.Join(t.Context(), netprovider.JoinRequest{Agent: "coder", URL: relay.URL, StateDir: dir, Token: tc.token, Private: true})
+			if !tc.stranded && err == nil {
+				t.Fatalf("agentMesh.Join() error = nil, want the failed join")
+			}
+
+			fake.enrollErr, fake.joinErr, fake.enrolled = nil, nil, nil
+			again := newAgentMesh(&fakeHost{}, fake.serve)
+			closeMesh(t, again)
+			if _, err := again.Join(t.Context(), netprovider.JoinRequest{Agent: "coder", URL: relay.URL, StateDir: dir, Token: tc.retryToken, Private: true}); err != nil {
+				t.Fatalf("agentMesh.Join() again with %q error = %v", tc.retryToken, err)
+			}
+
+			_, cred, err := meshnet.ReadStateDir(dir)
+			if err != nil {
+				t.Fatalf("meshnet.ReadStateDir() error = %v", err)
+			}
+			if got := string(cred.GetBiscuit()); got != tc.wantCred {
+				t.Fatalf("meshnet.ReadStateDir() credential = %q, want %q", got, tc.wantCred)
+			}
+			if _, err := os.Stat(filepath.Join(dir, setAsideCredentialFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("os.Stat(%s) error = %v, want the set-aside credential removed", setAsideCredentialFile, err)
+			}
+		})
+	}
+}

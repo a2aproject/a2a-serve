@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -49,10 +50,12 @@ func (h *fakeHost) states() []string {
 }
 
 type fakeNode struct {
-	mu        sync.Mutex
-	up        bool
-	listening bool
-	closed    bool
+	mu      sync.Mutex
+	up      bool
+	handler a2asrv.RequestHandler
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closed  bool
 }
 
 func (n *fakeNode) connected() bool {
@@ -67,10 +70,11 @@ func (n *fakeNode) setUp(up bool) {
 	n.up = up
 }
 
-func (n *fakeNode) listen(a2asrv.RequestHandler) {
+func (n *fakeNode) listen(h func(context.Context) a2asrv.RequestHandler) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.listening = true
+	n.ctx, n.cancel = context.WithCancel(context.Background())
+	n.handler = h(n.ctx)
 }
 
 func (n *fakeNode) transport(nm name) (a2aclient.Transport, error) {
@@ -81,13 +85,16 @@ func (n *fakeNode) close() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.closed = true
+	if n.cancel != nil {
+		n.cancel()
+	}
 	return nil
 }
 
-func (n *fakeNode) state() (listening, closed bool) {
+func (n *fakeNode) state() (handler a2asrv.RequestHandler, closed bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.listening, n.closed
+	return n.handler, n.closed
 }
 
 // fakeNetwork opens fake nodes while the node is reachable.
@@ -127,7 +134,7 @@ func joinedProvider(t *testing.T, h *fakeHost, f *fakeNetwork) *provider {
 		t.Fatalf("provider.Join() error = %v", err)
 	}
 	p.mu.Lock()
-	p.handler = &inbound{}
+	p.handler = func(ctx context.Context) a2asrv.RequestHandler { return newInbound(ctx, nil, p.self, p.id) }
 	p.node.listen(p.handler)
 	p.mu.Unlock()
 	t.Cleanup(func() {
@@ -165,15 +172,46 @@ func TestCheckJoinsTheNodeAgain(t *testing.T) {
 	if len(nodes) != 2 {
 		t.Fatalf("check() opened %d nodes, want 2", len(nodes))
 	}
-	if _, closed := first.state(); !closed {
+	firstHandler, closed := first.state()
+	if !closed {
 		t.Fatalf("check() left the lost node open")
 	}
-	if listening, closed := nodes[1].state(); !listening || closed {
-		t.Fatalf("check() new node listening = %v, closed = %v; want listening and open", listening, closed)
+	if firstHandler.(*inbound).base.Err() == nil {
+		t.Fatalf("check() left the calls of the lost node running")
+	}
+	handler, closed := nodes[1].state()
+	if handler == nil || closed {
+		t.Fatalf("check() new node handler = %v, closed = %v; want listening and open", handler, closed)
+	}
+	if handler.(*inbound).slots == firstHandler.(*inbound).slots {
+		t.Fatalf("check() new node shares the call slots of the lost node")
 	}
 	tr, err := p.peerTransport(name{org: "a2a", ns: "demo", agent: "reviewer"})
 	if err != nil {
 		t.Fatalf("provider.peerTransport() error = %v", err)
 	}
 	destroy(tr)
+}
+
+func TestNextCheck(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		wait time.Duration
+		ok   bool
+		want time.Duration
+	}{
+		{name: "connected", wait: 40 * time.Second, ok: true, want: checkEvery},
+		{name: "first failure", wait: checkEvery, ok: false, want: 2 * checkEvery},
+		{name: "repeated failure", wait: 40 * time.Second, ok: false, want: maxCheckEvery},
+		{name: "at the cap", wait: maxCheckEvery, ok: false, want: maxCheckEvery},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := nextCheck(tt.wait, tt.ok); got != tt.want {
+				t.Fatalf("nextCheck(%v, %v) = %v, want %v", tt.wait, tt.ok, got, tt.want)
+			}
+		})
+	}
 }

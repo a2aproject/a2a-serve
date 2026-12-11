@@ -97,6 +97,13 @@ func (j *join) up(ctx context.Context) (meshServer, *meshnet.Status, error) {
 		if invite, err = useInvite(j.req.StateDir, j.req.Token); err != nil {
 			return nil, nil, fmt.Errorf("joining the relay %s: %w", j.req.URL, err)
 		}
+		// A start that stopped during an invite switch left the credential
+		// of this invite set aside.
+		if invite == nil && !hasMeshIdentity(j.req.StateDir) {
+			if _, err := restoreMeshCredential(j.req.StateDir); err != nil {
+				return nil, nil, fmt.Errorf("joining the relay %s: restoring the saved relay credential: %w", j.req.URL, err)
+			}
+		}
 	}
 	resumed := hasMeshIdentity(j.req.StateDir)
 	if j.req.Token == "" {

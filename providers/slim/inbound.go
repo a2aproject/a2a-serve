@@ -38,7 +38,8 @@ const serverURL = "http://" + Host + "/"
 
 // inbound serves the SLIMRPC calls for the agent by sending them to the
 // server over A2A JSON-RPC, each on a connection of its own that names the
-// caller.
+// caller. Each connection to the node has an inbound of its own, whose calls
+// end once ctx is done.
 type inbound struct {
 	forwarder
 	in    *netprovider.Inbound
@@ -47,8 +48,9 @@ type inbound struct {
 	slots chan struct{}
 }
 
-func newInbound(in *netprovider.Inbound, self name, id identity) *inbound {
+func newInbound(ctx context.Context, in *netprovider.Inbound, self name, id identity) *inbound {
 	h := &inbound{in: in, self: self, id: id, slots: make(chan struct{}, maxInbound)}
+	h.base = ctx
 	h.open = h.openTransport
 	h.params = inboundParams
 	return h
@@ -106,6 +108,8 @@ func (h *inbound) openTransport(ctx context.Context) (a2aclient.Transport, func(
 // GetExtendedAgentCard returns the server's public card with the agent's
 // SLIMRPC interface, so that SLIM clients learn the binding.
 func (h *inbound) GetExtendedAgentCard(ctx context.Context, _ *a2a.GetExtendedAgentCardRequest) (*a2a.AgentCard, error) {
+	ctx, cancel := h.bind(ctx)
+	defer cancel()
 	c, release, err := h.acquire(ctx)
 	if err != nil {
 		return nil, err

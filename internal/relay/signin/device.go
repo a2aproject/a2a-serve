@@ -376,15 +376,16 @@ func (i *Issuer) dropExtraApprovals(deviceCode string) {
 
 // approve takes the person's answer to the agent's sign-in.
 func (i *Issuer) approve(w http.ResponseWriter, r *http.Request) {
+	token, answer := r.FormValue("token"), r.FormValue("answer")
 	i.mu.Lock()
-	a, ok := i.approvals[r.FormValue("token")]
-	delete(i.approvals, r.FormValue("token"))
+	a, ok := i.approvals[token]
+	delete(i.approvals, token)
 	i.mu.Unlock()
 	if !ok || i.opts.Now().After(a.expires) {
 		i.page(w, http.StatusBadRequest, pageData{Message: "This sign-in expired. Open the link the agent printed again."})
 		return
 	}
-	if r.FormValue("answer") != "approve" {
+	if answer != "approve" {
 		i.answer(a.deviceCode, nil, "the person declined the sign-in")
 		i.page(w, http.StatusOK, pageData{Message: "Declined. The agent didn't join the relay."})
 		return

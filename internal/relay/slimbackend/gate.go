@@ -83,12 +83,17 @@ type gate struct {
 	node  *httputil.ReverseProxy
 	conns *conns
 	now   func() time.Time
+	// enrollments serves enrollments, which come before authentication, so
+	// reading their body has a deadline.
+	enrollments http.Handler
 }
 
 type agentKey struct{}
 
-func newGate(svc *service, aud string, node *url.URL, now func() time.Time) *gate {
+// newGate returns the gate; enrollTimeout bounds reading an enrollment.
+func newGate(svc *service, aud string, node *url.URL, now func() time.Time, enrollTimeout time.Duration) *gate {
 	g := &gate{svc: svc, aud: aud, conns: svc.conns, now: now}
+	g.enrollments = jsonhttp.Limit{Max: maxEnrollBody, Total: enrollTimeout}.Handler(http.HandlerFunc(g.enroll))
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	g.node = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -119,7 +124,7 @@ func newGate(svc *service, aud string, node *url.URL, now func() time.Time) *gat
 func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == EnrollPath && r.Method == http.MethodPost:
-		g.enroll(w, r)
+		g.enrollments.ServeHTTP(w, r)
 	case r.URL.Path == MembersPath && r.Method == http.MethodGet:
 		g.members(w, r)
 	case r.URL.Path == NodePath && r.Method == http.MethodGet:
@@ -133,7 +138,7 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *gate) enroll(w http.ResponseWriter, r *http.Request) {
 	var req EnrollRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxEnrollBody)).Decode(&req); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonhttp.Error(w, http.StatusBadRequest, "the body isn't an enrollment request")
 		return
 	}

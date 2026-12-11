@@ -34,6 +34,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/freeport"
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
 	"github.com/a2aproject/a2a-serve/internal/httpserver"
+	"github.com/a2aproject/a2a-serve/internal/jsonhttp"
 	"github.com/a2aproject/a2a-serve/internal/relay"
 	"github.com/a2aproject/a2a-serve/internal/relay/control"
 	"github.com/a2aproject/a2a-serve/internal/relay/front"
@@ -121,7 +122,7 @@ func (b *Backend) Start(ctx context.Context, s relay.Start) (relay.Running, erro
 	}
 	cs := newConns(b.opts.Now)
 	svc := &service{store: st, conns: cs, status: s.Status, now: b.opts.Now}
-	g := newGate(svc, GateAudience(s.URL), node.url, b.opts.Now)
+	g := newGate(svc, GateAudience(s.URL), node.url, b.opts.Now, jsonhttp.UnauthenticatedReadTimeout)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, errors.Join(err, node.stop())
