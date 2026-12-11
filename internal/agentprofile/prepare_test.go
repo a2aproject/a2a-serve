@@ -645,8 +645,9 @@ func TestPrepareDockerMasksAgentConfig(t *testing.T) {
 						mask + ":" + filepath.Join(ws, "opencode.jsonc") + ":ro",
 						mask + ":/docs/opencode.json:ro",
 						filepath.Join(ws, ".opencode", "skills") + ":" + filepath.Join(ws, ".opencode", "skills"),
+						filepath.Join(filepath.Dir(mask), "opencode-package-lock.json") + ":" + filepath.Join(ws, ".opencode", "package-lock.json") + ":ro",
 					},
-					[]string{"type=tmpfs,dst=" + filepath.Join(ws, ".opencode")},
+					[]string{"type=tmpfs,dst=" + filepath.Join(ws, ".opencode", "node_modules") + ",readonly", "type=tmpfs,dst=" + filepath.Join(ws, ".opencode")},
 					[]string{filepath.Join(ws, "opencode.jsonc")}
 			},
 			wantWarnings: []string{"opencode.json"},
@@ -750,6 +751,78 @@ func TestPrepareDockerMasksAgentConfig(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantWarnings, warned); diff != "" {
 				t.Fatalf("Prepare() warnings wrong result (-want +got) diff = %s, warnings %q", diff, p.Warnings)
+			}
+		})
+	}
+}
+
+func TestPrepareDockerSeedsOpencodeHome(t *testing.T) {
+	sandboxtest.FakeDocker(t, runningDocker)
+	tests := []struct {
+		name     string
+		image    string
+		setup    func(t *testing.T, home string)
+		wantLock map[string]string
+	}{
+		{
+			name:     "harness image",
+			wantLock: map[string]string{".config/opencode": opencodePluginLock},
+		},
+		{
+			name:  "harness image with a home .opencode",
+			setup: func(t *testing.T, home string) { mkdir(t, filepath.Join(home, ".opencode")) },
+			wantLock: map[string]string{
+				".config/opencode": opencodePluginLock,
+				".opencode":        opencodePluginLock,
+			},
+		},
+		{
+			name: "harness image with the home's own lock",
+			setup: func(t *testing.T, home string) {
+				writeTestFile(t, filepath.Join(home, ".config", "opencode", "package-lock.json"), `{"lockfileVersion": 3}`)
+			},
+			wantLock: map[string]string{".config/opencode": `{"lockfileVersion": 3}`},
+		},
+		{
+			name:     "another image",
+			image:    "example.com/my-opencode:1",
+			wantLock: map[string]string{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ws, home := t.TempDir(), t.TempDir()
+			if tc.setup != nil {
+				tc.setup(t, home)
+			}
+			p, err := Prepare(context.Background(), Spec{
+				Profile: opencode{},
+				Base:    sandboxrt.Spec{Name: "a2a-test", Image: tc.image},
+				Mounts:  []Mount{{Src: ws, Dst: ws}},
+				Home:    home,
+				Backend: sandboxrt.NewDocker(sandboxrt.DockerConfig{EnvDir: t.TempDir()}),
+			})
+			if err != nil {
+				t.Fatalf("Prepare() error = %v", err)
+			}
+			t.Cleanup(func() {
+				if err := p.Close(context.Background()); err != nil {
+					t.Errorf("Prepared.Close() error = %v", err)
+				}
+			})
+			got := map[string]string{}
+			for _, dir := range []string{".config/opencode", ".opencode"} {
+				data, err := os.ReadFile(filepath.Join(home, dir, "package-lock.json"))
+				if err != nil {
+					continue
+				}
+				if fi, err := os.Stat(filepath.Join(home, dir, "node_modules")); string(data) == opencodePluginLock && (err != nil || !fi.IsDir()) {
+					t.Fatalf("Prepare() left %s without node_modules: %v", dir, err)
+				}
+				got[dir] = string(data)
+			}
+			if diff := cmp.Diff(tc.wantLock, got); diff != "" {
+				t.Fatalf("Prepare() package locks wrong result (-want +got) diff = %s", diff)
 			}
 		})
 	}
