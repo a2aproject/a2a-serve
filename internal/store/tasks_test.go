@@ -697,3 +697,47 @@ func TestListSummaries(t *testing.T) {
 		})
 	}
 }
+
+func TestListSummariesOfTaskWithDeepJSON(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ts := s.Tasks("", testViewer)
+	var deep any = 1
+	for range 2000 {
+		deep = []any{deep}
+	}
+	created := newTask("t1", "c1")
+	created.History = []*a2a.Message{a2a.NewMessageForTask(a2a.MessageRoleUser, created, a2a.NewDataPart(deep))}
+	applyEvents(t, ts, "owner", created)
+	sent := newTask("t2", "c1")
+	applyEvents(t, ts, "owner", sent, a2a.NewMessageForTask(a2a.MessageRoleUser, sent, a2a.NewDataPart(deep)))
+	answered := newTask("t3", "c1")
+	answered.History = []*a2a.Message{a2a.NewMessageForTask(a2a.MessageRoleUser, answered, a2a.NewTextPart("draw a cat"))}
+	applyEvents(t, ts, "owner", answered, a2a.NewArtifactEvent(answered, a2a.NewDataPart(deep)))
+	finished := newTask("t5", "c1")
+	finished.History = []*a2a.Message{a2a.NewMessageForTask(a2a.MessageRoleUser, finished, a2a.NewTextPart("a fish"))}
+	applyEvents(t, ts, "owner", finished,
+		a2a.NewStatusUpdateEvent(finished, a2a.TaskStateInputRequired, a2a.NewMessageForTask(a2a.MessageRoleAgent, finished, a2a.NewDataPart(deep))),
+		a2a.NewArtifactEvent(finished, a2a.NewDataPart(deep)),
+		a2a.NewStatusUpdateEvent(finished, a2a.TaskStateCompleted, nil))
+	plain := newTask("t4", "c1")
+	plain.History = []*a2a.Message{a2a.NewMessageForTask(a2a.MessageRoleUser, plain, a2a.NewTextPart("a dog"))}
+	applyEvents(t, ts, "owner", plain)
+
+	sums, err := ts.ListSummaries(asUser("owner"), &a2a.ListTasksRequest{})
+
+	if err != nil {
+		t.Fatalf("TaskStore.ListSummaries() error = %v", err)
+	}
+	got := map[a2a.TaskID]string{}
+	for _, sum := range sums {
+		got[sum.Task.ID] = "none"
+		if sum.Prompt != nil {
+			got[sum.Task.ID] = fmt.Sprintf("%d parts: %s", len(sum.Prompt.Parts), a2atext.Message(sum.Prompt))
+		}
+	}
+	want := map[a2a.TaskID]string{"t1": "1 parts: ", "t2": "1 parts: ", "t3": "1 parts: draw a cat", "t4": "1 parts: a dog", "t5": "1 parts: a fish"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("TaskStore.ListSummaries() wrong result (-want +got) diff = %s", diff)
+	}
+}

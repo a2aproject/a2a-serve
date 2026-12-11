@@ -24,7 +24,7 @@ import (
 
 func TestLimitsCheck(t *testing.T) {
 	t.Parallel()
-	limits := Limits{Parts: 3, Text: 12, Metadata: 12, Extensions: 2, References: 2, ID: 4}
+	limits := Limits{Parts: 3, Text: 12, Metadata: 12, Depth: 2, Extensions: 2, References: 2, ID: 4}
 	tests := []struct {
 		name       string
 		parts      []*a2a.Part
@@ -57,6 +57,24 @@ func TestLimitsCheck(t *testing.T) {
 			parts:    []*a2a.Part{{Content: a2a.Text("a"), Metadata: map[string]any{"k": "v"}}},
 			metadata: map[string]any{"k": "v"},
 			wantErr:  "the metadata of a message and its parts may have at most 12 bytes, got 18",
+		},
+		{name: "data nested within the limit", parts: []*a2a.Part{a2a.NewDataPart([]any{[]any{`\"[[`}})}},
+		{
+			name:    "data nested too deep",
+			parts:   []*a2a.Part{a2a.NewTextPart("a"), a2a.NewDataPart([]any{[]any{[]any{}}})},
+			wantErr: "the data of part 2 of a message may nest at most 2 levels, got 3",
+		},
+		{name: "metadata nested within the limit", parts: []*a2a.Part{a2a.NewTextPart("a")}, metadata: map[string]any{"k": []any{}}},
+		{
+			name:     "metadata nested too deep",
+			parts:    []*a2a.Part{a2a.NewTextPart("a")},
+			metadata: map[string]any{"k": map[string]any{"k": []any{}}},
+			wantErr:  "the metadata of a message may nest at most 2 levels, got 3",
+		},
+		{
+			name:    "part metadata nested too deep",
+			parts:   []*a2a.Part{{Content: a2a.Text("a"), Metadata: map[string]any{"k": []any{[]any{}}}}},
+			wantErr: "the metadata of part 1 of a message may nest at most 2 levels, got 3",
 		},
 		{name: "null part", parts: []*a2a.Part{nil}, wantErr: "part 1 of a message is null"},
 		{name: "null part after a text part", parts: []*a2a.Part{a2a.NewTextPart("hi"), nil}, wantErr: "part 2 of a message is null"},
@@ -110,7 +128,7 @@ func TestLimitsCheck(t *testing.T) {
 
 func TestLimitsCheckParts(t *testing.T) {
 	t.Parallel()
-	limits := Limits{Parts: 1, Text: 5, Metadata: 20}
+	limits := Limits{Parts: 1, Text: 5, Metadata: 20, Depth: 2}
 
 	err := limits.CheckParts("a reply", []*a2a.Part{a2a.NewTextPart("a")}, map[string]any{"k": "v"}, map[string]any{"key": "value"})
 
@@ -122,7 +140,7 @@ func TestLimitsCheckParts(t *testing.T) {
 
 func TestMessageCheck(t *testing.T) {
 	t.Parallel()
-	check := NewMessageCheck(Limits{Parts: 1, Text: 10})
+	check := NewMessageCheck(Limits{Parts: 1, Text: 10, Depth: 2})
 	tooMany := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("a"), a2a.NewTextPart("b"))
 	tests := []struct {
 		name    string

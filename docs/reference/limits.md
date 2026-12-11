@@ -43,6 +43,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Parts of a message | 1000 |
 | Text and data of a message | 1 MiB in all. A data part counts with its JSON. |
 | Metadata of a message and its parts | 64 KiB of JSON in all |
+| Nesting of the JSON of a data part or of metadata | 128 levels of arrays and objects |
 | `extensions` of a message | 32, each at most 1 KiB |
 | `referenceTaskIds` of a message | 32, each at most 1 KiB |
 | Files of a message | The largest request body ([HTTP Routes](http-routes.md#request-limits)) |

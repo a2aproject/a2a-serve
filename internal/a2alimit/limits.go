@@ -34,6 +34,10 @@ const (
 	// MaxMetadata is the most bytes of JSON the metadata of a message and
 	// its parts may have together.
 	MaxMetadata = 64 << 10
+	// MaxDepth is the most levels of arrays and objects the JSON of a data
+	// part or of metadata may nest. SQLite refuses JSON nested deeper than
+	// 1000 levels, and the store adds a few levels around a message.
+	MaxDepth = 128
 	// MaxExtensions is the most extensions a message may name.
 	MaxExtensions = 32
 	// MaxReferenceTasks is the most tasks a message may refer to.
@@ -59,6 +63,9 @@ type Limits struct {
 	// Metadata is the most bytes of JSON the metadata of a message and its
 	// parts may have.
 	Metadata int
+	// Depth is the most levels of arrays and objects the JSON of a data
+	// part or of metadata may nest.
+	Depth int
 	// Extensions is the most extensions a message may name.
 	Extensions int
 	// References is the most tasks a message may refer to.
@@ -75,6 +82,7 @@ func Default() Limits {
 		Parts:      MaxParts,
 		Text:       MaxText,
 		Metadata:   MaxMetadata,
+		Depth:      MaxDepth,
 		Extensions: MaxExtensions,
 		References: MaxReferenceTasks,
 		ID:         MaxID,
@@ -118,11 +126,14 @@ func (l Limits) CheckParts(what string, parts []*a2a.Part, metadata ...map[strin
 	}
 	text, meta := 0, 0
 	for _, m := range metadata {
-		n, err := metadataSize(m)
+		data, err := marshalMetadata(m)
 		if err != nil {
 			return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the metadata of %s isn't valid JSON: %v", what, err))
 		}
-		meta += n
+		if d := depth(data); d > l.Depth {
+			return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the metadata of %s may nest at most %d levels, got %d", what, l.Depth, d))
+		}
+		meta += len(data)
 	}
 	for i, p := range parts {
 		if p == nil {
@@ -136,13 +147,19 @@ func (l Limits) CheckParts(what string, parts []*a2a.Part, metadata ...map[strin
 			if err != nil {
 				return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the data of part %d of %s isn't valid JSON: %v", i+1, what, err))
 			}
+			if d := depth(data); d > l.Depth {
+				return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the data of part %d of %s may nest at most %d levels, got %d", i+1, what, l.Depth, d))
+			}
 			text += len(data)
 		}
-		n, err := metadataSize(p.Metadata)
+		data, err := marshalMetadata(p.Metadata)
 		if err != nil {
 			return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the metadata of a part isn't valid JSON: %v", err))
 		}
-		meta += n
+		if d := depth(data); d > l.Depth {
+			return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the metadata of part %d of %s may nest at most %d levels, got %d", i+1, what, l.Depth, d))
+		}
+		meta += len(data)
 	}
 	if text > l.Text {
 		return a2a.NewError(a2a.ErrInvalidParams, fmt.Sprintf("the text and data of %s may have at most %d bytes, got %d", what, l.Text, text))
@@ -153,12 +170,38 @@ func (l Limits) CheckParts(what string, parts []*a2a.Part, metadata ...map[strin
 	return nil
 }
 
-func metadataSize(m map[string]any) (int, error) {
+func marshalMetadata(m map[string]any) ([]byte, error) {
 	if len(m) == 0 {
-		return 0, nil
+		return nil, nil
 	}
-	data, err := json.Marshal(m)
-	return len(data), err
+	return json.Marshal(m)
+}
+
+// depth returns the most levels of arrays and objects that the valid JSON
+// data nests.
+func depth(data []byte) int {
+	level, most, inString, escaped := 0, 0, false, false
+	for _, c := range data {
+		switch {
+		case escaped:
+			escaped = false
+		case inString:
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inString = false
+			}
+		case c == '"':
+			inString = true
+		case c == '[' || c == '{':
+			level++
+			most = max(most, level)
+		case c == ']' || c == '}':
+			level--
+		}
+	}
+	return most
 }
 
 // MessageCheck is a call interceptor that refuses messages over the limits,
