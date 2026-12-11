@@ -158,3 +158,53 @@ func TestGuestBodiesPassEmptyBodiesPastWaitingOnes(t *testing.T) {
 	release()
 	<-waiting
 }
+
+func TestGuestBodiesReleaseOnceTheHandlerIsDoneWithTheBody(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		path  string
+		done  func(io.ReadCloser) error
+		start bool
+	}{
+		{name: "read to the end", path: "/message:stream", done: func(body io.ReadCloser) error {
+			_, err := io.Copy(io.Discard, body)
+			return err
+		}},
+		{name: "closed", path: "/message:stream", done: func(body io.ReadCloser) error { return body.Close() }},
+		{name: "response started", path: "/tasks/t1:subscribe", start: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			bodies := newGuestBodies(1<<20, 50*time.Millisecond)
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			held := bodies.handler(protocolREST, protocolREST.readBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.start {
+					w.(http.Flusher).Flush()
+				} else if err := tc.done(r.Body); err != nil {
+					t.Errorf("finishing the body error = %v", err)
+				}
+				close(entered)
+				<-release
+			})))
+			go func() {
+				defer close(done)
+				held.ServeHTTP(httptest.NewRecorder(), guestBodyRequest(guestPrincipal, tc.path, 1<<20, false))
+			}()
+			<-entered
+			defer func() {
+				close(release)
+				<-done
+			}()
+			h := bodies.handler(protocolREST, protocolREST.readBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})))
+			rec := httptest.NewRecorder()
+
+			h.ServeHTTP(rec, guestBodyRequest(guestPrincipal, "/message:send", 1<<20, false))
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("POST status = %d (%s), want %d", rec.Code, rec.Body, http.StatusOK)
+			}
+		})
+	}
+}
