@@ -25,6 +25,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
 )
 
 // maxEndedTurns bounds the errors of AfterTurn that wait for the final
@@ -83,14 +84,21 @@ func (w *workspaceTurns) attach(key string, att Attachment) (detach func()) {
 
 // hooksOf returns the hooks of the process of the conversation of execCtx.
 func (w *workspaceTurns) hooksOf(ctx context.Context, execCtx *a2asrv.ExecutorContext) *turnHooks {
-	key, err := w.keyOf(ctx, execCtx.ContextID)
+	h, err := w.lookup(ctx, execCtx)
 	if err != nil {
 		w.log().Warn("looking up the session of a conversation", "context", execCtx.ContextID, "error", err)
-		return nil
+	}
+	return h
+}
+
+func (w *workspaceTurns) lookup(ctx context.Context, execCtx *a2asrv.ExecutorContext) (*turnHooks, error) {
+	key, err := w.keyOf(ctx, execCtx.ContextID)
+	if err != nil {
+		return nil, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.hooks[key]
+	return w.hooks[key], nil
 }
 
 // prompt wraps the Prompt hook of a2aacp, which runs once the turn before
@@ -113,6 +121,45 @@ func (w *workspaceTurns) prompt(next func(context.Context, *a2asrv.ExecutorConte
 		}
 		return execCtx.Message.Parts, nil
 	}
+}
+
+// session wraps the Session hook of a2aacp, which runs before the prompt
+// whenever the process of the turn doesn't have the session of the
+// conversation: a process that started after the Prompt hook, also the
+// new process of a retry after the agent exited. The task then holds the
+// hooks of that process, whose BeforeTurn runs before next, and whose
+// error fails the turn before the agent gets the prompt.
+func (w *workspaceTurns) session(next func(context.Context, *a2asrv.ExecutorContext) (a2aacp.SessionParams, error)) func(context.Context, *a2asrv.ExecutorContext) (a2aacp.SessionParams, error) {
+	return func(ctx context.Context, execCtx *a2asrv.ExecutorContext) (a2aacp.SessionParams, error) {
+		h, err := w.lookup(ctx, execCtx)
+		if err != nil {
+			return a2aacp.SessionParams{}, err
+		}
+		if err := w.hold(ctx, execCtx.TaskID, h); err != nil {
+			return a2aacp.SessionParams{}, err
+		}
+		return next(ctx, execCtx)
+	}
+}
+
+// hold makes the task id hold h: it releases the hooks it holds of another
+// process, which no turn used, and begins h.
+func (w *workspaceTurns) hold(ctx context.Context, id a2a.TaskID, h *turnHooks) error {
+	w.mu.Lock()
+	held := w.held[id]
+	if held == h {
+		w.mu.Unlock()
+		return nil
+	}
+	delete(w.held, id)
+	w.mu.Unlock()
+	if held != nil {
+		<-held.lock
+	}
+	if h == nil {
+		return nil
+	}
+	return w.begin(ctx, id, h)
 }
 
 // begin takes the lock of h for the task id and runs BeforeTurn.
@@ -144,10 +191,10 @@ func (w *workspaceTurns) takeHeld(id a2a.TaskID) *turnHooks {
 }
 
 // turn wraps the Turn hook of a2aacp, so that AfterTurn runs when the turn
-// ends, before the end of next, and the lock is released after it. A turn
-// whose process started during its prompt finds the hooks only now: it
-// waits for the lock and runs BeforeTurn here, before the agent gets the
-// prompt, and an error of BeforeTurn fails its final event.
+// ends, before the end of next, and the lock is released after it. The
+// Prompt and Session hooks take the hooks of every process that has them;
+// a turn that holds none still finds them here, and since the agent gets
+// the prompt anyway, an error of BeforeTurn fails its final event.
 func (w *workspaceTurns) turn(next func(context.Context, *a2asrv.ExecutorContext) func()) func(context.Context, *a2asrv.ExecutorContext) func() {
 	return func(ctx context.Context, execCtx *a2asrv.ExecutorContext) func() {
 		h := w.takeHeld(execCtx.TaskID)

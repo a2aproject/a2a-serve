@@ -47,3 +47,9 @@ func (loopbackResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.
 
 // EngineModes are the modes of the internal rules, which Mode mirrors.
 var EngineModes = egressrules.Modes
+
+// AddBoundary adds a boundary to e, as a new kind of connection would.
+func (e *Endpoint) AddBoundary() error {
+	_, err := e.newBoundary(nil)
+	return err
+}

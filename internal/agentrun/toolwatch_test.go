@@ -193,3 +193,63 @@ func TestToolWatchFollowsBoundedTasks(t *testing.T) {
 		t.Fatalf("tasks followed = %d in an order of %d, want %d", len(w.tasks), len(w.order), maxWatchedTasks)
 	}
 }
+
+func TestToolWatchKeepsBoundedOpenCalls(t *testing.T) {
+	t.Parallel()
+	w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {}, nil)
+	conv := w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate))
+	execCtx := &a2asrv.ExecutorContext{TaskID: "task"}
+	for i := range maxOpenToolCalls + 10 {
+		raw := `{"sessionUpdate":"tool_call","toolCallId":"t` + strconv.Itoa(i) + `","status":"pending"}`
+		if _, err := conv.Convert(t.Context(), execCtx, a2aacp.Update{Type: "tool_call", Raw: []byte(raw)}); err != nil {
+			t.Fatalf("Converter.Convert() error = %v", err)
+		}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if got := len(w.tasks[execCtx.TaskID]); got != maxOpenToolCalls {
+		t.Fatalf("open tool calls followed = %d, want %d", got, maxOpenToolCalls)
+	}
+}
+
+func TestToolWatchKeepsCutOutputOfOpenCalls(t *testing.T) {
+	t.Parallel()
+	w := newToolWatch(func(context.Context, *a2asrv.ExecutorContext, ToolResult) {}, nil)
+	conv := w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate))
+	execCtx := &a2asrv.ExecutorContext{TaskID: "task"}
+	raw := `{"sessionUpdate":"tool_call","toolCallId":"t1","status":"in_progress","rawOutput":"` + strings.Repeat("x", 4*MaxToolOutput) + `"}`
+	if _, err := conv.Convert(t.Context(), execCtx, a2aacp.Update{Type: "tool_call", Raw: []byte(raw)}); err != nil {
+		t.Fatalf("Converter.Convert() error = %v", err)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	tc := w.tasks[execCtx.TaskID]["t1"]
+	if tc == nil {
+		t.Fatalf("open tool call t1 isn't followed")
+	}
+	if len(tc.Output) != MaxToolOutput || !tc.Truncated {
+		t.Fatalf("open tool call kept %d bytes of output, truncated = %v, want %d and true", len(tc.Output), tc.Truncated, MaxToolOutput)
+	}
+}
+
+func TestToolWatchReportsOutputCutBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+	var got []ToolResult
+	w := newToolWatch(func(_ context.Context, _ *a2asrv.ExecutorContext, r ToolResult) { got = append(got, r) }, nil)
+	conv := w.converter(a2aacp.ConverterFunc(a2aacp.ConvertUpdate))
+	execCtx := &a2asrv.ExecutorContext{TaskID: "task"}
+	long := strings.Repeat("x", MaxToolOutput+1)
+	for _, raw := range []string{
+		`{"sessionUpdate":"tool_call","toolCallId":"t1","title":"cat","kind":"read","status":"in_progress","rawOutput":"` + long + `"}`,
+		`{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}`,
+	} {
+		typ, _, _ := strings.Cut(strings.TrimPrefix(raw, `{"sessionUpdate":"`), `"`)
+		if _, err := conv.Convert(t.Context(), execCtx, a2aacp.Update{Type: typ, Raw: []byte(raw)}); err != nil {
+			t.Fatalf("Converter.Convert() error = %v", err)
+		}
+	}
+	want := []ToolResult{{ID: "t1", Kind: "read", Title: "cat", Status: "completed", Output: long[:MaxToolOutput], Truncated: true}}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Fatalf("ToolDone got wrong results (-want +got) diff = %s", diff)
+	}
+}
