@@ -59,6 +59,9 @@ type Watches struct {
 
 	mu       sync.Mutex
 	watching map[string]bool
+	// relayed are the IDs of the questions relayed for the watches in
+	// watching, so that a poll doesn't store the question again.
+	relayed map[string]string
 	// callers are the contexts whose A2A caller waits for their task, which
 	// is asked the questions of the agents it calls.
 	callers map[string]*callerWait
@@ -124,6 +127,7 @@ func NewWatches(ctx context.Context, deps WatchesDeps) *Watches {
 		timings:  deps.Timings,
 		ctx:      ctx,
 		watching: map[string]bool{},
+		relayed:  map[string]string{},
 		callers:  map[string]*callerWait{},
 	}
 }
@@ -139,12 +143,24 @@ func (ws *Watches) relay(ctx context.Context, claims Claims, agent string, task 
 	if user == "" {
 		user = auth.OwnerID
 	}
-	rec, err := ws.records.NewRecord(ctx, task.ID, task.ContextID, agent, user, q)
-	if errors.Is(err, store.ErrExists) {
+	key := agent + "|" + string(task.ID)
+	ws.mu.Lock()
+	seen := ws.relayed[key] == q.ID
+	ws.mu.Unlock()
+	if seen {
 		return
 	}
-	if err != nil {
+	rec, err := ws.records.NewRecord(ctx, task.ID, task.ContextID, agent, user, q)
+	if err != nil && !errors.Is(err, store.ErrExists) {
 		slog.Error("storing remote question", "error", err)
+		return
+	}
+	ws.mu.Lock()
+	if ws.watching[key] {
+		ws.relayed[key] = q.ID
+	}
+	ws.mu.Unlock()
+	if err != nil {
 		return
 	}
 	// The task asks one question at a time, so a new one replaces those
@@ -394,6 +410,9 @@ func (ws *Watches) check(ctx context.Context, w *store.Watch, claims Claims) (st
 // ends the tasks that ask them in its conversation. A task whose caller
 // answered the question waits for the outcome, and runs on.
 func (ws *Watches) endQuestions(ctx context.Context, w store.Watch) {
+	ws.mu.Lock()
+	delete(ws.relayed, w.Contact+"|"+w.TaskID)
+	ws.mu.Unlock()
 	ws.closeRemote(ctx, w.Contact, w.TaskID, "")
 	if ws.awaited(w.OriginContextID) {
 		return
@@ -460,6 +479,7 @@ func (ws *Watches) done(key string) {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	delete(ws.watching, key)
+	delete(ws.relayed, key)
 }
 
 // watchGiveUp is how long a watched task's agent may be unreachable.

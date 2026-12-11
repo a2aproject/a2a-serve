@@ -44,12 +44,15 @@ const (
 // and retry decides whether to edit the current file. A result that
 // equals config.yaml returns an empty result.
 func Edit(ctx context.Context, d agentdir.Dir, client *controlapi.Client, edit func(path string) error, retry func(error) (bool, error)) (*Result, error) {
-	cur, err := os.ReadFile(d.ConfigPath())
-	if err != nil {
-		return nil, err
-	}
-	base, content, err := startOf(d, cur)
-	if err != nil {
+	var cur, base, content []byte
+	if err := d.LockConfig(func() error {
+		var err error
+		if cur, err = os.ReadFile(d.ConfigPath()); err != nil {
+			return err
+		}
+		base, content, err = startOf(d, cur)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	resumed := !bytes.Equal(content, cur)
@@ -154,13 +157,15 @@ func startOf(d agentdir.Dir, cur []byte) (base, content []byte, err error) {
 // config.yaml stayed as it was.
 func keepDraft(d agentdir.Dir, edited, base []byte) error {
 	path := d.ConfigDraftPath()
-	err := fsutil.MkdirPrivate(d.StateDir())
-	if err == nil {
-		err = fsutil.WriteAtomic(d.ConfigDraftBasePath(), base, 0o600)
-	}
-	if err == nil {
-		err = fsutil.WriteAtomic(path, edited, 0o600)
-	}
+	err := d.LockConfig(func() error {
+		if err := fsutil.MkdirPrivate(d.StateDir()); err != nil {
+			return err
+		}
+		if err := fsutil.WriteAtomic(d.ConfigDraftBasePath(), base, 0o600); err != nil {
+			return err
+		}
+		return fsutil.WriteAtomic(path, edited, 0o600)
+	})
 	if err != nil {
 		return fmt.Errorf("config.yaml was not changed, and saving your edit failed: %w", err)
 	}
@@ -170,10 +175,16 @@ func keepDraft(d agentdir.Dir, edited, base []byte) error {
 // removeDraft deletes the draft of an earlier rejected edit, which a
 // finished edit replaces.
 func removeDraft(d agentdir.Dir) {
-	for _, path := range []string{d.ConfigDraftPath(), d.ConfigDraftBasePath()} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			slog.Warn("removing the draft of config.yaml", "path", path, "error", err)
+	err := d.LockConfig(func() error {
+		for _, path := range []string{d.ConfigDraftPath(), d.ConfigDraftBasePath()} {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Warn("removing the draft of config.yaml", "path", path, "error", err)
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		slog.Warn("removing the draft of config.yaml", "error", err)
 	}
 }
 

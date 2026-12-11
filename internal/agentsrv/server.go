@@ -230,11 +230,15 @@ type Server struct {
 	// their last events.
 	turns turncount.Count
 
-	// instructionsMu serializes rewrites of the harness instruction files,
-	// and guards storageNotes, the note on the storage of each agent home.
-	instructionsMu sync.Mutex
-	storageNotes   map[string]string
-	timings        Timings
+	// instructionsMu serializes writes of the harness instruction files of
+	// each home, and guards storageNotes, the note on the storage of each
+	// agent home, and the generations of the instructions: the last one
+	// started, and the one written into each home.
+	instructionsMu      sync.Mutex
+	storageNotes        map[string]string
+	instructionsGen     uint64
+	instructionsWritten map[string]uint64
+	timings             Timings
 	// lockFile is the lock file of the state directory the server opened.
 	lockFile os.FileInfo
 }

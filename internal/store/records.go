@@ -284,6 +284,22 @@ var ErrChanged = errors.New("the record changed since it was read")
 // is stored. It returns [ErrNotFound] if the node is gone and [ErrChanged]
 // if another update was faster.
 func (s *Store) UpdateNode(ctx context.Context, prev, next Node) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error { return updateNode(ctx, tx, prev, next) })
+}
+
+// UpdateNodeWithCode is [Store.UpdateNode] which also replaces the pending
+// codes of the node with code, in one transaction, so that a node that
+// changed meanwhile keeps its codes.
+func (s *Store) UpdateNodeWithCode(ctx context.Context, prev, next Node, code string, expires time.Time) error {
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if err := updateNode(ctx, tx, prev, next); err != nil {
+			return err
+		}
+		return replaceCode(ctx, tx, code, Code{Pairing: next.ID, Expires: expires})
+	})
+}
+
+func updateNode(ctx context.Context, tx *sql.Tx, prev, next Node) error {
 	oldHeaders, err := json.Marshal(prev.Headers)
 	if err != nil {
 		return err
@@ -292,7 +308,7 @@ func (s *Store) UpdateNode(ctx context.Context, prev, next Node) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.exec(ctx, `UPDATE nodes SET name = ?, description = ?, webhook = ?, headers = ?, secret = ?, token_hash = ?
+	res, err := tx.ExecContext(ctx, `UPDATE nodes SET name = ?, description = ?, webhook = ?, headers = ?, secret = ?, token_hash = ?
 		WHERE id = ? AND name = ? AND description = ? AND webhook = ? AND headers = ? AND secret = ? AND token_hash = ?`,
 		next.Name, next.Description, next.Webhook, string(headers), next.Secret, next.TokenHash,
 		prev.ID, prev.Name, prev.Description, prev.Webhook, string(oldHeaders), prev.Secret, prev.TokenHash)
@@ -306,7 +322,12 @@ func (s *Store) UpdateNode(ctx context.Context, prev, next Node) error {
 	if n > 0 {
 		return nil
 	}
-	if _, err := s.Node(ctx, prev.ID); err != nil {
+	var one int
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM nodes WHERE id = ?`, prev.ID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
 		return err
 	}
 	return ErrChanged

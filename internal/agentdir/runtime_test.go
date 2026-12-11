@@ -220,3 +220,46 @@ func TestRuntimePendingSecrets(t *testing.T) {
 		t.Fatalf("Runtime.PendingSecrets() wrong result (-want +got) diff = %s", diff)
 	}
 }
+
+func TestRuntimeFailedUpdateKeepsRunningMessengers(t *testing.T) {
+	t.Parallel()
+	email := &EmailConfig{Address: "agent@example.com"}
+	rt, d := newRuntime(t, &Config{Name: "coder", Harness: "opencode", Messengers: MessengersConfig{Email: email}})
+	if err := os.WriteFile(d.ConfigPath(), []byte("name: [unterminated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := rt.Update(func(c *Config) error {
+		c.Messengers.Email.Address = "other@example.com"
+		return nil
+	})
+
+	if err == nil {
+		t.Fatalf("Runtime.Update() error = nil, want a parse error")
+	}
+	if got := rt.Config().Messengers.Email.Address; got != "agent@example.com" {
+		t.Fatalf("Runtime.Config().Messengers.Email.Address = %q, want %q", got, "agent@example.com")
+	}
+}
+
+func TestRuntimeConfigReturnsDeepCopy(t *testing.T) {
+	t.Parallel()
+	rt, _ := newRuntime(t, &Config{
+		Name:       "coder",
+		Harness:    "opencode",
+		Mounts:     []string{"/src"},
+		Messengers: MessengersConfig{Telegram: &TelegramConfig{Token: "tg"}},
+		Approvals:  ApprovalsConfig{RemovedApprovers: []string{"owner"}},
+	})
+
+	c := rt.Config()
+	c.Mounts[0] = "/other"
+	c.Messengers.Telegram.Token = "changed"
+	c.Approvals.RemovedApprovers[0] = "changed"
+
+	got := rt.Config()
+	want := [3]string{"/src", "tg", "owner"}
+	if diff := cmp.Diff(want, [3]string{got.Mounts[0], got.Messengers.Telegram.Token, got.Approvals.RemovedApprovers[0]}); diff != "" {
+		t.Fatalf("Runtime.Config() shares state with the running config (-want +got) diff = %s", diff)
+	}
+}

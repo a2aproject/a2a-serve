@@ -279,7 +279,7 @@ func apply(ctx context.Context, d agentdir.Dir, client *controlapi.Client, mutat
 			return nil, err
 		}
 	}
-	if err := saveConfig(d, mutate, raw, store, del); err != nil {
+	if res.Secrets, err = saveConfig(d, mutate, raw, store, created); err != nil {
 		return nil, err
 	}
 	if then != nil {
@@ -342,15 +342,20 @@ func CheckEnclosing(ctx context.Context, d agentdir.Dir) error {
 
 // saveConfig stores the secrets store, saves the hand edit raw as
 // config.yaml, or the config on disk with mutate applied, and deletes the
-// secrets del last, so that a failure leaves no reference to a deleted
-// secret. It holds the lock of config.yaml throughout, and reads the config
-// again under it, so that changes saved since apply read it, by other
-// commands or the running server, are kept, or refuse the hand edit before
-// anything is saved. mutate runs again on that config, and the secrets of
-// its first run are the ones saved.
-func saveConfig(d agentdir.Dir, mutate Mutation, raw *rawEdit, store agentdir.Secrets, del []string) error {
-	return d.LockConfig(func() error {
-		write := func() error { return fsutil.WriteAtomic(d.ConfigPath(), raw.data, 0o644) }
+// secrets mutate drops last, so that a failure leaves no reference to a
+// deleted secret. It holds the lock of config.yaml throughout, and reads
+// the config again under it, so that changes saved since apply read it, by
+// other commands or the running server, are kept, or refuse the hand edit
+// before anything is saved. mutate runs again on that config, which is
+// checked again, and decides the secrets to store and delete; the values
+// of store, from its first run, win, since a running server may have them.
+// It returns the changes of the secrets it saved.
+func saveConfig(d agentdir.Dir, mutate Mutation, raw *rawEdit, store agentdir.Secrets, created bool) (changes []SecretChange, err error) {
+	err = d.LockConfig(func() error {
+		stored, err := d.LoadSecrets()
+		if err != nil {
+			return err
+		}
 		if raw != nil {
 			cur, err := os.ReadFile(d.ConfigPath())
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -359,24 +364,51 @@ func saveConfig(d agentdir.Dir, mutate Mutation, raw *rawEdit, store agentdir.Se
 			if !bytes.Equal(cur, raw.base) {
 				return ErrConfigChanged
 			}
-		} else {
-			cfg, err := d.LoadOrNewConfig()
-			if err != nil {
-				return err
-			}
-			if _, _, err := mutate(cfg); err != nil {
-				return &agentdir.SettingsError{Err: err}
-			}
-			write = func() error { return d.SaveConfig(cfg) }
+			changes = secretChanges(stored, store, nil)
+			return saveFiles(d, store, func() error { return fsutil.WriteAtomic(d.ConfigPath(), raw.data, 0o644) }, nil)
 		}
-		if err := d.SaveSecrets(store); err != nil {
+		base, err := d.LoadOrNewConfig()
+		if err != nil {
 			return err
 		}
-		if err := write(); err != nil {
-			return err
+		cfg := base.Clone()
+		again, del, err := mutate(cfg)
+		if err != nil {
+			return &agentdir.SettingsError{Err: err}
 		}
-		return d.DeleteSecrets(del...)
+		again = maps.Clone(again)
+		if again == nil {
+			again = agentdir.Secrets{}
+		}
+		maps.Copy(again, store)
+		all := maps.Clone(stored)
+		maps.Copy(all, again)
+		for _, name := range del {
+			delete(all, name)
+		}
+		problems := d.ConfigProblems(cfg, all)
+		if !created {
+			problems = agentdir.AddedProblems(problems, d.ConfigProblems(base, stored))
+		}
+		if problems != nil {
+			return &agentdir.SettingsError{Err: problems}
+		}
+		changes = secretChanges(stored, again, del)
+		return saveFiles(d, again, func() error { return d.SaveConfig(cfg) }, del)
 	})
+	return changes, err
+}
+
+// saveFiles stores the secrets store, runs write, and deletes the secrets
+// del last.
+func saveFiles(d agentdir.Dir, store agentdir.Secrets, write func() error, del []string) error {
+	if err := d.SaveSecrets(store); err != nil {
+		return err
+	}
+	if err := write(); err != nil {
+		return err
+	}
+	return d.DeleteSecrets(del...)
 }
 
 func secretChanges(stored, store agentdir.Secrets, del []string) []SecretChange {

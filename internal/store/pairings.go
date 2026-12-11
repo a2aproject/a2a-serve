@@ -506,14 +506,16 @@ func (s *Store) InviteCode(ctx context.Context, p Pairing, code string, expires 
 // ReplaceCode stores a code by its hash and deletes the other codes of its
 // pairing, so that at most one of them is pending.
 func (s *Store) ReplaceCode(ctx context.Context, code string, c Code) error {
-	return s.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM codes WHERE pairing = ?`, c.Pairing); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO codes (hash, pairing, expires) VALUES (?, ?, ?)`,
-			cryptoutil.Hash(code), c.Pairing, c.Expires.UnixNano())
+	return s.inTx(ctx, func(tx *sql.Tx) error { return replaceCode(ctx, tx, code, c) })
+}
+
+func replaceCode(ctx context.Context, tx *sql.Tx, code string, c Code) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM codes WHERE pairing = ?`, c.Pairing); err != nil {
 		return err
-	})
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO codes (hash, pairing, expires) VALUES (?, ?, ?)`,
+		cryptoutil.Hash(code), c.Pairing, c.Expires.UnixNano())
+	return err
 }
 
 // ErrCodeExpired is returned when a code was found but has expired.

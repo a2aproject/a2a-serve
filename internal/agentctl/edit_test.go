@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -662,5 +663,40 @@ func TestEditAppliesTheDraftOfAFileThatDoesNotParse(t *testing.T) {
 	}
 	if _, err := os.Stat(d.ConfigDraftPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("os.Stat(draft) error = %v, want the draft removed", err)
+	}
+}
+
+func TestEditWaitsForConfigLock(t *testing.T) {
+	t.Parallel()
+	d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode"}, nil)
+	locked := make(chan struct{})
+	unlock := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- d.LockConfig(func() error {
+			close(locked)
+			<-unlock
+			return nil
+		})
+	}()
+	<-locked
+	edited := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := Edit(t.Context(), d, controlapi.NewClient(d), func(string) error { close(edited); return nil }, func(error) (bool, error) { return false, nil })
+		done <- err
+	}()
+
+	select {
+	case <-edited:
+		t.Fatalf("Edit() opened the file while the config was locked")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(unlock)
+	if err := <-holderDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("Edit() error = %v", err)
 	}
 }

@@ -204,9 +204,16 @@ func (n *Host) tasks(ctx context.Context, id string) *store.TaskStore {
 	return ts
 }
 
+// failedInterrupted reports whether the interrupted tasks of the node id
+// were failed.
+func (n *Host) failedInterrupted(id string) bool {
+	n.failMu.Lock()
+	defer n.failMu.Unlock()
+	return n.failed[id]
+}
+
 // Handler returns the A2A handler of a node.
 func (n *Host) Handler(id string) a2asrv.RequestHandler {
-	ts := n.tasks(context.Background(), id)
 	// Two handlers for one node would keep separate queues of its tasks.
 	n.handlerMu.Lock()
 	defer n.handlerMu.Unlock()
@@ -214,8 +221,12 @@ func (n *Host) Handler(id string) a2asrv.RequestHandler {
 	h, ok := n.handlers[id]
 	n.mu.Unlock()
 	if ok {
+		if !n.failedInterrupted(id) {
+			n.tasks(context.Background(), id)
+		}
 		return h
 	}
+	ts := n.tasks(context.Background(), id)
 	h = a2alimit.NewHandler(a2asrv.NewHandler(&nodeExecutor{n: n, node: id},
 		a2asrv.WithTaskStore(savingStore{Store: ts.CutLists(), saves: n.saves}),
 		a2asrv.WithUpdateMaterializer(ts.UpdateMaterializer()),

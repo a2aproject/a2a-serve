@@ -169,6 +169,13 @@ func (s *Server) writeInstructions(ctx context.Context) error {
 // harness uses your own home, which is left alone. A home that fails the
 // sandbox checks is skipped, since the agent may have redirected it.
 func (s *Server) writeInstructionsIn(ctx context.Context, homes ...string) error {
+	// A later generation reads the agents later, so a home keeps the
+	// instructions of the latest one that wrote it. Homes are written one
+	// at a time, so that other writers don't wait for the whole walk.
+	s.instructionsMu.Lock()
+	s.instructionsGen++
+	gen := s.instructionsGen
+	s.instructionsMu.Unlock()
 	cfg := s.rt.Config()
 	if cfg.Sandbox == agentprofile.SandboxLocal {
 		return nil
@@ -177,8 +184,6 @@ func (s *Server) writeInstructionsIn(ctx context.Context, homes ...string) error
 	if err != nil {
 		return err
 	}
-	s.instructionsMu.Lock()
-	defer s.instructionsMu.Unlock()
 	callsPeers := s.clients != nil && s.clients.CallsPeers()
 	var peers []AgentRef
 	if callsPeers {
@@ -211,19 +216,36 @@ func (s *Server) writeInstructionsIn(ctx context.Context, homes ...string) error
 			slog.Warn("skipped writing the instructions into an agent home", "home", home, "error", err)
 			continue
 		}
-		body := sb.String()
-		if note := s.storageNotes[home]; note != "" {
-			body += "\n" + note + "\n"
-		}
-		for _, f := range instructionFiles {
-			err := writeSection(home, f, body)
-			if errors.Is(err, fsutil.ErrNotRegular) || errors.Is(err, fsutil.ErrTooLarge) {
-				slog.Warn("skipped writing the instructions into a file the server can't read", "file", filepath.Join(home, f), "error", err)
-				continue
-			}
-			errs = append(errs, err)
-		}
+		errs = append(errs, s.writeHomeInstructions(home, sb.String(), gen))
 	}
+	return errors.Join(errs...)
+}
+
+// writeHomeInstructions writes body, of the generation gen, and the storage
+// note of home into its instruction files, unless a later generation wrote
+// them.
+func (s *Server) writeHomeInstructions(home, body string, gen uint64) error {
+	s.instructionsMu.Lock()
+	defer s.instructionsMu.Unlock()
+	if s.instructionsWritten[home] > gen {
+		return nil
+	}
+	if note := s.storageNotes[home]; note != "" {
+		body += "\n" + note + "\n"
+	}
+	var errs []error
+	for _, f := range instructionFiles {
+		err := writeSection(home, f, body)
+		if errors.Is(err, fsutil.ErrNotRegular) || errors.Is(err, fsutil.ErrTooLarge) {
+			slog.Warn("skipped writing the instructions into a file the server can't read", "file", filepath.Join(home, f), "error", err)
+			continue
+		}
+		errs = append(errs, err)
+	}
+	if s.instructionsWritten == nil {
+		s.instructionsWritten = map[string]uint64{}
+	}
+	s.instructionsWritten[home] = gen
 	return errors.Join(errs...)
 }
 

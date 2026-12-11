@@ -16,6 +16,7 @@ package gossip
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -494,5 +495,45 @@ func TestAdvertiseCapsEntries(t *testing.T) {
 	}
 	if diff := cmp.Diff(map[string]int{"ben": MaxPerHost}, hostsOf(anna.Live())); diff != "" {
 		t.Fatalf("Live() on anna entries by host wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestFailedSaveLeavesTableUnchanged(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		elapsed time.Duration
+		change  func(*Table) error
+	}{
+		{name: "advertise", change: func(tb *Table) error { return tb.Advertise("new", "New") }},
+		{name: "withdraw", change: func(tb *Table) error { return tb.Withdraw("grok") }},
+		{name: "renew", elapsed: Refresh + time.Minute, change: (*Table).Renew},
+		{name: "expire", elapsed: TTL + time.Minute, change: (*Table).Expire},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &clock{t: time.Unix(1000, 0)}
+			tb := openTable(t, "ben", c)
+			if err := tb.Advertise("grok", "Grok"); err != nil {
+				t.Fatalf("Advertise() error = %v", err)
+			}
+			want := tb.Own()
+			if err := os.Remove(tb.path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(tb.path, "blocker"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			c.t = c.t.Add(tc.elapsed)
+
+			if err := tc.change(tb); err == nil {
+				t.Fatalf("Table change with a failing save error = nil, want error")
+			}
+
+			if diff := cmp.Diff(want, tb.Own()); diff != "" {
+				t.Fatalf("Table.Own() after a failed save wrong result (-want +got) diff = %s", diff)
+			}
+		})
 	}
 }
