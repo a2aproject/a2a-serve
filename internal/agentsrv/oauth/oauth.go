@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	a2aoauth "github.com/a2aproject/a2a-go/v2/a2aclient/oauth"
 
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/auth"
@@ -162,26 +163,24 @@ func (o *Server) flow() signInFlow {
 	return signInOff
 }
 
-// metadata is the authorization server metadata at base (RFC 8414). The
-// token exchange stays on with the owner's app, for clients that signed in
-// with the shared one.
+// metadata is the authorization server metadata at base (RFC 8414).
 func (o *Server) metadata(base string) map[string]any {
-	grants := []string{}
-	if o.deps.SharedClientID != "" {
-		grants = append(grants, GrantTokenExchange)
-	}
 	meta := map[string]any{
 		"issuer":                                base,
 		"token_endpoint":                        base + TokenPath,
 		"token_endpoint_auth_methods_supported": []string{"none"},
 		"code_challenge_methods_supported":      []string{"S256"},
+		"grant_types_supported":                 []string{},
 	}
-	if o.flow() == signInOwnerApp {
-		grants = append(grants, "authorization_code")
+	switch o.flow() {
+	case signInShared:
+		meta["grant_types_supported"] = []string{GrantTokenExchange}
+	case signInOwnerApp:
+		meta["grant_types_supported"] = []string{"authorization_code"}
 		meta["authorization_endpoint"] = base + AuthorizePath
 		meta["response_types_supported"] = []string{"code"}
+		meta["authorization_response_iss_parameter_supported"] = true
 	}
-	meta["grant_types_supported"] = grants
 	return meta
 }
 
@@ -249,6 +248,18 @@ func oauthError(w http.ResponseWriter, status int, code, desc string) {
 	jsonhttp.Write(w, status, map[string]string{"error": code, "error_description": desc})
 }
 
+// forThisAgent reports whether the RFC 8707 resource indicators of a request
+// name the agent at base, or there are none. Tokens work only at this agent,
+// so a client that asks for another resource was sent here by someone else.
+func forThisAgent(resources []string, base string) bool {
+	for _, r := range resources {
+		if a2aoauth.NormalizeResource(r) != a2aoauth.NormalizeResource(base) {
+			return false
+		}
+	}
+	return true
+}
+
 // authorize sends a client's sign-in to Google with the owner's app.
 func (o *Server) authorize(w http.ResponseWriter, r *http.Request, base string) {
 	cfg := o.deps.Runtime.Config()
@@ -271,6 +282,10 @@ func (o *Server) authorize(w http.ResponseWriter, r *http.Request, base string) 
 			oauthError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("%s is longer than %d bytes", name, MaxParamLen))
 			return
 		}
+	}
+	if !forThisAgent(q["resource"], base) {
+		oauthError(w, http.StatusBadRequest, "invalid_target", "resource must be this agent's URL, "+base)
+		return
 	}
 	p := newPending(oauthPendingTTL)
 	p.Issuer, p.ClientRedirect, p.ClientState, p.ClientID, p.Challenge = base, redirect, q.Get("state"), q.Get("client_id"), q.Get("code_challenge")
@@ -348,6 +363,7 @@ func (o *Server) redirectClient(w http.ResponseWriter, r *http.Request, p pendin
 	}
 	q := u.Query()
 	maps.Copy(q, v)
+	q.Set("iss", p.Issuer)
 	if p.ClientState != "" {
 		q.Set("state", p.ClientState)
 	}
@@ -365,6 +381,10 @@ func (o *Server) token(w http.ResponseWriter, r *http.Request, base string) {
 			return
 		}
 		oauthError(w, http.StatusBadRequest, "invalid_request", "invalid form body")
+		return
+	}
+	if !forThisAgent(r.Form["resource"], base) {
+		oauthError(w, http.StatusBadRequest, "invalid_target", "resource must be this agent's URL, "+base)
 		return
 	}
 	switch r.FormValue("grant_type") {
@@ -392,8 +412,13 @@ func (o *Server) token(w http.ResponseWriter, r *http.Request, base string) {
 
 // exchange trades a Google ID token of the shared app for the agent's own
 // token. The token's nonce must bind it to this agent's URL, so another
-// agent of the same app can't use a caller's token here.
+// agent of the same app can't use a caller's token here. It is off when the
+// owner signs people in with their own app, which may restrict who can use it.
 func (o *Server) exchange(w http.ResponseWriter, r *http.Request, base string) {
+	if o.flow() == signInOwnerApp {
+		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "this agent signs people in with its owner's Google app; use the authorization code flow at "+base+AuthorizePath)
+		return
+	}
 	if o.deps.SharedClientID == "" {
 		oauthError(w, http.StatusBadRequest, "unsupported_grant_type", "the shared Google app isn't available yet; the agent's owner can register their own with --google-client-id")
 		return

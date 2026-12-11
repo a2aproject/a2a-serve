@@ -31,7 +31,9 @@ On the public URL, the agent card names a `google` scheme when sign-in is on. It
 
 With the shared app, the client puts `nonce = base64url(SHA-256(<agent URL>))` in its Google sign-in request, with the agent URL's trailing slash removed. It then sends the ID token to `/oauth/token` with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token=<ID token>` and `subject_token_type=urn:ietf:params:oauth:token-type:id_token`. The agent checks the nonce and returns its own access token.
 
-Every agent accepts ID tokens of the shared app. The nonce binds an ID token to one agent, so that agent can't replay it at another. Google drops the nonce from refreshed ID tokens, so the client exchanges the ID token once and uses the agent's token from then on. With the owner's own app, the Google ID token stays in the agent, which needs no binding. The agent keeps accepting the token exchange then.
+Every agent without an app of its own accepts ID tokens of the shared app. The nonce binds an ID token to one agent, so that agent can't replay it at another. Google drops the nonce from refreshed ID tokens, so the client exchanges the ID token once and uses the agent's token from then on. With the owner's own app, the agent refuses the token exchange with `unsupported_grant_type`, and the Google ID token stays in the agent, which needs no binding. Tokens issued before through the shared app keep working.
+
+With the owner's own app, the agent's redirect to the client carries `iss=<agent URL>` (RFC 9207), and its metadata sets `authorization_response_iss_parameter_supported`. The client checks `iss` so that another server can't relay this agent's sign-in as its own. `/oauth/authorize` and `/oauth/token` accept an RFC 8707 `resource` parameter that names the agent URL and refuse any other with `invalid_target`. Clients may leave `resource` out.
 
 ## Browser requests
 

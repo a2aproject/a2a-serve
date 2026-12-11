@@ -17,6 +17,7 @@ package oauth_test
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -128,10 +129,18 @@ func (o *testOAuth) postToken(t *testing.T, form url.Values) (int, map[string]st
 // returns the query of the redirect to the client.
 func (o *testOAuth) signIn(t *testing.T, redirect string) url.Values {
 	t.Helper()
+	return o.signInWith(t, redirect, url.Values{})
+}
+
+// signInWith is signIn with the extra authorization request parameters in
+// extra.
+func (o *testOAuth) signInWith(t *testing.T, redirect string, extra url.Values) url.Values {
+	t.Helper()
 	q := url.Values{
 		"response_type": {"code"}, "client_id": {"a2a-cli"}, "redirect_uri": {redirect}, "state": {"s1"},
 		"code_challenge": {googleauth.Challenge(verifier)}, "code_challenge_method": {"S256"},
 	}
+	maps.Copy(q, extra)
 	next := o.url + oauth.AuthorizePath + "?" + q.Encode()
 	for range 3 {
 		resp := o.get(t, next)
@@ -184,8 +193,8 @@ func TestServerAuthorizationCode(t *testing.T) {
 			redirect := client.URL + "/callback"
 
 			got := o.signIn(t, redirect)
-			if got.Get("state") != "s1" || got.Get("error") != tc.wantError {
-				t.Fatalf("client redirect = %v, want state s1 and error %q", got, tc.wantError)
+			if got.Get("state") != "s1" || got.Get("error") != tc.wantError || got.Get("iss") != o.url {
+				t.Fatalf("client redirect = %v, want state s1, iss %s and error %q", got, o.url, tc.wantError)
 			}
 			if tc.wantError != "" {
 				if got.Get("code") != "" {
@@ -200,6 +209,63 @@ func TestServerAuthorizationCode(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.wantEmails, o.tokens.emails(), cmpopts.EquateEmpty()); diff != "" {
 				t.Fatalf("issued tokens for emails wrong (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestServerResource(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name           string
+		authorize      []string
+		token          []string
+		wantAuthorize  int
+		wantTokenError string
+	}{
+		{name: "no resource", wantAuthorize: http.StatusFound},
+		{name: "this agent", authorize: []string{"{url}"}, token: []string{"{url}"}, wantAuthorize: http.StatusFound},
+		{name: "this agent with a trailing slash", authorize: []string{"{url}/"}, token: []string{"{url}/"}, wantAuthorize: http.StatusFound},
+		{name: "this agent only at the token endpoint", token: []string{"{url}"}, wantAuthorize: http.StatusFound},
+		{name: "another agent", authorize: []string{"https://evil.example"}, wantAuthorize: http.StatusBadRequest},
+		{name: "a path under this agent", authorize: []string{"{url}/n/node"}, wantAuthorize: http.StatusBadRequest},
+		{name: "this agent and another", authorize: []string{"{url}", "https://evil.example"}, wantAuthorize: http.StatusBadRequest},
+		{name: "another agent at the token endpoint", authorize: []string{"{url}"}, token: []string{"https://evil.example"}, wantAuthorize: http.StatusFound, wantTokenError: "invalid_target"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := googletest.New(t, googletest.Account{Email: "mom@example.org", Verified: true})
+			o := startOAuth(t, g, ownerAppConfig("mom@example.org"), "")
+			resources := func(raw []string) []string {
+				var out []string
+				for _, r := range raw {
+					out = append(out, strings.ReplaceAll(r, "{url}", o.url))
+				}
+				return out
+			}
+			redirect := "http://127.0.0.1:9999/callback"
+			if tc.wantAuthorize != http.StatusFound {
+				q := authorizeQuery()
+				q["resource"] = resources(tc.authorize)
+				w := o.get(t, o.url+oauth.AuthorizePath+"?"+q.Encode())
+				if w.StatusCode != tc.wantAuthorize {
+					t.Fatalf("GET %s status = %d, want %d", oauth.AuthorizePath, w.StatusCode, tc.wantAuthorize)
+				}
+				return
+			}
+			extra := url.Values{}
+			if len(tc.authorize) > 0 {
+				extra["resource"] = resources(tc.authorize)
+			}
+			got := o.signInWith(t, redirect, extra)
+			form := url.Values{"grant_type": {"authorization_code"}, "code": {got.Get("code")}, "redirect_uri": {redirect}, "client_id": {"a2a-cli"}, "code_verifier": {verifier}}
+			if len(tc.token) > 0 {
+				form["resource"] = resources(tc.token)
+			}
+			status, tok := o.postToken(t, form)
+			if tok["error"] != tc.wantTokenError {
+				t.Fatalf("token = %d %v, want error %q", status, tok, tc.wantTokenError)
 			}
 		})
 	}
@@ -327,23 +393,32 @@ func TestServerTokenBodyLimit(t *testing.T) {
 func TestServerTokenExchange(t *testing.T) {
 	t.Parallel()
 	g := googletest.New(t, googletest.Account{Email: "ben@example.com", Verified: true, HostedDomain: "example.com"})
-	o := startOAuth(t, g, ownerAppConfig("*@example.com"), sharedClientID)
+	o := startOAuth(t, g, &agentdir.Config{Policy: agentdir.PolicyConfig{AllowEmails: []string{"*@example.com"}}}, sharedClientID)
+	owner := startOAuth(t, g, ownerAppConfig("*@example.com"), sharedClientID)
 	tests := []struct {
-		name       string
-		token      string
-		wantStatus int
+		name      string
+		server    *testOAuth
+		token     string
+		resource  string
+		wantError string
 	}{
-		{name: "bound to this agent", token: g.IDToken(sharedClientID, googleauth.URLBinding(o.url)), wantStatus: http.StatusOK},
-		{name: "bound to another agent", token: g.IDToken(sharedClientID, googleauth.URLBinding("https://other.example.com")), wantStatus: http.StatusBadRequest},
-		{name: "another app", token: g.IDToken("someone-else", googleauth.URLBinding(o.url)), wantStatus: http.StatusBadRequest},
+		{name: "bound to this agent", server: o, token: g.IDToken(sharedClientID, googleauth.URLBinding(o.url))},
+		{name: "bound to this agent with its resource", server: o, token: g.IDToken(sharedClientID, googleauth.URLBinding(o.url)), resource: o.url},
+		{name: "bound to this agent with another resource", server: o, token: g.IDToken(sharedClientID, googleauth.URLBinding(o.url)), resource: "https://other.example.com", wantError: "invalid_target"},
+		{name: "bound to another agent", server: o, token: g.IDToken(sharedClientID, googleauth.URLBinding("https://other.example.com")), wantError: "invalid_grant"},
+		{name: "another app", server: o, token: g.IDToken("someone-else", googleauth.URLBinding(o.url)), wantError: "invalid_grant"},
+		{name: "agent with the owner's app", server: owner, token: g.IDToken(sharedClientID, googleauth.URLBinding(owner.url)), wantError: "unsupported_grant_type"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			form := url.Values{"grant_type": {oauth.GrantTokenExchange}, "subject_token": {tc.token}, "subject_token_type": {oauth.TokenTypeIDToken}}
-			status, out := o.postToken(t, form)
-			if status != tc.wantStatus {
-				t.Fatalf("token exchange = %d %v, want %d", status, out, tc.wantStatus)
+			if tc.resource != "" {
+				form.Set("resource", tc.resource)
+			}
+			status, out := tc.server.postToken(t, form)
+			if out["error"] != tc.wantError {
+				t.Fatalf("token exchange = %d %v, want error %q", status, out, tc.wantError)
 			}
 		})
 	}
@@ -386,7 +461,7 @@ func TestServerMetadata(t *testing.T) {
 	}{
 		{name: "shared app", cfg: &agentdir.Config{Policy: agentdir.PolicyConfig{AllowEmails: []string{"a@b.c"}}}, shared: sharedClientID, wantGrants: []string{oauth.GrantTokenExchange}},
 		{name: "owner's app", cfg: ownerAppConfig("a@b.c"), wantGrants: []string{"authorization_code"}},
-		{name: "owner's app and shared app", cfg: ownerAppConfig("a@b.c"), shared: sharedClientID, wantGrants: []string{oauth.GrantTokenExchange, "authorization_code"}},
+		{name: "owner's app and shared app", cfg: ownerAppConfig("a@b.c"), shared: sharedClientID, wantGrants: []string{"authorization_code"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -404,6 +479,7 @@ func TestServerMetadata(t *testing.T) {
 			var meta struct {
 				Grants   []string `json:"grant_types_supported"`
 				Endpoint string   `json:"authorization_endpoint"`
+				Iss      bool     `json:"authorization_response_iss_parameter_supported"`
 			}
 			if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
 				t.Fatal(err)
@@ -413,6 +489,9 @@ func TestServerMetadata(t *testing.T) {
 			}
 			if got, want := meta.Endpoint != "", tc.cfg.Auth.GoogleClientID != ""; got != want {
 				t.Fatalf("GET %s advertises an authorization endpoint = %v, want %v", oauth.AuthServerPath, got, want)
+			}
+			if got, want := meta.Iss, tc.cfg.Auth.GoogleClientID != ""; got != want {
+				t.Fatalf("GET %s advertises the iss parameter = %v, want %v", oauth.AuthServerPath, got, want)
 			}
 		})
 	}
