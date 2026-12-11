@@ -195,10 +195,10 @@ func removeLeftovers(pattern string, lock func(dir string) (release func() error
 	return errors.Join(errs...)
 }
 
-// isNotDir reports whether path is anything but a directory, such as a
+// isNotDir reports whether name is anything but a directory, such as a
 // symlink to one.
-func isNotDir(path string) bool {
-	fi, err := os.Lstat(path)
+func isNotDir(name string) bool {
+	fi, err := os.Lstat(name)
 	return err != nil || !fi.IsDir()
 }
 
