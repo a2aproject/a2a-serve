@@ -111,6 +111,9 @@ type Env struct {
 	CheckLauncher func(exe string) (string, error)
 	// CheckTUN checks the host's TUN device, as [sandboxrt.CheckTUN] does.
 	CheckTUN func() error
+	// CheckHostProgram checks that a bubblewrap sandbox can run a program
+	// of this machine, as [sandboxrt.CheckHostProgram] does. Optional.
+	CheckHostProgram func(name, path string) error
 	// ProbeBubblewrap checks that bubblewrap makes sandboxes, and whether
 	// the egress boundary works in them, as [sandboxrt.Bubblewrap.Probe]
 	// does. Optional: without it the bubblewrap checks are skipped.
@@ -155,6 +158,7 @@ func System() (Env, error) {
 		DirWritable:        dirWritable,
 		CheckLauncher:      sandboxrt.CheckLauncher,
 		CheckTUN:           sandboxrt.CheckTUN,
+		CheckHostProgram:   sandboxrt.CheckHostProgram,
 		ProbeBubblewrap:    sandboxrt.NewBubblewrap(sandboxrt.BubblewrapConfig{}).Probe,
 		CheckInternetRoute: boundary.CheckInternetRoute,
 		Run:                runCommand,

@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -153,23 +155,47 @@ func checkImage(ctx context.Context, env Env, cfg *agentdir.Config, online bool)
 }
 
 // checkHarnessCommand checks that this machine has the command of the
-// agent, which the local and the bubblewrap sandboxes run.
+// agent, which the local and the bubblewrap sandboxes run. A relative path
+// is in the workspace, where the agent starts.
 func checkHarnessCommand(env Env, dir agentdir.Dir, cfg *agentdir.Config) (Result, bool) {
 	profile, err := agentcfg.Profile(cfg)
 	if err != nil {
 		return Result{}, false
 	}
-	name := profile.Command(agentprofile.Workspace{Dir: dir.Root, Home: dir.HomeDir()}).Path
+	ws, err := dir.WorkspaceMount(cfg)
+	if err != nil {
+		return Result{}, false
+	}
+	name := profile.Command(agentprofile.Workspace{Dir: ws.Src, Home: dir.HomeDir()}).Path
+	r := Result{ID: "harness-command", Status: StatusFail}
+	if strings.ContainsRune(name, filepath.Separator) && !filepath.IsAbs(name) {
+		path := filepath.Join(ws.Src, name)
+		if _, err := os.Stat(path); err != nil {
+			r.Message = fmt.Sprintf("%s not found in the workspace %s (sandbox %s)", name, ws.Src, cfg.Sandbox)
+			r.Fix = "create " + path + ", or a2a-serve config set --command COMMAND"
+			return r, true
+		}
+		r.Status, r.Message = StatusOK, fmt.Sprintf("%s at %s (sandbox %s)", name, path, cfg.Sandbox)
+		return r, true
+	}
 	path, err := env.LookPath(name)
 	if err != nil {
-		return Result{
-			ID:      "harness-command",
-			Status:  StatusFail,
-			Message: fmt.Sprintf("%s not on PATH (sandbox %s)", name, cfg.Sandbox),
-			Fix:     "install " + name + ", or a2a-serve config set --sandbox docker",
-		}, true
+		r.Message = fmt.Sprintf("%s not on PATH (sandbox %s)", name, cfg.Sandbox)
+		r.Fix = "install " + name + ", or a2a-serve config set --sandbox docker"
+		return r, true
 	}
-	return Result{ID: "harness-command", Status: StatusOK, Message: fmt.Sprintf("%s at %s (sandbox %s)", name, path, cfg.Sandbox)}, true
+	if cfg.Sandbox == agentdir.SandboxBwrap && env.CheckHostProgram != nil {
+		if err := env.CheckHostProgram(name, path); err != nil {
+			r.Message = err.Error()
+			r.Fix = "install " + name + ", or a2a-serve config set --sandbox docker"
+			if errors.Is(err, sandboxrt.ErrBroadProgramDir) {
+				r.Fix = "move " + name + " to a directory of its own, or a2a-serve config set --sandbox docker"
+			}
+			return r, true
+		}
+	}
+	r.Status, r.Message = StatusOK, fmt.Sprintf("%s at %s (sandbox %s)", name, path, cfg.Sandbox)
+	return r, true
 }
 
 // bwrapChecks checks that bubblewrap makes sandboxes, that this machine has

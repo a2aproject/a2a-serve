@@ -71,6 +71,8 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 
 - **A running agent on a network provider sends a new description to the network only at its next start** (from #564). `config set --description` reports the description as waiting for a restart. A provider protocol method that updates the description is deferred.
 
+- **`doctor` doesn't check that the `a2a` binary is outside a directory that holds the home directory, which a bubblewrap start refuses** (from the review of #685: `internal/doctor/cli.go`, `checkA2A`). The `a2a` check runs outside any agent and doesn't know its sandbox, and an `a2a` binary directly in the home directory is rare. Start's error names the fix.
+
 ### Performance
 
 - **The event bus subscription queue has no bound** (`internal/agentsrv/executor.go:504-533`). The length of one task bounds it.

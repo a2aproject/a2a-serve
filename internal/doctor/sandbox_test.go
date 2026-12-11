@@ -17,6 +17,9 @@ package doctor
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -111,5 +114,98 @@ func TestBwrapChecks(t *testing.T) {
 				t.Fatalf("bwrapChecks() wrong result (-want +got) diff = %s", diff)
 			}
 		})
+	}
+}
+
+func TestCheckHarnessCommand(t *testing.T) {
+	t.Parallel()
+	broad := &sandboxrt.ProgramError{Name: "home-acp", Err: sandboxrt.ErrBroadProgramDir}
+	tests := []struct {
+		name string
+		cfg  agentdir.Config
+		// files are created in the workspace, and other in another directory.
+		files, other []string
+		otherWS      bool
+		setup        func(m *fakeMachine)
+		want         Result
+	}{
+		{
+			name:  "relative command in the workspace",
+			cfg:   agentdir.Config{Harness: "acp", Command: []string{"./local-acp"}, Sandbox: agentdir.SandboxBwrap},
+			files: []string{"local-acp"},
+			want:  Result{ID: "harness-command", Status: StatusOK, Message: "./local-acp at {ws}/local-acp (sandbox bwrap)"},
+		},
+		{
+			name:    "relative command in another workspace",
+			cfg:     agentdir.Config{Harness: "acp", Command: []string{"./local-acp"}, Sandbox: agentdir.SandboxLocal},
+			otherWS: true,
+			other:   []string{"local-acp"},
+			files:   []string{"local-acp"},
+			want:    Result{ID: "harness-command", Status: StatusOK, Message: "./local-acp at {other}/local-acp (sandbox local)"},
+		},
+		{
+			name: "missing relative command",
+			cfg:  agentdir.Config{Harness: "acp", Command: []string{"./local-acp"}, Sandbox: agentdir.SandboxBwrap},
+			want: Result{
+				ID: "harness-command", Status: StatusFail,
+				Message: "./local-acp not found in the workspace {ws} (sandbox bwrap)",
+				Fix:     "create {ws}/local-acp, or a2a-serve config set --command COMMAND",
+			},
+		},
+		{
+			name:  "bwrap command in a broad directory",
+			cfg:   agentdir.Config{Harness: "acp", Command: []string{"home-acp"}, Sandbox: agentdir.SandboxBwrap},
+			setup: func(m *fakeMachine) { m.paths["home-acp"], m.programErr = "/home/u/home-acp", broad },
+			want: Result{
+				ID: "harness-command", Status: StatusFail,
+				Message: broad.Error(),
+				Fix:     "move home-acp to a directory of its own, or a2a-serve config set --sandbox docker",
+			},
+		},
+		{
+			name:  "local command in a broad directory",
+			cfg:   agentdir.Config{Harness: "acp", Command: []string{"home-acp"}, Sandbox: agentdir.SandboxLocal},
+			setup: func(m *fakeMachine) { m.paths["home-acp"], m.programErr = "/home/u/home-acp", broad },
+			want:  Result{ID: "harness-command", Status: StatusOK, Message: "home-acp at /home/u/home-acp (sandbox local)"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newFakeMachine(t)
+			if tc.setup != nil {
+				tc.setup(m)
+			}
+			other := t.TempDir()
+			cfg := tc.cfg
+			cfg.Name = "coder"
+			if tc.otherWS {
+				cfg.Workspace = other
+			}
+			d := newAgent(t, &cfg)
+			for _, f := range tc.files {
+				writeExecutable(t, filepath.Join(d.Root, f))
+			}
+			for _, f := range tc.other {
+				writeExecutable(t, filepath.Join(other, f))
+			}
+			want := tc.want
+			r := strings.NewReplacer("{ws}", d.Root, "{other}", other)
+			want.Message, want.Fix = r.Replace(want.Message), r.Replace(want.Fix)
+			got, ok := checkHarnessCommand(m.Env(), d, &cfg)
+			if !ok {
+				t.Fatalf("checkHarnessCommand() ok = false, want true")
+			}
+			if diff := cmp.Diff(want, got, cmpopts.IgnoreUnexported(Result{})); diff != "" {
+				t.Fatalf("checkHarnessCommand() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func writeExecutable(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("os.WriteFile() error = %v", err)
 	}
 }

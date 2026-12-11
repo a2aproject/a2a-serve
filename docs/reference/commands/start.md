@@ -80,7 +80,7 @@ a2a-serve start acp --workspace ~/src/app --mount ~/docs:/docs:ro
 | `--env NAME=value` |  | Extra variable for the agent: NAME=value, such as DEBUG=1; keyed by NAME (repeatable) |
 | `--mount src[:dst][:ro]` |  | Extra directory to mount: src[:dst][:ro], such as ~/docs:/docs:ro; keyed by dst (repeatable) |
 | `--secret NAME[=value]` |  | Environment variable to pass to the agent, such as an API key: NAME[=value], stored in .a2a/state/secrets outside config.yaml; the agent can read it, unless --inject-header or --inject-model-key adds it; without a value, read from your environment or prompted (secret value: env:VAR, -, or the value) (repeatable) |
-| `--workspace src[:dst][:ro]` |  | Workspace directory: src[:dst][:ro], such as ~/src/app (default: the directory holding .a2a) |
+| `--workspace src[:ro]` |  | Workspace directory: src[:ro], such as ~/src/app (default: the directory holding .a2a) |
 
 **Sandbox flags**
 
@@ -174,7 +174,7 @@ a2a-serve start agy --workspace ~/src/app --mount ~/docs:/docs:ro
 | `--env NAME=value` |  | Extra variable for the agent: NAME=value, such as DEBUG=1; keyed by NAME (repeatable) |
 | `--mount src[:dst][:ro]` |  | Extra directory to mount: src[:dst][:ro], such as ~/docs:/docs:ro; keyed by dst (repeatable) |
 | `--secret NAME[=value]` |  | Environment variable to pass to the agent, such as an API key: NAME[=value], stored in .a2a/state/secrets outside config.yaml; the agent can read it, unless --inject-header or --inject-model-key adds it; without a value, read from your environment or prompted (secret value: env:VAR, -, or the value) (repeatable) |
-| `--workspace src[:dst][:ro]` |  | Workspace directory: src[:dst][:ro], such as ~/src/app (default: the directory holding .a2a) |
+| `--workspace src[:ro]` |  | Workspace directory: src[:ro], such as ~/src/app (default: the directory holding .a2a) |
 
 **Sandbox flags**
 
@@ -268,7 +268,7 @@ a2a-serve start claude --workspace ~/src/app --mount ~/docs:/docs:ro
 | `--env NAME=value` |  | Extra variable for the agent: NAME=value, such as DEBUG=1; keyed by NAME (repeatable) |
 | `--mount src[:dst][:ro]` |  | Extra directory to mount: src[:dst][:ro], such as ~/docs:/docs:ro; keyed by dst (repeatable) |
 | `--secret NAME[=value]` |  | Environment variable to pass to the agent, such as an API key: NAME[=value], stored in .a2a/state/secrets outside config.yaml; the agent can read it, unless --inject-header or --inject-model-key adds it; without a value, read from your environment or prompted (secret value: env:VAR, -, or the value) (repeatable) |
-| `--workspace src[:dst][:ro]` |  | Workspace directory: src[:dst][:ro], such as ~/src/app (default: the directory holding .a2a) |
+| `--workspace src[:ro]` |  | Workspace directory: src[:ro], such as ~/src/app (default: the directory holding .a2a) |
 
 **Sandbox flags**
 
@@ -362,7 +362,7 @@ a2a-serve start copilot --workspace ~/src/app --mount ~/docs:/docs:ro
 | `--env NAME=value` |  | Extra variable for the agent: NAME=value, such as DEBUG=1; keyed by NAME (repeatable) |
 | `--mount src[:dst][:ro]` |  | Extra directory to mount: src[:dst][:ro], such as ~/docs:/docs:ro; keyed by dst (repeatable) |
 | `--secret NAME[=value]` |  | Environment variable to pass to the agent, such as an API key: NAME[=value], stored in .a2a/state/secrets outside config.yaml; the agent can read it, unless --inject-header or --inject-model-key adds it; without a value, read from your environment or prompted (secret value: env:VAR, -, or the value) (repeatable) |
-| `--workspace src[:dst][:ro]` |  | Workspace directory: src[:dst][:ro], such as ~/src/app (default: the directory holding .a2a) |
+| `--workspace src[:ro]` |  | Workspace directory: src[:ro], such as ~/src/app (default: the directory holding .a2a) |
 
 **Sandbox flags**
 
@@ -528,7 +528,7 @@ a2a-serve start opencode --workspace ~/src/app --mount ~/docs:/docs:ro
 | `--env NAME=value` |  | Extra variable for the agent: NAME=value, such as DEBUG=1; keyed by NAME (repeatable) |
 | `--mount src[:dst][:ro]` |  | Extra directory to mount: src[:dst][:ro], such as ~/docs:/docs:ro; keyed by dst (repeatable) |
 | `--secret NAME[=value]` |  | Environment variable to pass to the agent, such as an API key: NAME[=value], stored in .a2a/state/secrets outside config.yaml; the agent can read it, unless --inject-header or --inject-model-key adds it; without a value, read from your environment or prompted (secret value: env:VAR, -, or the value) (repeatable) |
-| `--workspace src[:dst][:ro]` |  | Workspace directory: src[:dst][:ro], such as ~/src/app (default: the directory holding .a2a) |
+| `--workspace src[:ro]` |  | Workspace directory: src[:ro], such as ~/src/app (default: the directory holding .a2a) |
 
 **Sandbox flags**
 
