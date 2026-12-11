@@ -31,6 +31,7 @@ import (
 
 	"github.com/a2aproject/a2a-serve/internal/agentrun"
 	"github.com/a2aproject/a2a-serve/internal/auth"
+	"github.com/a2aproject/a2a-serve/internal/question"
 	"github.com/a2aproject/a2a-serve/internal/speech"
 )
 
@@ -178,7 +179,7 @@ func (v *voiceTurns) transcribeUntilStop(ctx context.Context, execCtx *a2asrv.Ex
 func transcriptionFailed(execCtx *a2asrv.ExecutorContext, err error) a2a.Event {
 	text := "I couldn't transcribe the voice note: " + speech.Reason(err) + "."
 	if agentrun.AnswersWaiting(execCtx) && execCtx.StoredTask.Status.Message != nil {
-		return reask(execCtx, text+" The question still waits for an answer; send it again or type it.\n")
+		return question.Reask(execCtx, text+" The question still waits for an answer; send it again or type it.\n")
 	}
 	return a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, a2a.NewMessageForTask(a2a.MessageRoleAgent, execCtx, a2a.NewTextPart(text+" Send it again or type it.")))
 }

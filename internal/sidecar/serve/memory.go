@@ -70,7 +70,7 @@ type memory struct {
 	swept    time.Time
 	// waiting are the artifacts that wait for their task to end, oldest
 	// first in waitingOrder.
-	waiting      map[a2a.TaskID]waitingArtifact
+	waiting      map[a2a.TaskID]*waitingArtifact
 	waitingOrder []a2a.TaskID
 	waitingBytes int
 }
@@ -94,51 +94,89 @@ type conversation struct {
 var _ taskstore.Store = (*memory)(nil)
 
 func newMemory(limits memoryLimits, now func() time.Time, onForget func(string)) *memory {
-	return &memory{limits: limits, now: now, onForget: onForget, tasks: map[a2a.TaskID]*storedTask{}, contexts: map[string]*conversation{}, swept: now(), waiting: map[a2a.TaskID]waitingArtifact{}}
+	return &memory{limits: limits, now: now, onForget: onForget, tasks: map[a2a.TaskID]*storedTask{}, contexts: map[string]*conversation{}, swept: now(), waiting: map[a2a.TaskID]*waitingArtifact{}}
 }
+
+// maxEncodeAttempts bounds the encodings of a task that lose to
+// concurrent changes of the task or of the artifact that waits for it.
+const maxEncodeAttempts = 10
 
 // Create implements [taskstore.Store].
 func (m *memory) Create(_ context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, ok := m.tasks[task.ID]; ok {
-		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
+	for range maxEncodeAttempts {
+		m.mu.Lock()
+		_, exists := m.tasks[task.ID]
+		w := m.waitingFor(task)
+		m.mu.Unlock()
+		if exists {
+			return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
+		}
+		data, err := json.Marshal(withArtifact(task, w))
+		if err != nil {
+			return taskstore.TaskVersionMissing, err
+		}
+		m.mu.Lock()
+		if _, ok := m.tasks[task.ID]; ok {
+			m.mu.Unlock()
+			return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
+		}
+		if m.waitingFor(task) != w {
+			m.mu.Unlock()
+			continue
+		}
+		if w != nil {
+			m.dropWaitingLocked(task.ID)
+		}
+		now := m.now()
+		m.tasks[task.ID] = &storedTask{data: data, state: task.Status.State, contextID: task.ContextID, version: 1, updated: now}
+		m.bytes += len(data)
+		c := m.conversation(task.ContextID, now)
+		c.tasks = append(c.tasks, task.ID)
+		m.trim(task.ContextID, task.ID, now)
+		m.mu.Unlock()
+		return 1, nil
 	}
-	data, err := json.Marshal(m.withWaitingLocked(task))
-	if err != nil {
-		return taskstore.TaskVersionMissing, err
-	}
-	now := m.now()
-	m.tasks[task.ID] = &storedTask{data: data, state: task.Status.State, contextID: task.ContextID, version: 1, updated: now}
-	m.bytes += len(data)
-	c := m.conversation(task.ContextID, now)
-	c.tasks = append(c.tasks, task.ID)
-	m.trim(task.ContextID, task.ID, now)
-	return 1, nil
+	return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 }
 
 // Update implements [taskstore.Store].
 func (m *memory) Update(_ context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	st := m.tasks[req.Task.ID]
-	if st == nil {
-		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
+	for range maxEncodeAttempts {
+		m.mu.Lock()
+		st := m.tasks[req.Task.ID]
+		if st == nil {
+			m.mu.Unlock()
+			return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
+		}
+		if req.PrevVersion != taskstore.TaskVersionMissing && st.version != req.PrevVersion {
+			m.mu.Unlock()
+			return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
+		}
+		version, w := st.version, m.waitingFor(req.Task)
+		m.mu.Unlock()
+		data, err := json.Marshal(withArtifact(req.Task, w))
+		if err != nil {
+			return taskstore.TaskVersionMissing, err
+		}
+		m.mu.Lock()
+		if m.tasks[req.Task.ID] != st || st.version != version || m.waitingFor(req.Task) != w {
+			m.mu.Unlock()
+			continue
+		}
+		if w != nil {
+			m.dropWaitingLocked(req.Task.ID)
+		}
+		now := m.now()
+		m.bytes += len(data) - len(st.data)
+		st.data, st.state, st.updated = data, req.Task.Status.State, now
+		st.version++
+		m.conversation(st.contextID, now)
+		m.trim(st.contextID, req.Task.ID, now)
+		v := st.version
+		m.mu.Unlock()
+		return v, nil
 	}
-	if req.PrevVersion != taskstore.TaskVersionMissing && st.version != req.PrevVersion {
-		return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
-	}
-	data, err := json.Marshal(m.withWaitingLocked(req.Task))
-	if err != nil {
-		return taskstore.TaskVersionMissing, err
-	}
-	now := m.now()
-	m.bytes += len(data) - len(st.data)
-	st.data, st.state, st.updated = data, req.Task.Status.State, now
-	st.version++
-	m.conversation(st.contextID, now)
-	m.trim(st.contextID, req.Task.ID, now)
-	return st.version, nil
+	return taskstore.TaskVersionMissing, taskstore.ErrConcurrentModification
 }
 
 // Get implements [taskstore.Store].
