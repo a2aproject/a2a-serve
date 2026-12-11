@@ -605,6 +605,8 @@ func (s *Server) buildExecutor(ctx context.Context, closers *stack, opts Options
 		return startError(err)
 	}
 	closers.push(func(ctx context.Context) error { return errors.Join(s.agent.Close(ctx), s.boundary.Close()) })
+	// The turns end when the server stops, before the closers wait for them.
+	context.AfterFunc(ctx, func() { s.engine.StopTurns(ctx) })
 	// The stopped turns end with a final event, which a2a-go stores after
 	// the turn returns; the task store must stay open until it did.
 	closers.push(func(ctx context.Context) error {

@@ -86,6 +86,7 @@ A failed request has a JSON body with a message and a code:
 | 413 | `too_large` | The body or the answer is over a [limit](limits.md#workspace-protocol) |
 | 422 | `is_dir`, `not_dir`, `not_empty`, `cross_device` | The entry is a directory, isn't one, isn't empty, or can't move there |
 | 503 | `busy` | Too many requests at once |
+| 507 | `full` | The change would take the tree over its size or entry limits |
 
 Other failures get `500`.
 

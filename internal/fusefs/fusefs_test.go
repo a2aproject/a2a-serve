@@ -505,3 +505,24 @@ func TestMountRemovesFilesWhileAnotherIsWritten(t *testing.T) {
 		t.Fatalf("the tree's held = %q, want %q", got, "data")
 	}
 }
+
+func TestErrno(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want syscall.Errno
+	}{
+		{name: "missing", err: fs.ErrNotExist, want: syscall.ENOENT},
+		{name: "full tree", err: &fs.PathError{Op: "write", Path: "f", Err: fsys.ErrFull}, want: syscall.ENOSPC},
+		{name: "other", err: errors.New("broken"), want: syscall.EIO},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := errno(tc.err); got != tc.want {
+				t.Fatalf("errno(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}

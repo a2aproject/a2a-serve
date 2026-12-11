@@ -15,6 +15,8 @@
 package a2aserve
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 
@@ -23,7 +25,7 @@ import (
 
 // Profile is a coding agent that can be served: its command, its image, and
 // how its home is prepared. The zero value is invalid; get one from
-// [Opencode], [Claude], [Command] or [LookupProfile].
+// [Opencode], [Claude], [Copilot], [Agy], [Command] or [LookupProfile].
 type Profile struct {
 	profile agentprofile.Profile
 }
@@ -33,6 +35,16 @@ func Opencode() Profile { return Profile{agentprofile.Opencode()} }
 
 // Claude returns the profile of Claude Code.
 func Claude() Profile { return Profile{agentprofile.Claude()} }
+
+// Copilot returns the profile of GitHub Copilot CLI.
+func Copilot() Profile { return Profile{agentprofile.Copilot()} }
+
+// Agy returns the profile of Antigravity CLI.
+func Agy() Profile { return Profile{agentprofile.Agy()} }
+
+// ErrUnknownProfile is wrapped by the error of [LookupProfile] for a name
+// without a profile.
+var ErrUnknownProfile = errors.New("unknown agent")
 
 // Command returns the profile of any agent that speaks ACP on stdio when
 // started as argv. It has no image. Without argv it returns the invalid
@@ -49,6 +61,9 @@ func Command(argv ...string) Profile {
 // allows an agent that has no profile.
 func LookupProfile(name string, argv []string) (Profile, error) {
 	p, err := agentprofile.Lookup(name, slices.Clone(argv))
+	if unknown, ok := errors.AsType[*agentprofile.UnknownAgentError](err); ok {
+		return Profile{}, fmt.Errorf("%w %q: known agents are %v", ErrUnknownProfile, unknown.Name, unknown.Known)
+	}
 	if err != nil {
 		return Profile{}, err
 	}

@@ -17,6 +17,7 @@ package a2aserve_test
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -36,6 +37,8 @@ func TestProfile(t *testing.T) {
 	}{
 		{name: "opencode", profile: a2aserve.Opencode(), wantName: "opencode", wantImage: agentprofile.ImageRepo + "opencode:" + agentprofile.ImageTag, wantArgv: []string{"opencode", "acp"}},
 		{name: "claude", profile: a2aserve.Claude(), wantName: "claude", wantImage: agentprofile.LocalImage("claude"), wantArgv: []string{"claude-agent-acp"}},
+		{name: "copilot", profile: a2aserve.Copilot(), wantName: "copilot", wantImage: agentprofile.Copilot().Image(), wantArgv: argv(agentprofile.Copilot())},
+		{name: "agy", profile: a2aserve.Agy(), wantName: "agy", wantImage: agentprofile.Agy().Image(), wantArgv: argv(agentprofile.Agy())},
 		{name: "command", profile: a2aserve.Command("/usr/bin/gemini", "--experimental-acp"), wantName: "gemini", wantArgv: []string{"/usr/bin/gemini", "--experimental-acp"}},
 		{name: "command named like a profile has no image", profile: a2aserve.Command("opencode", "acp"), wantName: "opencode", wantArgv: []string{"opencode", "acp"}},
 		{name: "command without argv", profile: a2aserve.Command()},
@@ -97,15 +100,19 @@ func TestLookupProfile(t *testing.T) {
 	}
 }
 
-func TestLookupProfileUnknownAgentError(t *testing.T) {
+func TestLookupProfileUnknownName(t *testing.T) {
 	t.Parallel()
 	_, err := a2aserve.LookupProfile("gemini", nil)
-	var unknown *agentprofile.UnknownAgentError
-	if !errors.As(err, &unknown) {
-		t.Fatalf("a2aserve.LookupProfile() error = %v, want an *UnknownAgentError", err)
+	if !errors.Is(err, a2aserve.ErrUnknownProfile) {
+		t.Fatalf("a2aserve.LookupProfile() error = %v, want %v", err, a2aserve.ErrUnknownProfile)
 	}
-	if diff := cmp.Diff(&agentprofile.UnknownAgentError{Name: "gemini", Known: a2aserve.ProfileNames()}, unknown); diff != "" {
-		t.Errorf("a2aserve.LookupProfile() error wrong result (-want +got) diff = %s", diff)
+	if _, ok := errors.AsType[*agentprofile.UnknownAgentError](err); ok {
+		t.Fatalf("a2aserve.LookupProfile() error = %#v, want one without internal types", err)
+	}
+	for _, name := range a2aserve.ProfileNames() {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("a2aserve.LookupProfile() error = %v, want one that names %q", err, name)
+		}
 	}
 }
 
@@ -120,6 +127,11 @@ func TestLookupProfileArgvIsCopied(t *testing.T) {
 	if diff := cmp.Diff([]string{"gemini", "--experimental-acp"}, p.Argv("")); diff != "" {
 		t.Errorf("Profile.Argv() after changing argv wrong result (-want +got) diff = %s", diff)
 	}
+}
+
+func argv(p agentprofile.Profile) []string {
+	cmd := p.Command(agentprofile.Workspace{})
+	return append([]string{cmd.Path}, cmd.Args...)
 }
 
 func TestProfileNames(t *testing.T) {

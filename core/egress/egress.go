@@ -157,7 +157,8 @@ func newBoundary(cfg Config, d deps) (*Boundary, error) {
 
 // Open returns an endpoint for one client, named name in the log, whose
 // connections a router sees with key as [Flow.Key]. Its requests to the
-// hosts of creds get them, and those hosts are allowed in every mode.
+// hosts of creds get them, and those hosts are allowed in every mode. In
+// [ModeUnrestricted], which turns the boundary off, it refuses creds.
 //
 // With a [Router], creds apply on top of its routes for their hosts:
 // [Direct] becomes [HTTP] that adds the credential, an HTTP middleware
@@ -168,6 +169,9 @@ func (b *Boundary) Open(name, key string, creds ...Credential) (*Endpoint, error
 	inject, env, allow, err := injections(creds)
 	if err != nil {
 		return nil, err
+	}
+	if len(creds) > 0 && b.mode() == ModeUnrestricted {
+		return nil, errors.New("the credentials need the egress boundary, which the unrestricted mode turns off: use another mode, or open the endpoint without credentials")
 	}
 	e := &Endpoint{b: b, name: name, key: key, inject: inject, env: env, allow: allow, boundaries: map[*boundary.Boundary]struct{}{}, listeners: map[net.Listener]struct{}{}}
 	b.mu.Lock()
@@ -191,6 +195,9 @@ func (b *Boundary) Open(name, key string, creds ...Credential) (*Endpoint, error
 // gets, and the allow entries of their hosts.
 func injections(creds []Credential) (inject []boundary.Injection, env, allow []string, err error) {
 	for _, c := range creds {
+		if c == nil {
+			return nil, nil, nil, errors.New("a nil credential")
+		}
 		inj, vars, err := c.injection()
 		if err != nil {
 			return nil, nil, nil, err

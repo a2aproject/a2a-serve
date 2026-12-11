@@ -207,6 +207,15 @@ func classify(err error) *Error {
 		return &wrapped
 	}
 
+	if errors.Is(err, agenterr.ErrNoAgent) {
+		return Wrap(CodeNoAgent, err)
+	}
+
+	if invalid, ok := errors.AsType[*agenterr.InvalidError](err); ok && invalid.SaysFix {
+		e := Wrap(CodeUsage, err)
+		e.Hint = ""
+		return e
+	}
 	var ue usageError
 	if agenterr.IsRequest(err) || errors.As(err, &ue) && ue.UsageError() {
 		return Wrap(CodeUsage, err)

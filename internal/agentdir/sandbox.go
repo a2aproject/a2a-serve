@@ -20,7 +20,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/a2aproject/a2a-serve/internal/clierr"
+	"github.com/a2aproject/a2a-serve/internal/agenterr"
 	"github.com/a2aproject/a2a-serve/internal/workspaces"
 )
 
@@ -260,7 +260,7 @@ func (p PolicyConfig) checkSecretsUnused(names []string) error {
 			case pairing && len(r.Match) == 1:
 				who, fix = name+"'s sandbox rule", fmt.Sprintf("change it with `a2a-serve pair set %s --secrets %s` first", name, strings.Join(secretsWithout(r.Secrets, names), ","))
 			}
-			return clierr.UsageNoHint(fmt.Sprintf("%s is used by %s; %s", from, who, fix))
+			return agenterr.InvalidWithFix(fmt.Sprintf("%s is used by %s; %s", from, who, fix))
 		}
 	}
 	return nil

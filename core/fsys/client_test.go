@@ -149,6 +149,17 @@ func TestClientMapsErrors(t *testing.T) {
 	}
 }
 
+func TestClientMapsAFullTree(t *testing.T) {
+	t.Parallel()
+	c := serveUnix(t, fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 2, MaxEntries: 10}))
+
+	_, err := c.Write(context.Background(), "f", strings.NewReader("123"), 0o644, "")
+
+	if !errors.Is(err, fsys.ErrFull) || !strings.Contains(err.Error(), fsys.ErrFull.Error()) {
+		t.Fatalf("Client.Write() past the limits of the tree error = %v, want %v", err, fsys.ErrFull)
+	}
+}
+
 func TestClientChangesBacksOffWhenTheServerDoesntWait(t *testing.T) {
 	t.Parallel()
 	var requests atomic.Int32

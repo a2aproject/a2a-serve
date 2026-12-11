@@ -54,8 +54,8 @@ const (
 // ErrTooLarge is returned for a workspace over the limits of a copy.
 var ErrTooLarge = errors.New("the workspace is too large to copy")
 
-// ErrTooMany is returned for a copy over MaxCopies.
-var ErrTooMany = fmt.Errorf("the agent keeps %d copies of the workspace already", MaxCopies)
+// ErrTooMany is wrapped by the error of a copy over MaxCopies.
+var ErrTooMany = errors.New("too many copies of the workspace")
 
 // Copies keeps the private workspaces of agent containers whose sandbox
 // gives them their own storage: a copy of the workspace made at first use,
@@ -147,8 +147,8 @@ func (s *Copies) reserveCopy() error {
 			n++
 		}
 	}
-	if n >= cmp.Or(s.MaxCopies, MaxCopies) {
-		return ErrTooMany
+	if limit := cmp.Or(s.MaxCopies, MaxCopies); n >= limit {
+		return fmt.Errorf("%w: the agent keeps %d copies already", ErrTooMany, limit)
 	}
 	s.copying++
 	return nil

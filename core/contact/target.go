@@ -34,6 +34,9 @@ import (
 // handlerFor returns the A2A handler of the target for calls in t: a remote
 // contact gets the hop count of t and its params on each request.
 func (tg Target) handlerFor(t Turn) a2asrv.RequestHandler {
+	if tg.client == nil && tg.handler == nil {
+		return refusingHandler{err: errNoTarget}
+	}
 	if tg.client == nil && !tg.remote {
 		return tg.handler
 	}
@@ -45,6 +48,10 @@ func (tg Target) handlerFor(t Turn) a2asrv.RequestHandler {
 	}
 	return &a2aproxy.ClientHandler{Client: tg.client, Context: attach}
 }
+
+// errNoTarget fails the calls to a Target built without a client or a
+// handler.
+var errNoTarget = errors.New("contact: the target has no client or handler")
 
 // withMetadata returns the metadata of a request with the turn's added.
 func withMetadata(t Turn, m map[string]any) map[string]any {

@@ -151,6 +151,7 @@ const (
 	codeCrossDir   = "cross_device"
 	codeTooLarge   = "too_large"
 	codeBusy       = "busy"
+	codeFull       = "full"
 )
 
 // codes are the codes in the order classify checks them, with the error
@@ -171,6 +172,8 @@ var codes = []struct {
 	{codeCrossDir, 422, syscall.EXDEV},
 	{codeTooLarge, 413, errTooLarge},
 	{codeInvalid, 400, fs.ErrInvalid},
+	{codeFull, 507, ErrFull},
+	{codeBusy, 503, errBusy},
 }
 
 var errTooLarge = errors.New("too large")
@@ -182,11 +185,8 @@ func classify(err error) (string, int) {
 			return c.code, c.status
 		}
 	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return "", 503
-	case errors.Is(err, errBusy):
-		return codeBusy, 503
 	}
 	return "", 500
 }

@@ -22,8 +22,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/a2aproject/a2a-serve/internal/agenterr"
 	"github.com/a2aproject/a2a-serve/internal/agentprofile"
-	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/egressrules"
 )
 
@@ -233,7 +233,7 @@ func (c *Config) checkInjectUnused(names []string) error {
 	for _, r := range c.Inject {
 		for _, name := range r.Secrets() {
 			if slices.Contains(names, name) {
-				return clierr.UsageNoHint(fmt.Sprintf("%s is used by --%s %s; run `a2a-serve config unset %s %s` first", name, InjectSetting(r), injectKey(r.IsModel())(r.Entry()), InjectSetting(r), injectKey(r.IsModel())(r.Entry())))
+				return agenterr.InvalidWithFix(fmt.Sprintf("%s is used by --%s %s; run `a2a-serve config unset %s %s` first", name, InjectSetting(r), injectKey(r.IsModel())(r.Entry()), InjectSetting(r), injectKey(r.IsModel())(r.Entry())))
 			}
 		}
 	}

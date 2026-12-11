@@ -135,9 +135,9 @@ type staticContact struct {
 	ok      time.Time
 }
 
-// NewStatic validates the contacts of cfg, fetches their cards, and
-// fetches them again until ctx ends or Close. It fails only for invalid
-// contacts; [Static.Status] tells which cards it fetched.
+// NewStatic validates the contacts of cfg, fetches their cards within ctx,
+// and fetches them again until Close. It fails only for invalid contacts;
+// [Static.Status] tells which cards it fetched.
 func NewStatic(ctx context.Context, cfg StaticConfig) (*Static, error) {
 	if len(cfg.Contacts) > MaxContacts {
 		return nil, fmt.Errorf("contact: %d contacts, want at most %d", len(cfg.Contacts), MaxContacts)
@@ -163,7 +163,7 @@ func NewStatic(ctx context.Context, cfg StaticConfig) (*Static, error) {
 		s.contacts = append(s.contacts, c)
 	}
 	s.fetchAll(ctx, func(*staticContact) bool { return true })
-	ctx, s.stop = context.WithCancel(ctx)
+	ctx, s.stop = context.WithCancel(context.WithoutCancel(ctx))
 	go s.loop(ctx)
 	return s, nil
 }

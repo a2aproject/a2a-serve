@@ -23,8 +23,10 @@
 package a2aserve
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"iter"
 	"log/slog"
@@ -137,7 +139,9 @@ type Environment struct {
 	Home string
 	// Env holds NAME=value pairs of the process. With an Egress boundary,
 	// the placeholders of the Credentials are added.
-	Env         []string
+	Env []string
+	// Credentials need an Egress boundary whose mode isn't unrestricted:
+	// the process fails to start otherwise.
 	Credentials []egress.Credential
 	// Mounts are directories the process sees besides its workspace, and
 	// Hide host paths it doesn't see even inside a mount.
@@ -149,7 +153,8 @@ type Environment struct {
 	// Name names the sandbox, such as its container.
 	Name   string
 	Labels map[string]string
-	// Pool is the pool the process runs in; "" for Main.
+	// Pool names the entry of Config.Pools that the process of a caller
+	// runs in. Main runs in its own process and ignores it.
 	Pool string
 	// MCPServers are MCP servers that every new session of the process
 	// gets, besides those of the workspace's .mcp.json. A workspace server
@@ -286,6 +291,8 @@ type Agent struct {
 	r   *agentrun.Runner
 	a2a A2A
 	log *slog.Logger
+	// stop ends the context that the processes and turns run in.
+	stop context.CancelFunc
 
 	once    sync.Once
 	handler a2asrv.RequestHandler
@@ -295,11 +302,11 @@ type Agent struct {
 }
 
 // New starts the process of Main and serves AgentAPI. The processes of
-// other keys start on their first turn. Everything runs until Close, and
-// the turns in progress end when ctx or Close does.
+// other keys start on their first turn. ctx bounds the start; everything
+// runs until Close.
 func New(ctx context.Context, cfg Config) (*Agent, error) {
 	if cfg.Profile.profile == nil {
-		return nil, errors.New("a2aserve: invalid agent profile: use one of Opencode, Claude, Command or LookupProfile")
+		return nil, errors.New("a2aserve: invalid agent profile: use one of Opencode, Claude, Copilot, Agy, Command or LookupProfile")
 	}
 	if cfg.Runtime == nil {
 		cfg.Runtime = sandbox.Docker(sandbox.DockerOptions{})
@@ -319,7 +326,7 @@ func New(ctx context.Context, cfg Config) (*Agent, error) {
 		Stderr:   cfg.Stderr,
 	}
 	if cfg.Callers != nil {
-		rc.Callers = callers{cfg.Callers}
+		rc.Callers = callers{c: cfg.Callers, pools: cfg.Pools}
 	}
 	for name, p := range cfg.Pools {
 		rc.Pools[name] = agentrun.Pool(p)
@@ -341,11 +348,18 @@ func New(ctx context.Context, cfg Config) (*Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := r.Start(ctx); err != nil {
+	life, stop := context.WithCancel(context.WithoutCancel(ctx))
+	stopStart := context.AfterFunc(ctx, stop)
+	err = r.Start(life)
+	if !stopStart() {
+		err = cmp.Or(err, context.Cause(ctx))
+	}
+	if err != nil {
+		stop()
 		return nil, errors.Join(err, r.Close(context.WithoutCancel(ctx)))
 	}
-	r.Serve(ctx)
-	return &Agent{r: r, a2a: cfg.A2A, log: cfg.Log}, nil
+	r.Serve(life)
+	return &Agent{r: r, a2a: cfg.A2A, log: cfg.Log, stop: stop}, nil
 }
 
 // Handler returns the A2A request handler of the agent, which Config.A2A
@@ -405,11 +419,14 @@ func (a *Agent) Processes() []ProcessStatus {
 	return out
 }
 
-// Close stops serving AgentAPI and ends the turns in progress: their tasks
-// fail, as when the context of New ends. It waits within ctx for the
-// handler to store their last events, then stops every process. A task
-// that waits for an answer fails when its process stops.
+// Close cancels the AgentAPI requests, stops serving AgentAPI and ends the
+// turns in progress: their tasks fail. It waits within ctx for the handler to store their last events,
+// then stops every process. A task that waits for an answer fails when its
+// process stops.
 func (a *Agent) Close(ctx context.Context) error {
+	// Ending the context of the processes first cancels the AgentAPI
+	// requests, which StopServe waits for.
+	a.stop()
 	err := a.r.StopServe(ctx)
 	a.r.StopTurns(ctx)
 	a.executions.Wait(ctx)
@@ -556,7 +573,10 @@ func abandon(store taskstore.Store, materializer taskstore.UpdateMaterializer) f
 }
 
 // callers adapts Callers to the engine.
-type callers struct{ c Callers }
+type callers struct {
+	c     Callers
+	pools map[string]Pool
+}
 
 func (c callers) Key(ctx context.Context, contextID string) (string, error) {
 	return c.c.Key(ctx, contextID)
@@ -566,6 +586,9 @@ func (c callers) Environment(ctx context.Context, key string) (agentrun.Environm
 	env, err := c.c.Environment(ctx, key)
 	if err != nil {
 		return agentrun.Environment{}, err
+	}
+	if _, ok := c.pools[env.Pool]; !ok {
+		return agentrun.Environment{}, fmt.Errorf("a2aserve: the environment of key %q names the pool %q, which Config.Pools doesn't have", key, env.Pool)
 	}
 	return env.engine(), nil
 }

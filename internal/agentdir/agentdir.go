@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/a2aproject/a2a-serve/internal/agenterr"
-	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
 	"github.com/a2aproject/a2a-serve/internal/netinstall"
 	"github.com/a2aproject/a2a-serve/internal/projectfiles"
@@ -46,7 +45,7 @@ const Name = projectfiles.AgentDir
 const RestorePrefix = projectfiles.RestorePrefix
 
 // ErrNotFound is returned by [Find] when no agent directory is found.
-var ErrNotFound error = clierr.NoAgent(&notFoundError{msg: "no .a2a directory found here or in any parent directory; start an agent with `a2a-serve start <agent>` or pass --dir"})
+var ErrNotFound error = &notFoundError{msg: "no .a2a directory found here or in any parent directory; start an agent with `a2a-serve start <agent>` or pass --dir"}
 
 // NotFoundIn returns an error, matching [ErrNotFound], for a root without
 // an agent.
@@ -58,32 +57,34 @@ func NotFoundIn(root string) error {
 	if d.HasServerState() {
 		return missingConfig(d)
 	}
-	return clierr.NoAgent(&notFoundError{msg: root + " has no .a2a/config.yaml; start an agent there with `a2a-serve start <agent>`"})
+	return &notFoundError{msg: root + " has no .a2a/config.yaml; start an agent there with `a2a-serve start <agent>`"}
 }
 
 // NotFoundWith returns an error, matching [ErrNotFound], with the message
 // msg, for a command that says its own way to create the agent.
 func NotFoundWith(msg string) error {
-	return clierr.NoAgent(&notFoundError{msg: msg})
+	return &notFoundError{msg: msg}
 }
 
 // relayNotAgent returns an error, matching [ErrNotFound], for a root that
 // holds a relay.
 func relayNotAgent(root string) error {
-	return clierr.NoAgent(&notFoundError{msg: root + " has a relay (.a2a/relay.yaml) and no agent; manage the relay with `a2a-serve relay` commands, or pass --dir with an agent directory"})
+	return &notFoundError{msg: root + " has a relay (.a2a/relay.yaml) and no agent; manage the relay with `a2a-serve relay` commands, or pass --dir with an agent directory"}
 }
 
 // missingConfig returns an error, matching [ErrNotFound], for an agent
 // whose config.yaml is gone but whose server left its state.
 func missingConfig(d Dir) error {
-	return clierr.NoAgent(&notFoundError{msg: d.ConfigPath() + " is missing; create it again with `a2a-serve start <agent>` in " + d.Root})
+	return &notFoundError{msg: d.ConfigPath() + " is missing; create it again with `a2a-serve start <agent>` in " + d.Root}
 }
 
 type notFoundError struct{ msg string }
 
 func (e *notFoundError) Error() string { return e.msg }
 
-func (e *notFoundError) Is(target error) bool { return target == ErrNotFound }
+func (e *notFoundError) Is(target error) bool {
+	return target == ErrNotFound || target == agenterr.ErrNoAgent
+}
 
 // Dir is the .a2a directory of one agent.
 type Dir struct {

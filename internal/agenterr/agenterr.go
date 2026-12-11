@@ -33,7 +33,12 @@ type NotFoundError struct {
 func (e *NotFoundError) Error() string { return "no " + e.Kind + " " + e.Name }
 
 // InvalidError is a request with invalid arguments.
-type InvalidError struct{ Err error }
+type InvalidError struct {
+	Err error
+	// SaysFix is set when Err says how to fix the request, so the CLI adds
+	// no hint.
+	SaysFix bool
+}
 
 func (e *InvalidError) Error() string { return e.Err.Error() }
 
@@ -46,6 +51,16 @@ func Invalid(err error) error { return &InvalidError{Err: err} }
 func Invalidf(format string, args ...any) error {
 	return &InvalidError{Err: fmt.Errorf(format, args...)}
 }
+
+// InvalidWithFix returns an [InvalidError] whose message msg says how to
+// fix the request.
+func InvalidWithFix(msg string) error {
+	return &InvalidError{Err: errors.New(msg), SaysFix: true}
+}
+
+// ErrNoAgent matches the errors of a command run outside an agent or relay
+// directory, or with a --dir that has none.
+var ErrNoAgent = errors.New("no agent directory")
 
 // ConflictError is a request that clashes with something the agent already
 // has, such as a name taken by a pairing of another kind.

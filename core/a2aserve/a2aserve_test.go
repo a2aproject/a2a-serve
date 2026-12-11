@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -34,6 +36,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
+	"github.com/a2aproject/a2a-serve/core/egress"
 	"github.com/a2aproject/a2a-serve/core/sandbox"
 	"github.com/a2aproject/a2a-serve/internal/agentrun"
 	"github.com/a2aproject/a2a-serve/internal/sandboxrt/sandboxtest"
@@ -476,5 +479,119 @@ func TestNewRefusesTmpfsWithoutASandbox(t *testing.T) {
 	want := &sandbox.UnsupportedMountError{Backend: "local", Dst: "/scratch", Kind: sandbox.MountTmpfs, Reason: "the command runs on the host, with no mount namespace"}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Fatalf("a2aserve.New() wrong error (-want +got) diff = %s", diff)
+	}
+}
+
+func TestNewRefusesCredentialsWithoutTheBoundary(t *testing.T) {
+	t.Parallel()
+	unrestricted, err := egress.New(egress.Config{Policy: func() egress.Policy { return egress.Policy{Mode: egress.ModeUnrestricted} }})
+	if err != nil {
+		t.Fatalf("egress.New() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := unrestricted.Close(); err != nil {
+			t.Errorf("Boundary.Close() error = %v", err)
+		}
+	})
+	for name, b := range map[string]*egress.Boundary{"no boundary": nil, "unrestricted": unrestricted} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := environment(t, "")
+			env.Credentials = []egress.Credential{egress.ModelKey{Provider: "anthropic", Key: "k"}}
+			a, err := a2aserve.New(t.Context(), a2aserve.Config{
+				Profile:  a2aserve.Command(fakeACP),
+				Runtime:  sandbox.Local(),
+				Egress:   b,
+				StateDir: testutil.ShortTempDir(t),
+				Main:     env,
+			})
+			if err == nil {
+				t.Fatalf("a2aserve.New() with credentials = %v, nil, want an error", a)
+			}
+		})
+	}
+}
+
+func TestCallersRefuseAPoolThatConfigDoesNotHave(t *testing.T) {
+	t.Parallel()
+	callers := keyedCallers{envs: map[string]a2aserve.Environment{"a": environment(t, "")}}
+	a := newAgent(t, a2aserve.Config{Callers: callers, Pools: map[string]a2aserve.Pool{"users": {}}})
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("pid"))
+	msg.ContextID = "a-1"
+
+	res, err := client(t, a).SendMessage(t.Context(), &a2a.SendMessageRequest{Message: msg})
+
+	if err != nil {
+		t.Fatalf("Client.SendMessage() error = %v", err)
+	}
+	task, ok := res.(*a2a.Task)
+	if !ok || task.Status.State != a2a.TaskStateFailed || task.Status.Message == nil || !strings.Contains(task.Status.Message.Parts[0].Text(), "Config.Pools") {
+		t.Fatalf("Client.SendMessage() in a pool Config.Pools lacks = %v, want a failed task that names Config.Pools", res)
+	}
+}
+
+func TestAgentRunsAfterTheContextOfNewEnds(t *testing.T) {
+	t.Parallel()
+	a, cancel := startAgent(t, a2aserve.Config{})
+	t.Cleanup(func() {
+		if err := a.Close(context.Background()); err != nil {
+			t.Errorf("Agent.Close() error = %v", err)
+		}
+	})
+
+	cancel()
+
+	if got := send(t, client(t, a), "", "pid"); got == "" {
+		t.Fatalf("Client.SendMessage(pid) after the context of New ended = %q, want the pid of the process", got)
+	}
+}
+
+func TestCloseCancelsAgentAPIRequests(t *testing.T) {
+	t.Parallel()
+	entered, ended := make(chan struct{}), make(chan struct{})
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(ended)
+	})
+	a, cancel := startAgent(t, a2aserve.Config{AgentAPI: api})
+	defer cancel()
+	fields := strings.Fields(send(t, client(t, a), "", "agents"))
+	if len(fields) < 2 {
+		t.Fatalf("Client.SendMessage(agents) = %q, want the socket and the host", fields)
+	}
+	socket := fields[len(fields)-2]
+	hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}}
+	failed := make(chan error, 1)
+	go func() {
+		resp, err := hc.Get("http://agent/")
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		failed <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-failed:
+		t.Fatalf("GET of the AgentAPI on %s ended before the handler ran, error = %v", socket, err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("GET of the AgentAPI on %s didn't reach the handler", socket)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+
+	if err := a.Close(ctx); err != nil {
+		t.Fatalf("Agent.Close() error = %v", err)
+	}
+
+	select {
+	case <-ended:
+	default:
+		t.Fatal("Agent.Close() returned with an AgentAPI request still running, want its context canceled")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Agent.Close() returned after its context ended, want it within")
 	}
 }
