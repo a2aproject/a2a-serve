@@ -58,9 +58,10 @@ type guestBodiesBusyError struct {
 
 func (e *guestBodiesBusyError) Error() string { return errGuestsBusy.Error() }
 
-// handler charges the body of a guest's request until next returns: its
-// Content-Length before next runs, or each chunk of a body without one as
-// next reads it. A request that the listener can't buffer gets 503.
+// handler charges the body of a guest's request until next closes it or
+// returns: its Content-Length before next runs, or each chunk of a body
+// without one as next reads it. A request that the listener can't buffer
+// gets 503.
 func (g *guestBodies) handler(p a2aProtocol, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		caller, _ := auth.PrincipalFrom(r.Context())
@@ -82,8 +83,8 @@ func (g *guestBodies) handler(p a2aProtocol, next http.Handler) http.Handler {
 	})
 }
 
-// guestBody is a request body charged to [guestBodies]. It is read and
-// released by the goroutine of the handler.
+// guestBody is a request body charged to [guestBodies]. It is read,
+// closed and released by the goroutine of the handler.
 type guestBody struct {
 	io.ReadCloser
 	ctx     context.Context
@@ -123,6 +124,11 @@ func (b *guestBody) charge(n int64) *guestBodiesBusyError {
 	}
 	b.charged += n
 	return nil
+}
+
+func (b *guestBody) Close() error {
+	b.release()
+	return b.ReadCloser.Close()
 }
 
 func (b *guestBody) release() {
