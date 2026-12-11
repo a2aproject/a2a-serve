@@ -170,15 +170,16 @@ func removeLeftoverStages(stateDir string) {
 }
 
 // removeLeftovers removes the directories matching pattern whose lock it
-// can take, keeping the ones in use. It goes on after a failure, and
-// returns the failures.
+// can take, keeping the ones in use. It leaves symlinks and files alone,
+// which the server didn't create. It goes on after a failure, and returns
+// the failures.
 func removeLeftovers(pattern string, lock func(dir string) (release func() error, err error)) error {
 	dirs, err := filepath.Glob(pattern)
 	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, dir := range dirs {
+	for _, dir := range slices.DeleteFunc(dirs, isNotDir) {
 		release, err := lock(dir)
 		if errors.Is(err, fsutil.ErrLocked) {
 			continue
@@ -192,6 +193,13 @@ func removeLeftovers(pattern string, lock func(dir string) (release func() error
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// isNotDir reports whether path is anything but a directory, such as a
+// symlink to one.
+func isNotDir(path string) bool {
+	fi, err := os.Lstat(path)
+	return err != nil || !fi.IsDir()
 }
 
 // addDB adds a copy of the database made with VACUUM INTO, which is

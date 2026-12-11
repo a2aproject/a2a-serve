@@ -16,6 +16,7 @@ package recipe
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -197,5 +198,89 @@ func TestLocalEdits(t *testing.T) {
 	local := Files{".mcp.json": {Hash: sha("2")}, "opencode.json": {Hash: sha("1")}, "AGENTS.md": {Hash: sha("2")}}
 	if diff := cmp.Diff([]string{".mcp.json", ".opencode/agent/x.md"}, LocalEdits(base, local)); diff != "" {
 		t.Fatalf("LocalEdits() wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestUpdateIgnoresSymlinkedDirectories(t *testing.T) {
+	t.Parallel()
+	upstream := t.TempDir()
+	writeFile(t, upstream, "sub/config.yaml", "sandbox: local\n")
+	up, err := Scan(upstream)
+	if err != nil {
+		t.Fatalf("Scan() error = %v", err)
+	}
+	tests := []struct {
+		name      string
+		run       func(agent string) error
+		wantNoErr bool
+	}{
+		{
+			name: "LocalFiles",
+			run: func(agent string) error {
+				got, err := LocalFiles(agent, up.Paths())
+				if err == nil && len(got) > 0 {
+					return fmt.Errorf("listed %v", got)
+				}
+				return err
+			},
+			wantNoErr: true,
+		},
+		{
+			name: "ApplyFiles",
+			run: func(agent string) error {
+				return ApplyFiles(upstream, agent, up, []FileChange{{Path: "sub/config.yaml", Action: FileUpdate}})
+			},
+		},
+		{
+			name: "ApplyFiles conflict",
+			run: func(agent string) error {
+				return ApplyFiles(upstream, agent, up, []FileChange{{Path: "sub/config.yaml", Action: FileConflict}})
+			},
+		},
+		{
+			name: "ApplyFiles remove",
+			run: func(agent string) error {
+				return ApplyFiles(upstream, agent, up, []FileChange{{Path: "sub/config.yaml", Action: FileRemove}})
+			},
+		},
+		{
+			name: "Outstanding",
+			run: func(agent string) error {
+				got, err := Outstanding(agent, up)
+				if err == nil && len(got) > 0 {
+					return fmt.Errorf("listed %v", got)
+				}
+				return err
+			},
+			wantNoErr: true,
+		},
+		{
+			name:      "RemoveResolved",
+			run:       func(agent string) error { return RemoveResolved(agent, up) },
+			wantNoErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agent := t.TempDir()
+			writeFile(t, agent, ".a2a/config.yaml", "agent: opencode\n")
+			writeFile(t, agent, ".a2a/config.yaml.recipe", "agent: opencode\n")
+			symlink(t, agent, "sub", ".a2a")
+
+			if err := tc.run(agent); (err == nil) != tc.wantNoErr {
+				t.Fatalf("%s() error = %v, want error: %v", tc.name, err, !tc.wantNoErr)
+			}
+
+			for name, want := range map[string]string{
+				".a2a/config.yaml":        "agent: opencode\n",
+				".a2a/config.yaml.recipe": "agent: opencode\n",
+			} {
+				data, err := os.ReadFile(filepath.Join(agent, filepath.FromSlash(name)))
+				if err != nil || string(data) != want {
+					t.Fatalf("%s() changed %s = %q, %v, want %q", tc.name, name, data, err, want)
+				}
+			}
+		})
 	}
 }

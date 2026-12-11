@@ -963,3 +963,71 @@ func TestPruneRemovesOldPartialSnapshots(t *testing.T) {
 		t.Fatalf("Prune() kept wrong files (-want +got) diff = %s", diff)
 	}
 }
+
+func TestRestoreRefusesSymlinkedAgentDir(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dest, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := takeFast(ctx, newAgent(t), dest, Config{Agent: "coder", Key: "k", Retention: time.Hour}, time.Now())
+	if err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	other := filepath.Join(t.TempDir(), agentdir.Name)
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, other, map[string]string{"recipe.lock": "other"})
+	root := t.TempDir()
+	if err := os.Symlink(other, filepath.Join(root, agentdir.Name)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := restoreFast(ctx, dest, snap.Name, "k", root, false); err == nil || !strings.Contains(err.Error(), "is a symlink") {
+		t.Fatalf("Restore() into a symlinked %s error = %v, want it refused", agentdir.Name, err)
+	}
+
+	if diff := cmp.Diff(map[string]string{"recipe.lock": "other"}, files(t, other)); diff != "" {
+		t.Fatalf("Restore() changed the symlinked agent directory (-want +got) diff = %s", diff)
+	}
+}
+
+func TestRestoreLeavesSymlinkedLeftovers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dest, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := takeFast(ctx, newAgent(t), dest, Config{Agent: "coder", Key: "k", Retention: time.Hour}, time.Now())
+	if err != nil {
+		t.Fatalf("Take() error = %v", err)
+	}
+	victim := t.TempDir()
+	writeFiles(t, victim, map[string]string{"notes.txt": "mine"})
+	root := t.TempDir()
+	d, err := agentdir.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(root, agentdir.Name+".restore-x")); err != nil {
+		t.Fatal(err)
+	}
+
+	leftovers, err := LeftoverRestores(d)
+	if err != nil {
+		t.Fatalf("LeftoverRestores() error = %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("LeftoverRestores() = %v, want none", leftovers)
+	}
+	if _, err := restoreFast(ctx, dest, snap.Name, "k", root, false); err != nil {
+		t.Fatalf("Restore() error = %v", err)
+	}
+
+	if diff := cmp.Diff(map[string]string{"notes.txt": "mine"}, files(t, victim)); diff != "" {
+		t.Fatalf("Restore() changed the target of a symlinked leftover (-want +got) diff = %s", diff)
+	}
+}

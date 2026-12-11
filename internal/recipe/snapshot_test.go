@@ -54,6 +54,8 @@ func TestScan(t *testing.T) {
 	}
 	writeFile(t, dir, ".a2a/config.yaml", "agent: opencode\n")
 	writeFile(t, dir, ".a2a/state/secrets", "TOKEN=x")
+	writeFile(t, dir, ".A2A/config.yaml", "sandbox: local\n")
+	writeFile(t, dir, ".a2a.restore-1/state/secrets", "TOKEN=x")
 	writeFile(t, dir, ".git/HEAD", "ref: refs/heads/main")
 	writeFile(t, dir, "vendor/lib/.git", "gitdir: ../.git/modules/lib")
 	symlink(t, dir, "CLAUDE.md", "AGENTS.md")
@@ -98,6 +100,40 @@ func TestScanRefuses(t *testing.T) {
 			name:    "symlink into .a2a",
 			setup:   func(t *testing.T, dir string) { symlink(t, dir, "docs/secrets", "../.a2a/state/secrets") },
 			wantErr: "symlink docs/secrets points into .a2a",
+		},
+		{
+			name:    "symlink into .a2a in another letter case",
+			setup:   func(t *testing.T, dir string) { symlink(t, dir, "docs/secrets", "../.A2A/state/secrets") },
+			wantErr: "symlink docs/secrets points into .A2A",
+		},
+		{
+			name:    "symlink into a restore directory",
+			setup:   func(t *testing.T, dir string) { symlink(t, dir, "docs/secrets", "../.a2a.restore-1/state/secrets") },
+			wantErr: "symlink docs/secrets points into .a2a.restore-1",
+		},
+		{
+			name: "chain of symlinks out of the recipe",
+			setup: func(t *testing.T, dir string) {
+				symlink(t, dir, "a/b/c/d/up", "../../../..")
+				symlink(t, dir, "CLAUDE.md", "a/b/c/d/up/../.ssh/id_ed25519")
+			},
+			wantErr: "symlink CLAUDE.md leads outside the recipe",
+		},
+		{
+			name: "chain of symlinks into .a2a",
+			setup: func(t *testing.T, dir string) {
+				symlink(t, dir, "a/b/c/d/up", "../../../..")
+				symlink(t, dir, "CLAUDE.md", "a/b/c/d/up/.a2a/state/secrets")
+			},
+			wantErr: "symlink CLAUDE.md points into .a2a",
+		},
+		{
+			name: "symlink loop",
+			setup: func(t *testing.T, dir string) {
+				symlink(t, dir, "x", "y")
+				symlink(t, dir, "y", "x")
+			},
+			wantErr: "symlink x loops",
 		},
 		{
 			name: "named pipe",
@@ -193,6 +229,14 @@ func TestCopyRefuses(t *testing.T) {
 				symlink(t, dst, ".agents", t.TempDir())
 			},
 			wantErr: "copying .agents/skills/x/SKILL.md",
+		},
+		{
+			name: "symlink into .a2a in the destination",
+			setup: func(t *testing.T, _, dst string) {
+				writeFile(t, dst, ".a2a/config.yaml", "agent: opencode\n")
+				symlink(t, dst, ".agents", ".a2a")
+			},
+			wantErr: ".agents is a symlink",
 		},
 	}
 	for _, tc := range tests {
