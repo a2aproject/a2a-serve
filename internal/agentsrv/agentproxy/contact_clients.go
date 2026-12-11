@@ -118,8 +118,8 @@ type contactClient struct {
 	client  *a2aclient.Client
 }
 
-// maxContactResponse limits the size of a response from a contact, except
-// event streams.
+// maxContactResponse limits the size of a response from a contact, and of
+// each event of its event streams.
 const maxContactResponse = 32 << 20
 
 // Discover lists agents on the private network, cached briefly.
@@ -598,8 +598,13 @@ func destroyClient(c *a2aclient.Client) {
 	}
 }
 
+// answerTimeout bounds forwarding an answer to a remote agent.
+const answerTimeout = 30 * time.Second
+
 // AnswerRemote forwards an answer to a remote agent's question.
 func (cc *ContactClients) AnswerRemote(ctx context.Context, rec store.Question, q *question.Question, opt question.Option, by auth.Principal) error {
+	ctx, cancel := context.WithTimeout(ctx, answerTimeout)
+	defer cancel()
 	t, err := cc.target(ctx, rec.Contact, by, 0)
 	if err != nil {
 		return err

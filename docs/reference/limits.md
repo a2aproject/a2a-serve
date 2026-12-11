@@ -64,7 +64,8 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | --- | --- |
 | Wait for a reply when the agent calls another agent | 5 minutes. `--env A2ACLI_TIMEOUT=<duration>` changes it. |
 | Hops in a chain of calls | 3 |
-| Response from another agent | 32 MiB. Streams have no limit. |
+| Forwarding an approval answer to another agent | 30 seconds |
+| Response from another agent | 32 MiB. A stream has no total limit; each of its events is limited to 32 MiB. |
 | Result of an `a2a send --async` call | Over 16 KiB it arrives as the file `result.txt`. |
 | Watch of an `--async` task | 7 days, or 24 hours without a change of state while it isn't waiting for an approval |
 | Unfinished tasks of one caller | 8 |
@@ -190,7 +191,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Paths that the changes artifact lists | 1000. Past that, it counts the rest. |
 | Changes artifacts that wait for their task to end | 1024 or 64 MB. Past that, `a2a-serve-sidecar` drops the oldest. |
 | Contacts | 100 |
-| A response from a contact | 32 MiB, except event streams |
+| A response from a contact | 32 MiB; for an event stream, each event |
 | Fetch of a contact's agent card | 10 seconds. `a2a-serve-sidecar` fetches the cards every hour, and a card that failed every minute. |
 | Approvals of contacts that wait for the host | 1000. An approval is forgotten after 4 hours. |
 | Wait for a contact's task after an answer to its approval | 1 hour |
