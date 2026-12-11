@@ -420,9 +420,12 @@ func setJSONPath(home, name string, path []string, v any) (err error) {
 	if data, err = hujson.Standardize(data); err != nil {
 		return fmt.Errorf("parsing %s: %w", filepath.Join(home, name), err)
 	}
-	obj := map[string]any{}
+	var obj map[string]any
 	if err := json.Unmarshal(data, &obj); err != nil {
 		return fmt.Errorf("parsing %s: %w", filepath.Join(home, name), err)
+	}
+	if obj == nil {
+		obj = map[string]any{}
 	}
 	want, err := json.Marshal(v)
 	if err != nil {

@@ -197,7 +197,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Contacts | 100 |
 | A response from a contact | 32 MiB; for an event stream, each event |
 | Fetch of a contact's agent card | 10 seconds. `a2a-serve-sidecar` fetches the cards every hour, and a card that failed every minute. |
-| Approvals of contacts that wait for the host | 1000. An approval is forgotten after 4 hours. |
+| Approvals of contacts that wait for the host | 1000 or 64 MiB. Past that, `a2a-serve-sidecar` forgets the oldest. An approval is forgotten after 4 hours. |
 | Wait for a contact's task after an answer to its approval | 1 hour |
 | A `--contact-auth` value read from stdin with `-`, and the host's loopback token | 64 KiB |
 

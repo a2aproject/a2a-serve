@@ -251,7 +251,7 @@ func startContacts(ctx context.Context, entries []contact.Entry, transport http.
 	if err != nil {
 		return nil, err
 	}
-	relay := newApprovalQueue(time.Now)
+	relay := newApprovalQueue(time.Now, defaultApprovalLimits)
 	proxy, err := contact.New(contact.Config{Turns: contactTurns{turns: t}, Directory: dir, Followup: relay, Log: log})
 	if err != nil {
 		return nil, errors.Join(err, dir.Close())

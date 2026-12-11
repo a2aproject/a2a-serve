@@ -698,3 +698,154 @@ func TestRouterUnixSocketAndInterceptHosts(t *testing.T) {
 		t.Fatalf("unix model endpoint response = %d %s, want 200 over unix", resp.StatusCode, string(body))
 	}
 }
+
+func TestRouterTranslatesUnusualHostResponses(t *testing.T) {
+	t.Parallel()
+	bigText := strings.Repeat("x", 1<<20)
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var parsed modelendpoint.Request
+		if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		var body string
+		switch parsed.Model {
+		case "pretty-json":
+			w.Header().Set("Content-Type", "application/json")
+			body = "{\n  \"candidates\": [\n    {\"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"hi\"}]}}\n  ]\n}\n"
+		case "multi-line-event":
+			w.Header().Set("Content-Type", "text/event-stream")
+			body = "data: {\"candidates\": [\ndata: {\"content\": {\"role\": \"model\", \"parts\": [{\"text\": \"hi\"}]}}\ndata: ]}\n\n"
+		case "many-events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			var b strings.Builder
+			for range modelendpoint.MaxBody>>20 + 1 {
+				b.WriteString(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"` + bigText + `"}]}}]}` + "\n\n")
+			}
+			body = b.String()
+		case "split-text":
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, part := range []string{`{"text":"a"}`, `{"text":"b"}`, `{"text":"t","thought":true}`, `{"text":"c"}`, `{"text":"d"}`} {
+				body += `data: {"candidates":[{"content":{"role":"model","parts":[` + part + `]}}]}` + "\n\n"
+			}
+		case "signature-only":
+			w.Header().Set("Content-Type", "text/event-stream")
+			body = `data: {"candidates":[{"content":{"role":"model","parts":[{"thoughtSignature":"c2ln"},{"functionCall":{"name":"echo","args":{}}}]},"finishReason":"STOP"}]}` + "\n\n"
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("writing the host response error = %v", err)
+		}
+	}))
+	t.Cleanup(hostSrv.Close)
+	router, err := modelendpoint.NewRouter(modelendpoint.Config{URL: hostSrv.URL})
+	if err != nil {
+		t.Fatalf("NewRouter() error = %v, want nil", err)
+	}
+	t.Cleanup(router.CloseIdleConnections)
+	client := newBoundaryClient(t, router, "ctx-1")
+	sseFramed := func(body string) error {
+		for line := range strings.SplitSeq(body, "\n") {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" {
+				continue
+			}
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				return fmt.Errorf("line %q isn't a data line", line)
+			}
+			if !json.Valid([]byte(data)) {
+				return fmt.Errorf("data line %q isn't JSON", data)
+			}
+		}
+		return nil
+	}
+	noTextBlock := func(body string) error {
+		if strings.Contains(body, `"content_block":{"text":"","type":"text"}`) {
+			return fmt.Errorf("the stream opens a text block for a part without text:\n%s", body)
+		}
+		return nil
+	}
+	mergedText := func(body string) error {
+		var resp modelendpoint.Response
+		if err := json.Unmarshal([]byte(body), &resp); err != nil {
+			return err
+		}
+		var got []string
+		for _, p := range resp.Candidates[0].Content.Parts {
+			got = append(got, p.Text)
+		}
+		if diff := cmp.Diff([]string{"ab", "t", "cd"}, got); diff != "" {
+			return fmt.Errorf("wrong parts (-want +got) diff = %s", diff)
+		}
+		return nil
+	}
+	tests := []struct {
+		name       string
+		url        string
+		body       string
+		wantStatus int
+		check      func(string) error
+	}{
+		{
+			name:       "pretty JSON as SSE",
+			url:        "https://generativelanguage.googleapis.com/v1beta/models/pretty-json:streamGenerateContent?alt=sse",
+			body:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantStatus: http.StatusOK,
+			check:      sseFramed,
+		},
+		{
+			name:       "multi-line event as SSE",
+			url:        "https://generativelanguage.googleapis.com/v1beta/models/multi-line-event:streamGenerateContent?alt=sse",
+			body:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantStatus: http.StatusOK,
+			check:      sseFramed,
+		},
+		{
+			name:       "events past the body limit",
+			url:        "https://generativelanguage.googleapis.com/v1beta/models/many-events:generateContent",
+			body:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantStatus: http.StatusBadGateway,
+		},
+		{
+			name:       "events merged into one response",
+			url:        "https://generativelanguage.googleapis.com/v1beta/models/split-text:generateContent",
+			body:       `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
+			wantStatus: http.StatusOK,
+			check:      mergedText,
+		},
+		{
+			name:       "signature-only part as Anthropic SSE",
+			url:        "https://api.anthropic.com/v1/messages",
+			body:       `{"model":"signature-only","stream":true,"messages":[{"role":"user","content":"go"}]}`,
+			wantStatus: http.StatusOK,
+			check:      noTextBlock,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, tc.url, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatalf("http.NewRequest() error = %v", err)
+			}
+
+			resp := doRoutedRequest(t, client, req)
+			body, err := io.ReadAll(resp.Body)
+			if cerr := resp.Body.Close(); cerr != nil {
+				t.Fatalf("resp.Body.Close() error = %v", cerr)
+			}
+
+			if err != nil {
+				t.Fatalf("io.ReadAll() error = %v", err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("POST %s status = %d, want %d (body of %d bytes)", tc.url, resp.StatusCode, tc.wantStatus, len(body))
+			}
+			if tc.check != nil {
+				if err := tc.check(string(body)); err != nil {
+					t.Fatalf("POST %s body: %v", tc.url, err)
+				}
+			}
+		})
+	}
+}

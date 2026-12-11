@@ -632,6 +632,12 @@ func (r *bwrapRun) mountOps() []mountOp {
 	}
 	for _, m := range r.served {
 		ops = append(ops, mountOp{dst: m.Dst, args: []string{"--dir", m.Dst}})
+		// bwrap enters the working directory before the launcher mounts
+		// the live workspace over its empty mount point, and the launcher
+		// enters it again by its path.
+		if r.dir != "" && strings.HasPrefix(path.Clean(r.dir), m.Dst+"/") {
+			ops = append(ops, mountOp{dst: r.dir, args: []string{"--dir", r.dir}})
+		}
 	}
 	for _, dst := range r.scratch {
 		ops = append(ops, mountOp{dst: dst, args: []string{"--tmpfs", dst}})

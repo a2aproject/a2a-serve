@@ -163,6 +163,25 @@ func TestBubblewrapServesLiveWorkspace(t *testing.T) {
 	}
 }
 
+func TestBubblewrapStartsInADirectoryOfALiveWorkspace(t *testing.T) {
+	t.Parallel()
+	rt, probe := bubblewrapRuntime(t, sandbox.MountServed, sandbox.BubblewrapOptions{})
+
+	tree := fsys.Memory()
+	put(t, tree, "sub/host.txt", "from host")
+	var stderr bytes.Buffer
+	sb := create(t, rt, sandbox.Spec{
+		Command: sandbox.Command{Path: probe, Dir: "/ws/sub", Args: []string{"read:host.txt"}},
+		Mounts:  []sandbox.Mount{{Dst: "/ws", Src: sandbox.Served(tree)}},
+		Egress:  openEndpoint(t, egress.Policy{Mode: egress.ModeAllowlist}),
+		Stderr:  &stderr,
+	})
+
+	if got, want := strings.TrimSpace(run(t, sb)), "read:host.txt from host"; got != want {
+		t.Fatalf("Sandbox.Start() output = %q, want %q\nstderr: %s", got, want, stderr.String())
+	}
+}
+
 // TestBubblewrapNetworkWithoutEgress runs a command without an endpoint,
 // which has no network unless the runtime shares the host's.
 func TestBubblewrapNetworkWithoutEgress(t *testing.T) {

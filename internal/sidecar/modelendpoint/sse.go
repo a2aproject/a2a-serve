@@ -22,7 +22,10 @@ import (
 	"strings"
 )
 
-var errSSEEventTooLarge = errors.New("SSE event exceeds maximum size")
+var (
+	errSSEEventTooLarge    = errors.New("SSE event exceeds maximum size")
+	errSSEResponseTooLarge = errors.New("SSE response exceeds maximum size")
+)
 
 // readSSEEvent reads the next non-empty SSE event's concatenated data payload.
 // It returns ok=false on EOF when no data was accumulated.

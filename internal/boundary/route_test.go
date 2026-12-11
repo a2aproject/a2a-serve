@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -204,5 +205,37 @@ func TestCredentialRoutesRefusePlainHTTP(t *testing.T) {
 	}
 	if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err == nil {
 		t.Fatalf("a plain HTTP request to a host that gets a credential got %d, want the connection closed", resp.StatusCode)
+	}
+}
+
+func TestHTTPRouteAnswersAnErrorWhenTheMiddlewareGivesUp(t *testing.T) {
+	t.Parallel()
+	ca, err := NewCA([]string{injectHost})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceled := HTTP(func(http.RoundTripper) http.RoundTripper {
+		return roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, context.Canceled })
+	})
+	_, sock := listen(t, BoundaryConfig{Router: fixedRouter(canceled), CA: ca, Log: slog.New(slog.DiscardHandler)})
+	trusted := x509.NewCertPool()
+	trusted.AppendCertsFromPEM(ca.PEM())
+	tr := &http.Transport{
+		DialContext:     func(ctx context.Context, _, addr string) (net.Conn, error) { return dialTunnel(ctx, sock, addr) },
+		TLSClientConfig: &tls.Config{RootCAs: trusted},
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+
+	resp, err := client.Get("https://" + injectHost + "/v1/models")
+	if err != nil {
+		t.Fatalf("GET https://%s/v1/models error = %v", injectHost, err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("closing the body error = %v", err)
+	}
+
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("GET https://%s/v1/models status = %d, want %d", injectHost, resp.StatusCode, http.StatusBadGateway)
 	}
 }

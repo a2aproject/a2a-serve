@@ -68,6 +68,28 @@ func TestEnvironOfProcessThatIsStarting(t *testing.T) {
 	}
 }
 
+func TestEnvironReturnsAtOnceForAnEmptyEnvironment(t *testing.T) {
+	t.Parallel()
+	const pid = 4194305
+	proc := newFakeProc(t)
+	proc.starting(pid)
+	proc.started(pid)
+	proc.write(pid, "environ", "")
+	start := time.Now()
+
+	got, err := environ(proc.dir, pid, start.Add(10*time.Second))
+
+	if err != nil {
+		t.Fatalf("environ() error = %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("environ() = %q, want an empty environment", got)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("environ() took %v, want it to return without waiting for the deadline", elapsed)
+	}
+}
+
 func TestProcessMarkKillSkipsProcessesWithoutEnvironment(t *testing.T) {
 	t.Parallel()
 	cmd := exec.Command("env", "-i", "sleep", "60")
