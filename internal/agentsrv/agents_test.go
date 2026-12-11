@@ -635,7 +635,7 @@ func TestRemoteApprovalOfAsyncCallAnsweredElsewhereEndsItsQuestionTask(t *testin
 
 	first := send(t, c, userText("acall coder ask", "", ""))
 	asking := waitQuestionTask(t, c, first.ContextID, "coder wants to run git push")
-	recID, ok := callerQuestionOf(asking)
+	recID, ok := approvals.CallerQuestionOf(asking)
 	if !ok {
 		t.Fatalf("task %s asks no relayed question", asking.ID)
 	}

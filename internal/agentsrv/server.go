@@ -541,14 +541,15 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 			TurnsEnded:  s.waitTurns,
 		})
 		s.watches = agentproxy.NewWatches(ctx, agentproxy.WatchesDeps{
-			Store:   s.store,
-			Clients: s.clients,
-			Records: records,
-			Chat:    s.chatApprovals,
-			Turns:   s.chatTurns,
-			Asked:   &questionTasks{store: s.store, tasks: s.tasks, bus: s.bus, ends: s.ends},
-			Chain:   s.chain,
-			Timings: s.timings.agentproxy(),
+			Store:     s.store,
+			Clients:   s.clients,
+			Records:   records,
+			Questions: s.approvals,
+			Chat:      s.chatApprovals,
+			Turns:     s.chatTurns,
+			Asked:     &questionTasks{store: s.store, tasks: s.tasks, bus: s.bus, ends: s.ends},
+			Chain:     s.chain,
+			Timings:   s.timings.agentproxy(),
 		})
 		s.schedules = schedules.New(ctx, schedules.Deps{
 			Store:      s.store,

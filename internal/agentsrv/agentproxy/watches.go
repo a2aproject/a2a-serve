@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +47,7 @@ type Watches struct {
 	store   *store.Store
 	clients *ContactClients
 	records *approvals.Records
+	closer  QuestionCloser
 	chat    questionChat
 	turns   TurnInjector
 	asked   QuestionTasks
@@ -67,11 +69,19 @@ type WatchesDeps struct {
 	Store   *store.Store
 	Clients *ContactClients
 	Records *approvals.Records
-	Chat    questionChat
-	Turns   TurnInjector
-	Asked   QuestionTasks
-	Chain   *auth.Chain
-	Timings Timings
+	// Questions closes the relayed questions that no longer wait.
+	Questions QuestionCloser
+	Chat      questionChat
+	Turns     TurnInjector
+	Asked     QuestionTasks
+	Chain     *auth.Chain
+	Timings   Timings
+}
+
+// QuestionCloser closes the records of questions whose tasks no longer
+// wait for them, where they were asked too.
+type QuestionCloser interface {
+	Close(ctx context.Context, ids ...string)
 }
 
 // questionChat is where watches show relayed questions.
@@ -105,6 +115,7 @@ func NewWatches(ctx context.Context, deps WatchesDeps) *Watches {
 		store:    deps.Store,
 		clients:  deps.Clients,
 		records:  deps.Records,
+		closer:   deps.Questions,
 		chat:     deps.Chat,
 		turns:    deps.Turns,
 		asked:    deps.Asked,
@@ -134,6 +145,11 @@ func (ws *Watches) relay(ctx context.Context, claims Claims, agent string, task 
 	if err != nil {
 		slog.Error("storing remote question", "error", err)
 		return
+	}
+	// The task asks one question at a time, so a new one replaces those
+	// nobody answered.
+	if ws.closeRemote(ctx, agent, string(task.ID), rec.ID) && !ws.awaited(claims.ContextID) {
+		ws.asked.End(ctx, claims.ContextID, agent, string(task.ID))
 	}
 	chName, conv, err := ws.store.ConvOf(ctx, claims.ContextID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -365,14 +381,31 @@ func (ws *Watches) check(ctx context.Context, w *store.Watch, claims Claims) (st
 	return text, watchFinished
 }
 
-// endQuestions ends the tasks that ask a question of the watched task in
-// its conversation. A task whose caller answered the question waits for the
-// outcome, and runs on.
+// endQuestions closes the unanswered questions of the watched task, and
+// ends the tasks that ask them in its conversation. A task whose caller
+// answered the question waits for the outcome, and runs on.
 func (ws *Watches) endQuestions(ctx context.Context, w store.Watch) {
+	ws.closeRemote(ctx, w.Contact, w.TaskID, "")
 	if ws.awaited(w.OriginContextID) {
 		return
 	}
 	ws.asked.End(ctx, w.OriginContextID, w.Contact, w.TaskID)
+}
+
+// closeRemote closes the unanswered questions of agent's task taskID
+// other than except, and reports whether it closed any.
+func (ws *Watches) closeRemote(ctx context.Context, agent, taskID, except string) bool {
+	ids, err := ws.store.UnansweredRemoteQuestionsOf(ctx, agent, taskID)
+	if err != nil {
+		slog.Warn("listing the questions of a watched task", "agent", agent, "task", taskID, "error", err)
+		return false
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { return id == except })
+	if len(ids) == 0 {
+		return false
+	}
+	ws.closer.Close(ctx, ids...)
+	return true
 }
 
 // checkAge ends a watch older than the longest a task is watched.

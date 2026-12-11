@@ -595,6 +595,7 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 		name      string
 		task      func(t *testing.T) *a2a.Task
 		wantWatch bool
+		wantState a2a.TaskState
 		wantAsked int
 	}{
 		{name: "working", task: func(*testing.T) *a2a.Task { return withStatus(a2a.TaskStateWorking, nil) }, wantWatch: true},
@@ -605,7 +606,7 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 		{name: "plain question", task: func(*testing.T) *a2a.Task {
 			return withStatus(a2a.TaskStateInputRequired, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Which branch?")))
 		}},
-		{name: "permission question", wantWatch: true, wantAsked: 1, task: func(t *testing.T) *a2a.Task {
+		{name: "permission question", wantWatch: true, wantState: a2a.TaskStateInputRequired, wantAsked: 1, task: func(t *testing.T) *a2a.Task {
 			return withStatus(a2a.TaskStateInputRequired, permissionStatus(t).Message)
 		}},
 	}
@@ -629,9 +630,9 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 			}
 			var want []store.Watch
 			if tc.wantWatch {
-				want = []store.Watch{{Contact: "coder", TaskID: "t9", RemoteContextID: "r9", OriginContextID: "c1", OnBehalfOf: "pair:anna"}}
+				want = []store.Watch{{Contact: "coder", TaskID: "t9", RemoteContextID: "r9", OriginContextID: "c1", OnBehalfOf: "pair:anna", State: string(tc.wantState)}}
 			}
-			if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(store.Watch{}, "Identity", "Created", "FailingSince")); diff != "" {
+			if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(store.Watch{}, "Identity", "Created", "FailingSince", "StateChanged")); diff != "" {
 				t.Fatalf("store.Watches() wrong result (-want +got) diff = %s", diff)
 			}
 			if tc.wantWatch {

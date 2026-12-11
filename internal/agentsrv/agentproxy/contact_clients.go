@@ -19,6 +19,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -667,7 +668,7 @@ const answerTimeout = 30 * time.Second
 func (cc *ContactClients) AnswerRemote(ctx context.Context, rec store.Question, q *question.Question, opt question.Option, by auth.Principal) error {
 	ctx, cancel := context.WithTimeout(ctx, answerTimeout)
 	defer cancel()
-	t, err := cc.target(ctx, rec.Contact, by, 0)
+	t, err := cc.answerTarget(ctx, rec)
 	if err != nil {
 		return err
 	}
@@ -681,13 +682,33 @@ func (cc *ContactClients) AnswerRemote(ctx context.Context, rec store.Question, 
 	return err
 }
 
+// answerTarget is the agent of a remote question, called for the user its
+// task runs for, as the call that started the task did: the agent called
+// keeps the task in the agent process of that user, whoever answers.
+func (cc *ContactClients) answerTarget(ctx context.Context, rec store.Question) (target, error) {
+	user := auth.Principal{ID: rec.User}
+	w, err := cc.store.Watch(ctx, rec.Contact, rec.TaskID)
+	switch {
+	case err == nil:
+		user = auth.Principal{ID: w.OnBehalfOf}
+		if w.Identity != "" {
+			if err := json.Unmarshal([]byte(w.Identity), &user.Identity); err != nil {
+				return nil, fmt.Errorf("reading the identity of %s: %w", w.OnBehalfOf, err)
+			}
+		}
+	case !errors.Is(err, store.ErrNotFound):
+		return nil, err
+	}
+	return cc.target(ctx, rec.Contact, user, user.Hops)
+}
+
 // StreamAnswer sends msg, by's answer to a question of the task of the
 // agent rec.Contact, and calls accepted once with the error of the send, as
 // soon as the task took it or refused it. Until the agent stops streaming
 // the task or ctx ends, it passes the task's further events to progress,
 // from another goroutine; an agent that doesn't stream passes none.
 func (cc *ContactClients) StreamAnswer(ctx context.Context, rec store.Question, msg *a2a.Message, by auth.Principal, accepted func(error), progress func(a2a.Event)) {
-	t, err := cc.target(ctx, rec.Contact, by, 0)
+	t, err := cc.answerTarget(ctx, rec)
 	if err != nil {
 		accepted(err)
 		return

@@ -263,6 +263,49 @@ func TestAnswerRecordChecksTheNumber(t *testing.T) {
 	}
 }
 
+func TestWaitingRemoteQuestion(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		watch bool
+		state a2a.TaskState
+		want  bool
+	}{
+		{name: "watched task that waits", watch: true, state: a2a.TaskStateInputRequired, want: true},
+		{name: "watched task not polled yet", watch: true, want: true},
+		{name: "watched task that moved on", watch: true, state: a2a.TaskStateWorking},
+		{name: "watched task that finished", watch: true, state: a2a.TaskStateCompleted},
+		{name: "task no longer watched"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			svc := newService(t, &sendingHandler{})
+			ctx := context.Background()
+			if tc.watch {
+				if err := svc.store.PutWatch(ctx, store.Watch{Contact: "coder", TaskID: "rt1", OriginContextID: "c1", OnBehalfOf: "pair:anna"}); err != nil {
+					t.Fatalf("PutWatch() error = %v", err)
+				}
+			}
+			if tc.state != "" {
+				if err := svc.store.SetWatchState(ctx, "coder", "rt1", string(tc.state), time.Now()); err != nil {
+					t.Fatalf("SetWatchState() error = %v", err)
+				}
+			}
+			rec, err := svc.NewRecord(ctx, "rt1", "rc1", "coder", "pair:anna", question.FromMessage(permissionMessage(t)))
+			if err != nil {
+				t.Fatalf("NewRecord() error = %v", err)
+			}
+
+			got, err := svc.Waiting(ctx, rec)
+
+			if err != nil || got != tc.want {
+				t.Fatalf("Records.Waiting() = %v, %v, want %v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestCloseKeepsQuestionClosed(t *testing.T) {
 	t.Parallel()
 	h := &sendingHandler{}

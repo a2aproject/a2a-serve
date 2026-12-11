@@ -22,6 +22,7 @@ import (
 	"iter"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
@@ -299,9 +300,6 @@ func (ws *Watches) Follow(ctx context.Context, t contact.Turn, o contact.Outstan
 	identity, err := json.Marshal(claims.User.Identity)
 	if err != nil {
 		slog.Error("storing watch", "agent", agent, "task", task.ID, "error", err)
-		if q != nil {
-			ws.relay(ws.ctx, claims, agent, task, q)
-		}
 		return
 	}
 	w := store.Watch{
@@ -310,15 +308,18 @@ func (ws *Watches) Follow(ctx context.Context, t contact.Turn, o contact.Outstan
 	}
 	// The watch is stored before the question is relayed, so that a
 	// question task never exists without it.
-	putErr := ws.store.PutWatch(ctx, w)
-	if putErr != nil {
-		slog.Error("storing watch", "agent", agent, "task", task.ID, "error", putErr)
+	ctx = context.WithoutCancel(ctx)
+	if err := ws.store.PutWatch(ctx, w); err != nil {
+		slog.Error("storing watch", "agent", agent, "task", task.ID, "error", err)
+		return
 	}
 	if q != nil {
+		// A watch of a task called again keeps the state it saw last, and
+		// the question waits while the task does.
+		if err := ws.store.SetWatchState(ctx, agent, string(task.ID), string(a2a.TaskStateInputRequired), time.Now()); err != nil {
+			slog.Warn("recording the state of a watched task", "agent", agent, "task", task.ID, "error", err)
+		}
 		ws.relay(ws.ctx, claims, agent, task, q)
-	}
-	if putErr != nil {
-		return
 	}
 	ws.watch(w)
 }

@@ -468,12 +468,18 @@ func (s *Store) UnansweredQuestions(ctx context.Context) ([]Question, error) {
 	return out, rows.Err()
 }
 
-// UnansweredRemoteQuestions counts the questions of remote agents nobody
-// answered yet.
+// UnansweredRemoteQuestions counts the open questions of remote agents
+// nobody answered yet.
 func (s *Store) UnansweredRemoteQuestions(ctx context.Context) (int, error) {
 	var n int
-	err := s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM questions WHERE answered_by = '' AND contact != ''`).Scan(&n)
+	err := s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM questions WHERE answered_by = '' AND contact != '' AND NOT closed`).Scan(&n)
 	return n, err
+}
+
+// UnansweredRemoteQuestionsOf returns the IDs of the open, unanswered
+// questions of the task taskID of the agent contact.
+func (s *Store) UnansweredRemoteQuestionsOf(ctx context.Context, contact, taskID string) ([]string, error) {
+	return s.questionIDs(ctx, `SELECT id FROM questions WHERE contact = ? AND task_id = ? AND answered_by = '' AND NOT closed`, contact, taskID)
 }
 
 // ErrAnswered is returned when a question was already answered.

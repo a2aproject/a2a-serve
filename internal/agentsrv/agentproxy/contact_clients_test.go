@@ -693,6 +693,71 @@ func TestContactClientsStreamAnswer(t *testing.T) {
 	}
 }
 
+func TestContactClientsAnswerGoesAsTheCaller(t *testing.T) {
+	t.Parallel()
+	caller := auth.Principal{ID: "pair:anna", Role: auth.RoleMember, Identity: auth.Identity{Pairing: "anna", Hops: 1, Caller: "m13"}}
+	identity, err := json.Marshal(caller.Identity)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	q := &question.Question{ID: "tool1"}
+	answers := []struct {
+		name   string
+		answer func(cc *ContactClients, rec store.Question) error
+	}{
+		{"answer", func(cc *ContactClients, rec store.Question) error {
+			return cc.AnswerRemote(context.Background(), rec, q, question.Option{ID: "once"}, auth.Owner())
+		}},
+		{"stream", func(cc *ContactClients, rec store.Question) error {
+			msg, err := question.AnswerMessage(a2a.TaskID(rec.TaskID), rec.ContextID, q, "once", "")
+			if err != nil {
+				return err
+			}
+			var acceptErr error
+			cc.StreamAnswer(context.Background(), rec, msg, auth.Owner(), func(err error) { acceptErr = err }, func(a2a.Event) {})
+			return acceptErr
+		}},
+	}
+	for _, a := range answers {
+		t.Run(a.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			remote := newFakeContact(t)
+			st := openTestStore(t)
+			putContact(t, st, store.Contact{Name: "coder", URL: remote.URL})
+			cc := newTestContactClients(t, st, nil)
+			tg, err := cc.target(ctx, "coder", caller, caller.Hops)
+			if err != nil {
+				t.Fatalf("ContactClients.target() error = %v", err)
+			}
+			res, err := tg.send(ctx, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(promptAsk)))
+			if err != nil {
+				t.Fatalf("target.send() error = %v", err)
+			}
+			task := res.(*a2a.Task)
+			remote.waitState(t, task.ID, a2a.TaskStateInputRequired)
+			if err := st.PutWatch(ctx, store.Watch{Contact: "coder", TaskID: string(task.ID), OnBehalfOf: caller.ID, Identity: string(identity)}); err != nil {
+				t.Fatalf("store.PutWatch() error = %v", err)
+			}
+			rec := store.Question{Contact: "coder", TaskID: string(task.ID), ContextID: task.ContextID, User: caller.ID}
+
+			if err := a.answer(cc, rec); err != nil {
+				t.Fatalf("answering as an owner error = %v", err)
+			}
+
+			var got []contactRequest
+			for _, r := range remote.received() {
+				if r.Path == "/" {
+					got = append(got, contactRequest{Hops: r.Hops, Caller: r.Caller})
+				}
+			}
+			if len(got) != 2 || got[0] != got[1] {
+				t.Fatalf("hops and caller of the call and the answer = %+v, want the same for both", got)
+			}
+		})
+	}
+}
+
 func TestContactClientsAnswerRemoteErrors(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
