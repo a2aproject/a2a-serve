@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -436,7 +437,7 @@ func TestPostWebhookErrorHidesSecrets(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := postWebhook(t.Context(), store.Node{ID: "grok", Webhook: tc.webhook}, "wake_1", []byte("{}"))
+			err := postWebhook(t.Context(), egressrules.Transport(tc.webhook), store.Node{ID: "grok", Webhook: tc.webhook}, "wake_1", []byte("{}"))
 			if err == nil || strings.Contains(err.Error(), "s3cret") {
 				t.Fatalf("postWebhook() error = %v, want an error without the secret", err)
 			}
@@ -490,7 +491,7 @@ func TestPostWebhookRedirects(t *testing.T) {
 			})
 			node := store.Node{ID: "grok", Secret: "s", Webhook: origin.URL + "/hook", Headers: map[string]string{"Authorization": "Bearer hook", "X-Api-Key": "k"}}
 
-			if err := postWebhook(t.Context(), node, "wake_1", []byte(`{"a":1}`)); err != nil {
+			if err := postWebhook(t.Context(), egressrules.Transport(node.Webhook), node, "wake_1", []byte(`{"a":1}`)); err != nil {
 				t.Fatalf("postWebhook() error = %v", err)
 			}
 
@@ -520,7 +521,7 @@ func TestWakeClientRefusesRedirectFromHTTPSToHTTP(t *testing.T) {
 		}
 		return &http.Request{URL: parsed, Header: http.Header{}}
 	}
-	c := wakeClient(store.Node{ID: "grok", Webhook: "https://hook.example/wake"})
+	c := wakeClient(store.Node{ID: "grok", Webhook: "https://hook.example/wake"}, egressrules.Transport("https://hook.example/wake"))
 
 	err := c.CheckRedirect(req("http://hook.example/wake"), []*http.Request{req("https://hook.example/wake")})
 
@@ -572,6 +573,55 @@ func TestWakeLastErrorIsGeneric(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		})
+	}
+}
+
+func TestWakesReuseTheConnectionToTheWebhook(t *testing.T) {
+	t.Parallel()
+	var conns atomic.Int32
+	hook := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			t.Errorf("reading the wake error = %v", err)
+		}
+	}))
+	hook.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	hook.Start()
+	t.Cleanup(hook.Close)
+	st := storetest.Open(t)
+	if err := st.PutNode(t.Context(), store.Node{ID: "grok", Name: "grok", Webhook: hook.URL, Secret: "s"}); err != nil {
+		t.Fatalf("store.PutNode() error = %v", err)
+	}
+	h := New(t.Context(), Config{Store: st, WebhookRetries: []time.Duration{0}, BaseURL: func() string { return "http://agent.example" }})
+	t.Cleanup(h.Stop)
+
+	for range 2 {
+		entry := h.wake("grok", mailboxapi.Envelope{Kind: mailboxapi.KindPing})
+		waitDelivered(t, h, entry)
+	}
+
+	if got := conns.Load(); got != 1 {
+		t.Fatalf("connections to the webhook = %d, want 1", got)
+	}
+}
+
+func waitDelivered(t *testing.T, h *Host, entry *inboxEntry) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		h.mu.Lock()
+		delivered, lastErr := entry.Delivered, entry.LastError
+		h.mu.Unlock()
+		if delivered {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wake not delivered within 10s, last error %q", lastErr)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

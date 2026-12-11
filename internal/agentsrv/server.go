@@ -460,7 +460,7 @@ func (s *Server) build(ctx context.Context, closers *stack, opts Options) error 
 	}
 	s.clients = agentproxy.NewContactClients(agentproxy.ContactClientsDeps{Store: s.store, Private: s.private, Nodes: s.nodes, Ads: s.ads, Config: s.rt.Config, CallerKey: callerKey})
 	closers.push(s.clients.Close)
-	s.contacts = contacts.Service{Store: s.store, Locate: s.clients.Locate, HTTPClient: s.clients.HTTPClient, Changed: s.refreshInstructions}
+	s.contacts = contacts.Service{Store: s.store, Locate: s.clients.Locate, HTTPClient: s.clients.HTTPClient, Changed: s.refreshInstructions, Forget: s.clients.Forget}
 	s.notes = agentrun.NewNotes()
 	s.allowed = newAllowedAnswers()
 	s.prefs = approvals.NewPreferences(s.store, func(ctx context.Context) { s.answerAllowed(ctx, "") })

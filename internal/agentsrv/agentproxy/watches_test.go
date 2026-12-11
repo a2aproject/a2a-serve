@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -793,22 +794,27 @@ func TestWatchesWatchAsksForNoHistory(t *testing.T) {
 
 func TestWatchesPollKeepsClientOnTransientError(t *testing.T) {
 	t.Parallel()
-	f := newWatchesFixture(t)
-	down := newStatusContact(t, http.StatusServiceUnavailable)
-	contact := store.Contact{Name: "coder", URL: down.URL, Via: ViaDirect}
-	putContact(t, f.store, contact)
-	built, err := f.clients.contactClient(context.Background(), "coder")
-	if err != nil {
-		t.Fatalf("ContactClients.contactClient() error = %v", err)
-	}
-	w := f.addWatch(t, &a2a.Task{ID: "t1", ContextID: "remote"}, auth.OwnerID)
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusRequestTimeout} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			t.Parallel()
+			f := newWatchesFixture(t)
+			down := newStatusContact(t, status)
+			contact := store.Contact{Name: "coder", URL: down.URL, Via: ViaDirect}
+			putContact(t, f.store, contact)
+			built, err := f.clients.contactClient(context.Background(), "coder")
+			if err != nil {
+				t.Fatalf("ContactClients.contactClient() error = %v", err)
+			}
+			w := f.addWatch(t, &a2a.Task{ID: "t1", ContextID: "remote"}, auth.OwnerID)
 
-	if _, err := f.ws.poll(context.Background(), w, auth.Owner()); err == nil {
-		t.Fatalf("Watches.poll() of a failing contact error = nil, want an error")
-	}
+			if _, err := f.ws.poll(context.Background(), w, auth.Owner()); err == nil {
+				t.Fatalf("Watches.poll() of a failing contact error = nil, want an error")
+			}
 
-	if got := f.clients.cachedClient("coder", contact); got != built {
-		t.Fatalf("Watches.poll() left the cached client %p, want the client %p kept", got, built)
+			if got := f.clients.cachedClient("coder", contact); got != built {
+				t.Fatalf("Watches.poll() left the cached client %p, want the client %p kept", got, built)
+			}
+		})
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"log/slog"
 	"net/http"
@@ -117,6 +118,8 @@ type Host struct {
 	// stopped is set by Stop, after which wakes aren't delivered.
 	stopped    bool
 	deliveries sync.WaitGroup
+	// transports are the transports of the webhooks, shared by their wakes.
+	transports *egressrules.Transports
 }
 
 type nodeWaiter struct {
@@ -173,8 +176,13 @@ func New(ctx context.Context, cfg Config) *Host {
 		inbox:    map[string][]*inboxEntry{},
 		saves:    &saves{pending: map[any]chan error{}},
 		failed:   map[string]bool{},
+		// One per webhook host, as many as the nodes of an agent.
+		transports: egressrules.NewTransports(maxWebhookTransports),
 	}
 }
+
+// maxWebhookTransports bounds the webhook hosts whose connections are kept.
+const maxWebhookTransports = 64
 
 func nodeScope(id string) string { return "n/" + id }
 
@@ -1065,6 +1073,7 @@ func (n *Host) Stop() {
 	n.stopped = true
 	n.mu.Unlock()
 	n.deliveries.Wait()
+	n.transports.Close()
 }
 
 // deliver delivers env, the envelope of entry with its message, to the
@@ -1089,7 +1098,7 @@ func (n *Host) deliver(ctx context.Context, entry *inboxEntry, env mailboxapi.En
 			slog.Error("loading node for webhook delivery", "node", env.Node, "error", err)
 			return
 		}
-		err = postWebhook(ctx, node, env.ID, body)
+		err = postWebhook(ctx, n.transports.Get(node.Webhook), node, env.ID, body)
 		n.mu.Lock()
 		entry.Attempts = i + 1
 		if err == nil {
@@ -1108,7 +1117,7 @@ func (n *Host) deliver(ctx context.Context, entry *inboxEntry, env mailboxapi.En
 
 // postWebhook delivers a wake to the node's webhook. Its errors leave out
 // the URL and the response body, which may hold secrets.
-func postWebhook(ctx context.Context, node store.Node, wakeID string, body []byte) error {
+func postWebhook(ctx context.Context, rt http.RoundTripper, node store.Node, wakeID string, body []byte) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, node.Webhook, bytes.NewReader(body))
 	if err != nil {
 		return withoutURL(err)
@@ -1120,13 +1129,15 @@ func postWebhook(ctx context.Context, node store.Node, wakeID string, body []byt
 	for k, v := range node.Headers {
 		req.Header.Set(k, v)
 	}
-	client := wakeClient(node)
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
+	resp, err := wakeClient(node, rt).Do(req)
 	if err != nil {
 		return withoutURL(err)
 	}
 	defer func() {
+		// Reading a short body lets the connection serve the next wake.
+		if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10)); err != nil {
+			slog.Debug("reading webhook response", "error", err)
+		}
 		if err := resp.Body.Close(); err != nil {
 			slog.Debug("closing webhook response", "error", err)
 		}
@@ -1165,11 +1176,11 @@ const wakeTimeout = 20 * time.Second
 // wakeClient returns the HTTP client for the wakes of a node. It follows
 // redirects, but doesn't send the node's headers and signature to another
 // host than the webhook. Redirects can't lead from https to http, or from
-// a public webhook into a private network.
-func wakeClient(node store.Node) *http.Client {
+// a public webhook into a private network, as rt guards.
+func wakeClient(node store.Node, rt http.RoundTripper) *http.Client {
 	return &http.Client{
 		Timeout:   wakeTimeout,
-		Transport: egressrules.Transport(node.Webhook),
+		Transport: rt,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if err := egressrules.CheckRedirect(req, via); err != nil {
 				return err
