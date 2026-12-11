@@ -406,6 +406,20 @@ func (c *fakeQuestionChat) questions() []askedQuestion {
 
 // fakeQuestionTasks records the questions asked on tasks of their own and
 // the tasks ended.
+// storeCloser closes questions in the store.
+type storeCloser struct {
+	t  testing.TB
+	st *store.Store
+}
+
+func (c storeCloser) Close(ctx context.Context, ids ...string) {
+	for _, id := range ids {
+		if err := c.st.CloseQuestion(ctx, id); err != nil {
+			c.t.Errorf("store.CloseQuestion() error = %v", err)
+		}
+	}
+}
+
 type fakeQuestionTasks struct {
 	store *store.Store
 

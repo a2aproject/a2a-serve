@@ -40,6 +40,21 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/webpage"
 )
 
+// CallerQuestionKey is the status message metadata of a task of this agent
+// that asks another agent's question, relayed to the A2A caller. It holds
+// the ID of the question's record.
+const CallerQuestionKey = "a2a-serve/remote-question"
+
+// CallerQuestionOf returns the record ID of another agent's question which
+// a task asks, if it asks one.
+func CallerQuestionOf(task *a2a.Task) (string, bool) {
+	if task == nil || task.Status.State != a2a.TaskStateInputRequired || task.Status.Message == nil {
+		return "", false
+	}
+	id, ok := task.Status.Message.Metadata[CallerQuestionKey].(string)
+	return id, ok && id != ""
+}
+
 // FromRecord rebuilds the question of a stored record.
 func FromRecord(rec store.Question) *question.Question {
 	return question.FromData(rec.Data)
@@ -356,14 +371,15 @@ func (r *Records) Starter(ctx context.Context, taskID a2a.TaskID) string {
 }
 
 // Waiting reports whether the task of a question still waits for its
-// answer. Questions of remote agents wait until they are answered, and
-// closed questions never wait again.
+// answer. The question of a remote agent waits while its task is watched
+// and was last seen waiting for input, and closed questions never wait
+// again.
 func (r *Records) Waiting(ctx context.Context, rec store.Question) (bool, error) {
 	if rec.Closed {
 		return false, nil
 	}
 	if rec.Contact != "" {
-		return true, nil
+		return r.remoteWaiting(ctx, rec)
 	}
 	stored, err := r.tasks.Header(auth.WithPrincipal(ctx, auth.Owner()), a2a.TaskID(rec.TaskID))
 	if errors.Is(err, a2a.ErrTaskNotFound) {
@@ -374,6 +390,20 @@ func (r *Records) Waiting(ctx context.Context, rec store.Question) (bool, error)
 	}
 	q := question.FromStatus(stored.Task.Status)
 	return q != nil && q.Check(question.Ref{ID: rec.HitlID, Seq: FromRecord(rec).Seq}) == question.Matches, nil
+}
+
+// remoteWaiting reports whether the watched task of a remote question
+// still waits for input. A watch not polled yet has no state, and waits
+// for the question it was started with.
+func (r *Records) remoteWaiting(ctx context.Context, rec store.Question) (bool, error) {
+	w, err := r.store.Watch(ctx, rec.Contact, rec.TaskID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking the watch of task %s of %s: %w", rec.TaskID, rec.Contact, err)
+	}
+	return w.State == "" || w.State == string(a2a.TaskStateInputRequired), nil
 }
 
 // CloseQuestions closes the unanswered questions of a task which no longer

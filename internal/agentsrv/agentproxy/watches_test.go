@@ -98,14 +98,15 @@ func newWatchesFixtureClients(t *testing.T, st *store.Store, remote *fakeContact
 	f := &watchesFixture{store: st, clients: clients, chat: &fakeQuestionChat{}, turns: newFakeTurnInjector(), asked: &fakeQuestionTasks{store: st}, remote: remote}
 	ctx, cancel := context.WithCancel(context.Background())
 	f.ws = NewWatches(ctx, WatchesDeps{
-		Store:   st,
-		Clients: clients,
-		Records: approvals.NewRecords(approvals.RecordsDeps{Store: st, Chain: chain, BaseURL: func() string { return "http://assistant.test" }}),
-		Chat:    f.chat,
-		Turns:   f.turns,
-		Asked:   f.asked,
-		Chain:   chain,
-		Timings: withWatchLimits(timings),
+		Store:     st,
+		Clients:   clients,
+		Records:   approvals.NewRecords(approvals.RecordsDeps{Store: st, Chain: chain, BaseURL: func() string { return "http://assistant.test" }}),
+		Questions: storeCloser{t: t, st: st},
+		Chat:      f.chat,
+		Turns:     f.turns,
+		Asked:     f.asked,
+		Chain:     chain,
+		Timings:   withWatchLimits(timings),
 	})
 	t.Cleanup(func() {
 		cancel()
@@ -851,6 +852,26 @@ func TestWatchesResumeEndsQuestionTasksOfRemovedWatches(t *testing.T) {
 	}
 }
 
+func TestWatchesResumeClosesQuestionsOfRemovedWatches(t *testing.T) {
+	t.Parallel()
+	f := newWatchesFixture(t)
+	ctx := context.Background()
+	rec := store.Question{ID: "q1", Token: "tok1", TaskID: "removed", ContextID: "remote", Contact: "coder", HitlID: "tool1"}
+	if err := f.store.PutQuestion(ctx, rec); err != nil {
+		t.Fatalf("store.PutQuestion() error = %v", err)
+	}
+
+	f.ws.Resume(ctx)
+
+	got, err := f.store.QuestionByID(ctx, "q1")
+	if err != nil {
+		t.Fatalf("store.QuestionByID() error = %v", err)
+	}
+	if !got.Closed {
+		t.Fatalf("question of a removed watch after Resume() = %+v, want it closed", got)
+	}
+}
+
 func TestWatchesRelay(t *testing.T) {
 	t.Parallel()
 	task := &a2a.Task{ID: "t1", ContextID: "remote"}
@@ -1065,6 +1086,57 @@ func TestWatchesWatchEndsQuestionTasksWhenContactIsRemoved(t *testing.T) {
 	}
 	f.waitIdle(t)
 	f.wantNoWatches(t)
+}
+
+func TestWatchesRelayReplacesUnansweredQuestionsOfTheTask(t *testing.T) {
+	t.Parallel()
+	f := newWatchesFixture(t)
+	ctx := context.Background()
+	task := &a2a.Task{ID: "t1", ContextID: "remote"}
+	claims := Claims{ContextID: "origin", User: anna}
+	first, second := permissionQuestion(t, "git push"), permissionQuestion(t, "git push")
+	second.ID = "tool2"
+
+	f.ws.relay(ctx, claims, "coder", task, first)
+	f.ws.relay(ctx, claims, "coder", task, second)
+
+	asked := f.asked.questions()
+	if len(asked) != 2 {
+		t.Fatalf("questions asked on tasks = %d, want 2", len(asked))
+	}
+	open, err := f.store.UnansweredRemoteQuestionsOf(ctx, "coder", "t1")
+	if err != nil {
+		t.Fatalf("store.UnansweredRemoteQuestionsOf() error = %v", err)
+	}
+	if diff := cmp.Diff([]string{asked[1].Rec.ID}, open); diff != "" {
+		t.Fatalf("open questions of the task wrong result (-want +got) diff = %s", diff)
+	}
+	want := []endedQuestions{{ContextID: "origin", Agent: "coder", TaskID: "t1"}}
+	if diff := cmp.Diff(want, f.asked.ends()); diff != "" {
+		t.Fatalf("question tasks ended wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestWatchesWatchClosesQuestionsOnceTheTaskMovesOn(t *testing.T) {
+	t.Parallel()
+	f := newWatchesFixture(t)
+	ctx := context.Background()
+	task := f.remote.startTask(t, promptAsk)
+	f.ws.watch(f.addWatch(t, task, auth.OwnerID))
+	waitFor(t, "the question to be asked", func() bool { return len(f.asked.questions()) > 0 })
+
+	if _, err := f.remote.Handler.CancelTask(ctx, &a2a.CancelTaskRequest{ID: task.ID}); err != nil {
+		t.Fatalf("CancelTask() error = %v", err)
+	}
+	f.nextTurn(t)
+
+	open, err := f.store.UnansweredRemoteQuestionsOf(ctx, "coder", string(task.ID))
+	if err != nil {
+		t.Fatalf("store.UnansweredRemoteQuestionsOf() error = %v", err)
+	}
+	if len(open) != 0 {
+		t.Fatalf("open questions of the canceled task = %v, want none", open)
+	}
 }
 
 func linkChat(t *testing.T, st *store.Store, pairing, messengerName, identity, conv string) {

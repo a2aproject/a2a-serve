@@ -282,10 +282,13 @@ func TestInspectorApprovalCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("structuredinput.NewSchemaPart() error = %v", err)
 	}
+	relayed := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("reviewer wants to"), schema)
+	relayed.Metadata = map[string]any{approvals.CallerQuestionKey: "q1"}
 	for id, status := range map[a2a.TaskID]a2a.TaskStatus{
 		"t1": {State: a2a.TaskStateInputRequired, Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Push?"), schema)},
 		"t2": {State: a2a.TaskStateInputRequired, Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Which branch?"))},
 		"t3": {State: a2a.TaskStateWorking},
+		"t4": {State: a2a.TaskStateInputRequired, Message: relayed},
 	} {
 		if _, err := ti.tasks.Create(ctx, &a2a.Task{ID: id, ContextID: "c1", Status: status}); err != nil {
 			t.Fatalf("TaskStore.Create(%s) error = %v", id, err)

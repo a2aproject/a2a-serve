@@ -1397,6 +1397,7 @@ func TestUnansweredRemoteQuestions(t *testing.T) {
 		{ID: "q2", Token: "t2", TaskID: "task", Contact: "peer", HitlID: "h2"},
 		{ID: "q3", Token: "t3", TaskID: "task", Contact: "peer", HitlID: "h3"},
 		{ID: "q4", Token: "t4", TaskID: "task"},
+		{ID: "q5", Token: "t5", TaskID: "task", Contact: "peer", HitlID: "h5"},
 	} {
 		if err := s.PutQuestion(ctx, q); err != nil {
 			t.Fatalf("PutQuestion(%s) error = %v", q.ID, err)
@@ -1405,6 +1406,9 @@ func TestUnansweredRemoteQuestions(t *testing.T) {
 	if err := s.AnswerQuestion(ctx, "q2", "user:owner", "once"); err != nil {
 		t.Fatalf("AnswerQuestion() error = %v", err)
 	}
+	if err := s.CloseQuestion(ctx, "q5"); err != nil {
+		t.Fatalf("CloseQuestion() error = %v", err)
+	}
 
 	got, err := s.UnansweredRemoteQuestions(ctx)
 	if err != nil {
@@ -1412,6 +1416,39 @@ func TestUnansweredRemoteQuestions(t *testing.T) {
 	}
 	if got != 2 {
 		t.Fatalf("UnansweredRemoteQuestions() = %d, want 2", got)
+	}
+}
+
+func TestUnansweredRemoteQuestionsOf(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ctx := context.Background()
+	for _, q := range []Question{
+		{ID: "q1", Token: "t1", TaskID: "task", Contact: "peer", HitlID: "h1"},
+		{ID: "q2", Token: "t2", TaskID: "task", Contact: "peer", HitlID: "h2"},
+		{ID: "q3", Token: "t3", TaskID: "task", Contact: "peer", HitlID: "h3"},
+		{ID: "q4", Token: "t4", TaskID: "task", Contact: "peer", HitlID: "h4"},
+		{ID: "q5", Token: "t5", TaskID: "other", Contact: "peer", HitlID: "h1"},
+		{ID: "q6", Token: "t6", TaskID: "task", Contact: "coder", HitlID: "h1"},
+		{ID: "q7", Token: "t7", TaskID: "task", HitlID: "h1"},
+	} {
+		if err := s.PutQuestion(ctx, q); err != nil {
+			t.Fatalf("PutQuestion(%s) error = %v", q.ID, err)
+		}
+	}
+	if err := s.AnswerQuestion(ctx, "q2", "user:owner", "once"); err != nil {
+		t.Fatalf("AnswerQuestion() error = %v", err)
+	}
+	if err := s.CloseQuestion(ctx, "q3"); err != nil {
+		t.Fatalf("CloseQuestion() error = %v", err)
+	}
+
+	got, err := s.UnansweredRemoteQuestionsOf(ctx, "peer", "task")
+	if err != nil {
+		t.Fatalf("UnansweredRemoteQuestionsOf() error = %v", err)
+	}
+	if diff := cmp.Diff([]string{"q1", "q4"}, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Fatalf("UnansweredRemoteQuestionsOf() wrong result (-want +got) diff = %s", diff)
 	}
 }
 
@@ -2038,6 +2075,53 @@ func TestPruneForgetsOldRemoteQuestions(t *testing.T) {
 		if _, err := s.QuestionByID(ctx, id); !errors.Is(err, wantErr) {
 			t.Fatalf("QuestionByID(%s) after Prune() error = %v, want %v", id, err, wantErr)
 		}
+	}
+}
+
+func TestStaleRemoteQuestions(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ctx := context.Background()
+	for _, w := range []Watch{
+		{Contact: "peer", TaskID: "new"},
+		{Contact: "peer", TaskID: "waiting"},
+		{Contact: "peer", TaskID: "working"},
+	} {
+		if err := s.PutWatch(ctx, w); err != nil {
+			t.Fatalf("PutWatch() error = %v", err)
+		}
+	}
+	for task, state := range map[string]a2a.TaskState{"waiting": a2a.TaskStateInputRequired, "working": a2a.TaskStateWorking} {
+		if err := s.SetWatchState(ctx, "peer", task, string(state), time.Now()); err != nil {
+			t.Fatalf("SetWatchState() error = %v", err)
+		}
+	}
+	for _, q := range []Question{
+		{ID: "q-new", Token: "t1", TaskID: "new", Contact: "peer", HitlID: "h1"},
+		{ID: "q-waiting", Token: "t2", TaskID: "waiting", Contact: "peer", HitlID: "h1"},
+		{ID: "q-working", Token: "t3", TaskID: "working", Contact: "peer", HitlID: "h1"},
+		{ID: "q-unwatched", Token: "t4", TaskID: "gone", Contact: "peer", HitlID: "h1"},
+		{ID: "q-answered", Token: "t5", TaskID: "gone", Contact: "peer", HitlID: "h2"},
+		{ID: "q-closed", Token: "t6", TaskID: "gone", Contact: "peer", HitlID: "h3"},
+		{ID: "q-local", Token: "t7", TaskID: "gone"},
+	} {
+		if err := s.PutQuestion(ctx, q); err != nil {
+			t.Fatalf("PutQuestion() error = %v", err)
+		}
+	}
+	if err := s.AnswerQuestion(ctx, "q-answered", "owner", "once"); err != nil {
+		t.Fatalf("AnswerQuestion() error = %v", err)
+	}
+	if err := s.CloseQuestion(ctx, "q-closed"); err != nil {
+		t.Fatalf("CloseQuestion() error = %v", err)
+	}
+
+	got, err := s.StaleRemoteQuestions(ctx)
+	if err != nil {
+		t.Fatalf("StaleRemoteQuestions() error = %v", err)
+	}
+	if diff := cmp.Diff([]string{"q-unwatched", "q-working"}, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Fatalf("StaleRemoteQuestions() wrong result (-want +got) diff = %s", diff)
 	}
 }
 

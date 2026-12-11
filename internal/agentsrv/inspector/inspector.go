@@ -320,8 +320,8 @@ func ApprovalCount(ctx context.Context, st *store.Store, tasks *store.TaskStore)
 	return remote + len(waiting), nil
 }
 
-// waitingTasks are the tasks waiting for an answer to a question, without
-// their history and artifacts.
+// waitingTasks are the tasks waiting for an answer to a question of this
+// agent, without their history and artifacts.
 func waitingTasks(ctx context.Context, tasks *store.TaskStore) ([]*a2a.Task, error) {
 	noHistory := 0
 	resp, err := tasks.List(ctx, &a2a.ListTasksRequest{Status: a2a.TaskStateInputRequired, PageSize: 100, HistoryLength: &noHistory})
@@ -330,6 +330,11 @@ func waitingTasks(ctx context.Context, tasks *store.TaskStore) ([]*a2a.Task, err
 	}
 	var out []*a2a.Task
 	for _, t := range resp.Tasks {
+		// A task that asks another agent's question is listed with the
+		// question's record.
+		if _, ok := approvals.CallerQuestionOf(t); ok {
+			continue
+		}
 		if question.FromStatus(t.Status) != nil {
 			out = append(out, t)
 		}

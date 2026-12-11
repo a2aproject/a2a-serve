@@ -40,10 +40,6 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/store"
 )
 
-// callerQuestionKey is the status message metadata which holds the record
-// of another agent's question asked on a caller's task.
-const callerQuestionKey = "a2a-serve/remote-question"
-
 // errCallerGone is what a result is refused with when the task that waited
 // for it stopped first.
 var errCallerGone = errors.New("the task waiting for the result stopped")
@@ -57,7 +53,7 @@ func callerQuestionEvent(task a2a.TaskInfoProvider, q *agentproxy.CallerQuestion
 	msg := a2a.NewMessage(a2a.MessageRoleAgent, parts...)
 	info := task.TaskInfo()
 	msg.TaskID, msg.ContextID = info.TaskID, info.ContextID
-	msg.Metadata = map[string]any{callerQuestionKey: q.Rec.ID}
+	msg.Metadata = map[string]any{approvals.CallerQuestionKey: q.Rec.ID}
 	if q.Msg != nil {
 		msg.Extensions = q.Msg.Extensions
 	}
@@ -132,7 +128,7 @@ func (qt *questionTasks) waiting(ctx context.Context, contextID string) []waitin
 			return out
 		}
 		for _, t := range res.Tasks {
-			recID, ok := callerQuestionOf(t)
+			recID, ok := approvals.CallerQuestionOf(t)
 			if !ok {
 				continue
 			}
@@ -168,7 +164,7 @@ func (qt *questionTasks) end(ctx context.Context, id a2a.TaskID, rec store.Quest
 	if err != nil {
 		return nil, err
 	}
-	if cur, ok := callerQuestionOf(stored.Task); !ok || cur != rec.ID {
+	if cur, ok := approvals.CallerQuestionOf(stored.Task); !ok || cur != rec.ID {
 		return nil, nil
 	}
 	msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, stored.Task, a2a.NewTextPart(fmt.Sprintf("%s no longer waits for this approval; its result comes into this conversation.", rec.Contact)))
@@ -183,20 +179,10 @@ func (qt *questionTasks) end(ctx context.Context, id a2a.TaskID, rec store.Quest
 	return ev, nil
 }
 
-// callerQuestionOf returns the record ID of another agent's question which
-// a stored task asks, if it asks one.
-func callerQuestionOf(task *a2a.Task) (string, bool) {
-	if task == nil || task.Status.State != a2a.TaskStateInputRequired || task.Status.Message == nil {
-		return "", false
-	}
-	id, ok := task.Status.Message.Metadata[callerQuestionKey].(string)
-	return id, ok && id != ""
-}
-
 // asksCallerQuestion reports whether a task asks another agent's question,
 // which waits at that agent and survives a restart of this server.
 func asksCallerQuestion(task *a2a.Task) bool {
-	_, ok := callerQuestionOf(task)
+	_, ok := approvals.CallerQuestionOf(task)
 	return ok
 }
 

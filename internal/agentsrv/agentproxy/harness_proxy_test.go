@@ -543,6 +543,39 @@ func completedTask(id a2a.TaskID, contextID string) *a2a.Task {
 	return &a2a.Task{ID: id, ContextID: contextID, Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
 }
 
+func TestGuardedHandlerQuestionOfAWatchedTaskCalledAgainWaits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newProxyFixture(t)
+	if err := f.store.SetContext(ctx, "fake", "dm1", "c1"); err != nil {
+		t.Fatalf("store.SetContext() error = %v", err)
+	}
+	if err := f.store.PutWatch(ctx, store.Watch{Contact: "coder", TaskID: "t9", RemoteContextID: "r9", OriginContextID: "c1", OnBehalfOf: "pair:anna"}); err != nil {
+		t.Fatalf("store.PutWatch() error = %v", err)
+	}
+	if err := f.store.SetWatchState(ctx, "coder", "t9", string(a2a.TaskStateWorking), time.Now()); err != nil {
+		t.Fatalf("store.SetWatchState() error = %v", err)
+	}
+	f.recordStarted(t, "c1", "t9", "r9")
+	agent := &recordingAgent{
+		task:   &a2a.Task{ID: "t9", ContextID: "r9", Status: permissionStatus(t)},
+		listed: []*a2a.Task{{ID: "t9", ContextID: "r9", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}},
+	}
+
+	if _, err := f.guarded(agent, "c1", anna).SendMessage(ctx, message("t9", "")); err != nil {
+		t.Fatalf("guardedHandler.SendMessage() error = %v", err)
+	}
+
+	asked := f.chat.questions()
+	if len(asked) != 1 {
+		t.Fatalf("questions asked = %d, want 1", len(asked))
+	}
+	waiting, err := f.ws.records.Waiting(ctx, asked[0].Rec)
+	if err != nil || !waiting {
+		t.Fatalf("Records.Waiting() of the relayed question = %v, %v, want true", waiting, err)
+	}
+}
+
 func (f *proxyFixture) guarded(agent a2asrv.RequestHandler, contextID string, user auth.Principal) a2asrv.RequestHandler {
 	return f.proxy.calls.Guard(Claims{ContextID: contextID, User: user}.turn(), "coder", contact.Local(agent))
 }
@@ -595,6 +628,7 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 		name      string
 		task      func(t *testing.T) *a2a.Task
 		wantWatch bool
+		wantState a2a.TaskState
 		wantAsked int
 	}{
 		{name: "working", task: func(*testing.T) *a2a.Task { return withStatus(a2a.TaskStateWorking, nil) }, wantWatch: true},
@@ -605,7 +639,7 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 		{name: "plain question", task: func(*testing.T) *a2a.Task {
 			return withStatus(a2a.TaskStateInputRequired, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Which branch?")))
 		}},
-		{name: "permission question", wantWatch: true, wantAsked: 1, task: func(t *testing.T) *a2a.Task {
+		{name: "permission question", wantWatch: true, wantState: a2a.TaskStateInputRequired, wantAsked: 1, task: func(t *testing.T) *a2a.Task {
 			return withStatus(a2a.TaskStateInputRequired, permissionStatus(t).Message)
 		}},
 	}
@@ -629,9 +663,9 @@ func TestGuardedHandlerWatchesTasksTheHarnessDoesNotWaitFor(t *testing.T) {
 			}
 			var want []store.Watch
 			if tc.wantWatch {
-				want = []store.Watch{{Contact: "coder", TaskID: "t9", RemoteContextID: "r9", OriginContextID: "c1", OnBehalfOf: "pair:anna"}}
+				want = []store.Watch{{Contact: "coder", TaskID: "t9", RemoteContextID: "r9", OriginContextID: "c1", OnBehalfOf: "pair:anna", State: string(tc.wantState)}}
 			}
-			if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(store.Watch{}, "Identity", "Created", "FailingSince")); diff != "" {
+			if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(store.Watch{}, "Identity", "Created", "FailingSince", "StateChanged")); diff != "" {
 				t.Fatalf("store.Watches() wrong result (-want +got) diff = %s", diff)
 			}
 			if tc.wantWatch {

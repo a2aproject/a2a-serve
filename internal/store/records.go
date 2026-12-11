@@ -468,12 +468,18 @@ func (s *Store) UnansweredQuestions(ctx context.Context) ([]Question, error) {
 	return out, rows.Err()
 }
 
-// UnansweredRemoteQuestions counts the questions of remote agents nobody
-// answered yet.
+// UnansweredRemoteQuestions counts the open questions of remote agents
+// nobody answered yet.
 func (s *Store) UnansweredRemoteQuestions(ctx context.Context) (int, error) {
 	var n int
-	err := s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM questions WHERE answered_by = '' AND contact != ''`).Scan(&n)
+	err := s.reads.QueryRowContext(ctx, `SELECT COUNT(*) FROM questions WHERE answered_by = '' AND contact != '' AND NOT closed`).Scan(&n)
 	return n, err
+}
+
+// UnansweredRemoteQuestionsOf returns the IDs of the open, unanswered
+// questions of the task taskID of the agent contact.
+func (s *Store) UnansweredRemoteQuestionsOf(ctx context.Context, contact, taskID string) ([]string, error) {
+	return s.questionIDs(ctx, `SELECT id FROM questions WHERE contact = ? AND task_id = ? AND answered_by = '' AND NOT closed`, contact, taskID)
 }
 
 // ErrAnswered is returned when a question was already answered.
@@ -600,6 +606,15 @@ func (s *Store) StaleQuestions(ctx context.Context) ([]string, error) {
 		AND (EXISTS (SELECT 1 FROM pending_questions p WHERE p.question_id = q.id)
 			OR EXISTS (SELECT 1 FROM question_messages m WHERE m.question_id = q.id))
 		AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.scope = '' AND t.id = q.task_id AND t.state = ?)`, string(a2a.TaskStateInputRequired))
+}
+
+// StaleRemoteQuestions returns the IDs of the open, unanswered questions of
+// remote agents' tasks which are no longer watched, or were last seen not
+// waiting for input.
+func (s *Store) StaleRemoteQuestions(ctx context.Context) ([]string, error) {
+	return s.questionIDs(ctx, `SELECT q.id FROM questions q WHERE q.contact != '' AND q.answered_by = '' AND NOT q.closed
+		AND NOT EXISTS (SELECT 1 FROM watches w WHERE w.contact = q.contact AND w.task_id = q.task_id AND w.state IN ('', ?))`,
+		string(a2a.TaskStateInputRequired))
 }
 
 func (s *Store) questionIDs(ctx context.Context, query string, args ...any) ([]string, error) {

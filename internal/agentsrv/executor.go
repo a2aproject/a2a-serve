@@ -242,7 +242,7 @@ func (e *observedExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executor
 	if note, ok := question.OtherQuestionNote(execCtx); ok {
 		return e.observe(ctx, execCtx, askAgain(question.Reask(execCtx, note)))
 	}
-	if id, ok := callerQuestionOf(execCtx.StoredTask); ok {
+	if id, ok := approvals.CallerQuestionOf(execCtx.StoredTask); ok {
 		return e.observe(ctx, execCtx, e.answerCallerQuestion(ctx, execCtx, id))
 	}
 	// a2aacp takes a reply that isn't an answer as a new instruction, and
