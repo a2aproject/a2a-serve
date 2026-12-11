@@ -89,6 +89,31 @@ func TestAgentCallsContact(t *testing.T) {
 	wantResult(t, unknown, a2a.TaskStateCompleted, `"nobody" is not an agent you can call`)
 }
 
+func TestMessageWithoutContentFailsDespiteAgentsLine(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	c := ts.client(ts.pair("me", auth.RoleOwner))
+	tests := []struct {
+		name string
+		part *a2a.Part
+	}{
+		{name: "empty text", part: a2a.NewTextPart("")},
+		{name: "empty file", part: a2a.NewRawPart(nil)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			task := send(t, c, a2a.NewMessage(a2a.MessageRoleUser, tc.part))
+			if task.Status.State != a2a.TaskStateFailed {
+				t.Fatalf("task state = %s (%q), want %s", task.Status.State, a2atext.Message(task.Status.Message), a2a.TaskStateFailed)
+			}
+			if got := a2atext.Message(task.Status.Message); !strings.Contains(got, "the message has no content the agent accepts") {
+				t.Fatalf("task status message = %q, want it to say the message has no content", got)
+			}
+		})
+	}
+}
+
 func TestCancelingTaskCancelsItsCalls(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

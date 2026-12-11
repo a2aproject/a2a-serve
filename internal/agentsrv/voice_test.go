@@ -590,3 +590,21 @@ func TestVoiceAnswerThatFailsAsksAgain(t *testing.T) {
 		t.Fatalf("agent turns = %d, want 0", agent.calls)
 	}
 }
+
+func TestVoiceTurnLeavesMessageWithoutContentAlone(t *testing.T) {
+	t.Parallel()
+	fake := &speechtest.Fake{}
+	v := newVoiceTurns(fake, fake, time.Now, context.Background())
+	msg := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(""))
+	execCtx := &a2asrv.ExecutorContext{Message: msg, TaskID: "t1", ContextID: "c1"}
+	agent := &chunkedTurn{chunks: []string{"Hi."}}
+	ctx := withAcceptedModes(auth.WithPrincipal(t.Context(), auth.Owner()), []string{"audio/ogg"})
+	for _, err := range v.turn(ctx, execCtx, agent.run) {
+		if err != nil {
+			t.Fatalf("voiceTurns.turn() error = %v", err)
+		}
+	}
+	if agent.got != msg {
+		t.Fatalf("agent message = %v, want the caller's message as sent", agent.got.Parts)
+	}
+}

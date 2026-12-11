@@ -1091,3 +1091,54 @@ func TestCopilotTakesCommandsOnlyFromTheOwner(t *testing.T) {
 		})
 	}
 }
+
+// promptExecutor records the message of the turn it runs.
+type promptExecutor struct {
+	got *a2a.Message
+}
+
+func (e *promptExecutor) Execute(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	e.got = execCtx.Message
+	return eventsOf(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil))
+}
+
+func (e *promptExecutor) Cancel(context.Context, *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+	return eventsOf()
+}
+
+func TestMessageWithoutContentReachesAgentAsSent(t *testing.T) {
+	t.Parallel()
+	member := auth.Principal{ID: "anna", Role: auth.RoleMember}
+	tests := []struct {
+		name    string
+		harness string
+		caller  auth.Principal
+		part    *a2a.Part
+	}{
+		{name: "empty text of the owner", harness: "opencode", caller: auth.Owner(), part: a2a.NewTextPart("")},
+		{name: "empty file of the owner", harness: "opencode", caller: auth.Owner(), part: a2a.NewRawPart(nil)},
+		{name: "empty url of the owner", harness: "opencode", caller: auth.Owner(), part: a2a.NewFileURLPart("", "")},
+		{name: "empty text of a copilot member", harness: "copilot", caller: member, part: a2a.NewTextPart("")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inner := &promptExecutor{}
+			e := &observedExecutor{
+				inner:   inner,
+				claims:  newTestCallClaims(t, agentrun.Bridge{Socket: "/tmp/h.sock"}),
+				harness: func() string { return tc.harness },
+			}
+			msg := a2a.NewMessage(a2a.MessageRoleUser, tc.part)
+			execCtx := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1", Message: msg}
+			for _, err := range e.agentTurn(auth.WithPrincipal(context.Background(), tc.caller), execCtx) {
+				if err != nil {
+					t.Fatalf("observedExecutor.agentTurn() error = %v", err)
+				}
+			}
+			if inner.got != msg {
+				t.Fatalf("observedExecutor.agentTurn() prompt parts = %v, want the caller's message as sent", inner.got.Parts)
+			}
+		})
+	}
+}
