@@ -72,9 +72,9 @@ $ a2a-serve config set --allow-tools 'tool:grafana.*' --allow-tools 'command:kub
 ✓ applied to the running agent: allow-tools, deny-tools
 ```
 
-A command entry matches from the start of the command, and never matches a command with several parts. `command:git push *` doesn't match `git -C repo push`, so deny the kind `execute` to stop every form of a command.
+A command entry matches from the start of the command, and never matches a command with several parts. `command:git push *` doesn't match `git -C repo push`, so deny the kind `execute` to stop every form of a command. While `--deny-tools` holds a command entry, a command with several parts asks, also when a kind entry such as `execute` allows commands.
 
-When several entries match a call, the most specific one decides: a tool or command entry before a kind, and a longer pattern before a shorter one. Between equally specific entries, deny decides.
+When several entries match a call, the most specific one decides: a tool or command entry before a kind, and a longer pattern before a shorter one. `command:ls` decides `ls` before `command:ls *`. Between equally specific entries, deny decides.
 
 | Lists | Effect |
 | --- | --- |

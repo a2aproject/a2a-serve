@@ -79,12 +79,14 @@ func (f ToolDeciderFunc) Decide(ctx context.Context, c ToolCall) (ToolDecision, 
 //   - "command:<command>", a glob of the shell command of an execute call,
 //     such as "command:git push *". A command that chains or substitutes
 //     other commands (with ; & | ` $( < > or a line break) matches no
-//     command entry, so it always asks.
+//     command entry, so it always asks unless a kind entry decides it. While
+//     Deny holds a command entry, kind entries don't allow it.
 //
 // In a glob, * matches any run of characters. The most specific entry that
 // matches a call decides: tool and command entries before kind entries, then
-// the entry with more characters besides *. Between equally specific
-// entries, deny decides. An invalid entry matches nothing.
+// the entry with more characters besides * and the spaces before it, then
+// the entry with fewer *s. Between equally specific entries, deny decides.
+// An invalid entry matches nothing.
 type ToolRules struct {
 	Allow []string
 	Deny  []string
