@@ -601,8 +601,10 @@ func (ts *TaskStore) ListSummaries(ctx context.Context, req *a2a.ListTasksReques
 }
 
 // firstPrompt selects the first user message of the history JSON of a task
-// in table t, as the message JSON, or NULL.
-const firstPrompt = `(SELECT m.value FROM json_each(t.data, '$.history') m
+// in table t, as the message JSON, or NULL. It skips JSON that SQLite can't
+// parse, such as JSON nested deeper than its limit, which
+// [TaskStore.decodedPrompt] reads instead.
+const firstPrompt = `(SELECT m.value FROM json_each(CASE WHEN json_valid(t.data) THEN t.data END, '$.history') m
 	WHERE json_extract(m.value, '$.role') = ? ORDER BY m.key LIMIT 1)`
 
 // prompts returns the first user message of the history of each task of
@@ -611,7 +613,8 @@ const firstPrompt = `(SELECT m.value FROM json_each(t.data, '$.history') m
 // SQLite picks the message out of the stored JSON, so that the messages
 // after it aren't read into memory. The first user message of a task never
 // changes, so the log may be newer than headers, as when a task finished
-// and lost its events since.
+// and lost its events since. Tasks with rows that SQLite can't parse get
+// their message from [TaskStore.decodedPrompt].
 func (ts *TaskStore) prompts(ctx context.Context, headers []*taskHeader) ([]*a2a.Message, error) {
 	if len(headers) == 0 {
 		return nil, nil
@@ -626,7 +629,8 @@ func (ts *TaskStore) prompts(ctx context.Context, headers []*taskHeader) ([]*a2a
 	out := make([]*a2a.Message, len(headers))
 	err := queryEach(ctx, ts.s.reads, pageValues(len(headers), 1)+`SELECT page.id, COALESCE(
 		(SELECT `+firstPrompt+` FROM task_snapshots t WHERE t.scope = ? AND t.task_id = page.id),
-		(SELECT CASE WHEN t.kind = ? THEN (CASE WHEN json_extract(t.data, '$.role') = ? THEN t.data END)
+		(SELECT CASE WHEN t.kind = ? THEN (CASE WHEN NOT json_valid(t.data) THEN NULL
+				WHEN json_extract(t.data, '$.role') = ? THEN t.data END)
 			WHEN t.kind = ? THEN `+firstPrompt+` END AS prompt
 			FROM task_events t WHERE t.scope = ? AND t.task_id = page.id AND prompt IS NOT NULL
 			ORDER BY t.version LIMIT 1)
@@ -652,7 +656,90 @@ func (ts *TaskStore) prompts(ctx context.Context, headers []*taskHeader) ([]*a2a
 	if err != nil {
 		return nil, err
 	}
+	var missing []any
+	for i, h := range headers {
+		if out[i] == nil {
+			missing = append(missing, string(h.task.ID))
+		}
+	}
+	if len(missing) == 0 {
+		return out, nil
+	}
+	var unparsed []string
+	err = queryEach(ctx, ts.s.reads, pageValues(len(missing), 1)+`SELECT page.id FROM page
+		WHERE EXISTS (SELECT 1 FROM task_snapshots t WHERE t.scope = ? AND t.task_id = page.id AND NOT json_valid(t.data))
+		OR EXISTS (SELECT 1 FROM task_events t WHERE t.scope = ? AND t.task_id = page.id AND t.kind IN (?, ?) AND NOT json_valid(t.data))`,
+		append(missing, ts.scope, ts.scope, kindMessage, kindTask), func(rows *sql.Rows) error {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			unparsed = append(unparsed, id)
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range unparsed {
+		if out[index[id]], err = ts.decodedPrompt(ctx, id); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+// decodedPrompt is [TaskStore.prompts] for one task, decoded in Go, which
+// reads JSON that SQLite can't. It reads the whole snapshot and events of
+// the task, so it's only for the rare task that needs it.
+func (ts *TaskStore) decodedPrompt(ctx context.Context, id string) (*a2a.Message, error) {
+	var prompt *a2a.Message
+	err := queryEach(ctx, ts.s.reads, `SELECT data FROM task_snapshots WHERE scope = ? AND task_id = ?`,
+		[]any{ts.scope, id}, func(rows *sql.Rows) error {
+			var data string
+			if err := rows.Scan(&data); err != nil {
+				return err
+			}
+			task := &a2a.Task{}
+			if err := json.Unmarshal([]byte(data), task); err != nil {
+				return fmt.Errorf("decoding snapshot of task %s: %w", id, err)
+			}
+			prompt = firstUserMessage(task.History)
+			return nil
+		})
+	if err != nil || prompt != nil {
+		return prompt, err
+	}
+	err = queryEach(ctx, ts.s.reads, `SELECT kind, data FROM task_events WHERE scope = ? AND task_id = ? AND kind IN (?, ?) ORDER BY version`,
+		[]any{ts.scope, id, kindMessage, kindTask}, func(rows *sql.Rows) error {
+			var kind, data string
+			if err := rows.Scan(&kind, &data); err != nil {
+				return err
+			}
+			if prompt != nil {
+				return nil
+			}
+			ev, err := decodeEvent(kind, data)
+			if err != nil {
+				return fmt.Errorf("task %s: %w", id, err)
+			}
+			switch v := ev.(type) {
+			case *a2a.Message:
+				prompt = firstUserMessage([]*a2a.Message{v})
+			case *a2a.Task:
+				prompt = firstUserMessage(v.History)
+			}
+			return nil
+		})
+	return prompt, err
+}
+
+func firstUserMessage(history []*a2a.Message) *a2a.Message {
+	for _, m := range history {
+		if m != nil && m.Role == a2a.MessageRoleUser {
+			return m
+		}
+	}
+	return nil
 }
 
 // taskPage is a page of listed tasks.

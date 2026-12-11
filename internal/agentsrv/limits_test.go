@@ -38,6 +38,10 @@ func TestMessageOverLimitsIsRefused(t *testing.T) {
 	}
 	longText := a2a.NewTextPart(strings.Repeat("x", a2alimit.MaxText+1))
 	longData := a2a.NewDataPart(map[string]any{"k": strings.Repeat("x", a2alimit.MaxText)})
+	var deep any = 1
+	for range 5000 {
+		deep = []any{deep}
+	}
 	manyRefs := make([]a2a.TaskID, a2alimit.MaxReferenceTasks+1)
 	for i := range manyRefs {
 		manyRefs[i] = a2a.NewTaskID()
@@ -62,6 +66,7 @@ func TestMessageOverLimitsIsRefused(t *testing.T) {
 		{name: "null part", parts: []*a2a.Part{nil}, wantMsg: "part 1 of a message is null"},
 		{name: "null part after a text part", parts: []*a2a.Part{a2a.NewTextPart("hi"), nil}, wantMsg: "part 2 of a message is null"},
 		{name: "too much data", parts: []*a2a.Part{longData}, wantMsg: "the text and data of a message may have at most 1048576 bytes"},
+		{name: "data nested too deep", parts: []*a2a.Part{a2a.NewDataPart(deep)}, wantMsg: "may nest at most 128 levels"},
 		{name: "too long extension", parts: []*a2a.Part{a2a.NewTextPart("hi")}, extensions: []string{strings.Repeat("x", a2alimit.MaxID+1)}, wantMsg: "each of the extensions"},
 		{name: "too many referenced tasks", parts: []*a2a.Part{a2a.NewTextPart("hi")}, references: manyRefs, wantMsg: "referenceTaskIds"},
 	}
