@@ -419,17 +419,18 @@ func (a *Agent) Processes() []ProcessStatus {
 	return out
 }
 
-// Close stops serving AgentAPI and ends the turns in progress: their tasks
-// fail. It waits within ctx for the handler to store their last events,
+// Close cancels the AgentAPI requests, stops serving AgentAPI and ends the
+// turns in progress: their tasks fail. It waits within ctx for the handler to store their last events,
 // then stops every process. A task that waits for an answer fails when its
 // process stops.
 func (a *Agent) Close(ctx context.Context) error {
+	// Ending the context of the processes first cancels the AgentAPI
+	// requests, which StopServe waits for.
+	a.stop()
 	err := a.r.StopServe(ctx)
 	a.r.StopTurns(ctx)
 	a.executions.Wait(ctx)
-	err = errors.Join(err, a.r.Close(ctx))
-	a.stop()
-	return err
+	return errors.Join(err, a.r.Close(ctx))
 }
 
 // countedExecutor counts the executions of the handler until a2a-go is

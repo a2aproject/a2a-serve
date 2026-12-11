@@ -18,6 +18,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -541,5 +543,55 @@ func TestAgentRunsAfterTheContextOfNewEnds(t *testing.T) {
 
 	if got := send(t, client(t, a), "", "pid"); got == "" {
 		t.Fatalf("Client.SendMessage(pid) after the context of New ended = %q, want the pid of the process", got)
+	}
+}
+
+func TestCloseCancelsAgentAPIRequests(t *testing.T) {
+	t.Parallel()
+	entered, ended := make(chan struct{}), make(chan struct{})
+	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-r.Context().Done()
+		close(ended)
+	})
+	a, cancel := startAgent(t, a2aserve.Config{AgentAPI: api})
+	defer cancel()
+	fields := strings.Fields(send(t, client(t, a), "", "agents"))
+	if len(fields) < 2 {
+		t.Fatalf("Client.SendMessage(agents) = %q, want the socket and the host", fields)
+	}
+	socket := fields[len(fields)-2]
+	hc := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}}}
+	failed := make(chan error, 1)
+	go func() {
+		resp, err := hc.Get("http://agent/")
+		if err == nil {
+			err = resp.Body.Close()
+		}
+		failed <- err
+	}()
+	select {
+	case <-entered:
+	case err := <-failed:
+		t.Fatalf("GET of the AgentAPI on %s ended before the handler ran, error = %v", socket, err)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("GET of the AgentAPI on %s didn't reach the handler", socket)
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+
+	if err := a.Close(ctx); err != nil {
+		t.Fatalf("Agent.Close() error = %v", err)
+	}
+
+	select {
+	case <-ended:
+	default:
+		t.Fatal("Agent.Close() returned with an AgentAPI request still running, want its context canceled")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("Agent.Close() returned after its context ended, want it within")
 	}
 }
