@@ -84,6 +84,7 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 - **The `localsrv` test servers keep tasks and output in memory.** They are for development only.
 - **SQLite `auto_vacuum` is off.** SQLite reuses freed pages, so the file stops growing after the first prune.
 - **`trimGuestBlobs` scans the tasks table in a write transaction after each finished guest task with attachments** (from the review at `cb010cd`: `internal/store/blobs.go:250`). It costs tens of milliseconds at the expected task counts.
+- **A list with history or artifacts reads the log of each task with queries of its own, up to 200 per page** (from #708: `internal/store/tasks.go`, `TaskStore.page`). Folding one task at a time keeps one whole task in memory before its parts are cut. The queries are indexed lookups in an in-process database.
 
 ### Architecture and developer experience
 

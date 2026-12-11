@@ -1880,6 +1880,62 @@ func TestPrune(t *testing.T) {
 	}
 }
 
+func TestPruneDeletesTasksOverManyBatches(t *testing.T) {
+	t.Parallel()
+	s := openStore(t)
+	ctx := context.Background()
+	start := time.Now()
+	now := start
+	s.now = func() time.Time { return now }
+	s.SetTaskTTL(time.Hour)
+	ts := s.Tasks("", testViewer)
+	owner := asUser("owner")
+	n := 2*pruneBatch + 1
+	for i := range n {
+		task := newTask(fmt.Sprintf("t%04d", i), fmt.Sprintf("c%d", i%3))
+		task.Status.State = a2a.TaskStateCompleted
+		task.History = []*a2a.Message{a2a.NewMessage(a2a.MessageRoleUser, a2a.NewRawPart(fmt.Appendf(nil, "photo %d", i)))}
+		if _, err := ts.Create(owner, task); err != nil {
+			t.Fatalf("Create() error = %v", err)
+		}
+	}
+	for _, c := range []string{"c0", "c1", "c2"} {
+		if err := s.Sessions().Put(ctx, c, a2aacp.Session{ID: "s-" + c}); err != nil {
+			t.Fatalf("Sessions().Put() error = %v", err)
+		}
+	}
+	now = start.Add(2 * time.Hour)
+	if _, err := ts.Create(owner, newTask("live", "c-live")); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+
+	if err := s.Prune(ctx); err != nil {
+		t.Fatalf("Prune() error = %v", err)
+	}
+
+	var left []string
+	for _, q := range []string{
+		`SELECT id FROM tasks`,
+		`SELECT task_id FROM task_blobs`,
+		`SELECT hash FROM blobs`,
+		`SELECT context_id FROM sessions`,
+	} {
+		if err := queryEach(ctx, s.reads, q, nil, func(rows *sql.Rows) error {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				return err
+			}
+			left = append(left, v)
+			return nil
+		}); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if diff := cmp.Diff([]string{"live"}, left); diff != "" {
+		t.Fatalf("rows after Prune() of %d tasks wrong result (-want +got) diff = %s", n, diff)
+	}
+}
+
 func TestPruneForgetsCallTasksOfPrunedTasksInLiveContext(t *testing.T) {
 	t.Parallel()
 	s := openStore(t)
@@ -2560,6 +2616,60 @@ func TestQueriesUseIndexes(t *testing.T) {
 			name:  "unanswered questions",
 			query: `SELECT ` + questionColumns + ` FROM questions WHERE answered_by = '' ORDER BY created DESC`,
 			want:  "questions_unanswered",
+		},
+		{
+			name:  "tasks in a state",
+			query: `SELECT ` + headerColumns + ` FROM tasks WHERE scope = ? AND state = ? ORDER BY updated DESC, id LIMIT ?`,
+			args:  []any{"", string(a2a.TaskStateInputRequired), 10},
+			want:  "tasks_scope_state",
+		},
+		{
+			name:  "unfinished tasks of an owner",
+			query: unfinishedQuery(`owner = ?`),
+			args:  []any{"", GuestID},
+			want:  "tasks_unfinished",
+		},
+		{
+			name:  "unfinished tasks of the scope",
+			query: `SELECT ` + headerColumns + ` FROM tasks WHERE scope = ? AND state NOT IN ` + terminalStatesSQL,
+			args:  []any{""},
+			want:  "tasks_unfinished",
+		},
+		{
+			name:  "suggestions of a forgotten context",
+			query: `DELETE FROM tool_suggestions WHERE context_id IN (?)`,
+			args:  []any{"c1"},
+			want:  "tool_suggestions_context",
+		},
+		{
+			name:  "expired codes",
+			query: `DELETE FROM codes WHERE expires < ?`,
+			args:  []any{1},
+			want:  "codes_expires",
+		},
+		{
+			name:  "old taps",
+			query: `DELETE FROM tool_taps WHERE updated < ?`,
+			args:  []any{1},
+			want:  "tool_taps_updated",
+		},
+		{
+			name:  "old identities",
+			query: `DELETE FROM user_identities WHERE seen < ?`,
+			args:  []any{1},
+			want:  "user_identities_seen",
+		},
+		{
+			name:  "old voice replies",
+			query: `DELETE FROM voice_replies WHERE user_id LIKE 'email:%' AND created < ?`,
+			args:  []any{1},
+			want:  "voice_replies_created",
+		},
+		{
+			name:  "unused chat histories",
+			query: `DELETE FROM conv_history WHERE used < ?`,
+			args:  []any{1},
+			want:  "conv_history_used",
 		},
 	}
 	for _, tc := range tests {

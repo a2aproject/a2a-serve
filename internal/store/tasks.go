@@ -193,6 +193,9 @@ func (ts *TaskStore) append(ctx context.Context, tx *sql.Tx, h *taskHeader, ev *
 	if state := h.task.Status.State; state.Terminal() {
 		return 0, fmt.Errorf("task in a terminal state %q: %w", state, a2a.ErrUnsupportedOperation)
 	}
+	if err := ts.validate(ctx, tx, h, ev.event); err != nil {
+		return 0, fmt.Errorf("applying %s event: %w: %w", ev.kind, err, a2a.ErrInvalidParams)
+	}
 	next, err := applyToHeader(h.task, ev.event)
 	if err != nil {
 		return 0, fmt.Errorf("applying %s event: %w", ev.kind, err)
@@ -220,6 +223,83 @@ func (ts *TaskStore) append(ctx context.Context, tx *sql.Tx, h *taskHeader, ev *
 		return version, nil
 	}
 	return version, ts.snapshotInTx(ctx, tx, &taskHeader{owner: h.owner, version: version, updated: h.updated, task: next})
+}
+
+// validate refuses a message or artifact update that the task of h can't be
+// folded with, which would break every later read of the task. The header
+// doesn't hold artifacts, so a chunk's artifact is looked up in the log.
+func (ts *TaskStore) validate(ctx context.Context, tx *sql.Tx, h *taskHeader, ev a2a.Event) error {
+	switch v := ev.(type) {
+	case *a2a.Message:
+		return validateEvent(h.task, v)
+	case *a2a.TaskArtifactUpdateEvent:
+		if err := validateEvent(h.task, v); err != nil {
+			return err
+		}
+		if v.Artifact == nil || len(v.Artifact.Parts) == 0 {
+			return errors.New("artifact cannot be empty")
+		}
+		if !v.Append {
+			return nil
+		}
+		return ts.checkArtifact(ctx, tx, h, v.Artifact.ID)
+	}
+	return nil
+}
+
+// checkArtifact reports an error unless the task of h has the artifact id.
+// It reads the artifact updates newest first, back to the last task event,
+// which a chunk usually finds in the first one, and folds the task only
+// when they don't have the artifact. The events of an unfinished task are
+// all kept.
+func (ts *TaskStore) checkArtifact(ctx context.Context, tx *sql.Tx, h *taskHeader, id a2a.ArtifactID) error {
+	found, err := ts.artifactInLog(ctx, tx, h.task.ID, id)
+	if err != nil || found {
+		return err
+	}
+	logs, err := ts.logs(ctx, tx, []*taskHeader{h})
+	if err != nil {
+		return err
+	}
+	task, err := logs[0].fold()
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(task.Artifacts, func(a *a2a.Artifact) bool { return a != nil && a.ID == id }) {
+		return fmt.Errorf("no artifact %s to append to", id)
+	}
+	return nil
+}
+
+// artifactInLog reports whether the artifact updates since the last task
+// event of a task, or that event, have the artifact id. Events that SQLite
+// can't parse don't count.
+func (ts *TaskStore) artifactInLog(ctx context.Context, tx *sql.Tx, taskID a2a.TaskID, id a2a.ArtifactID) (found bool, err error) {
+	rows, err := tx.QueryContext(ctx, `SELECT kind, CASE WHEN json_valid(data) THEN CASE WHEN kind = ?
+			THEN json_extract(data, '$.artifact.artifactId') = ?
+			ELSE EXISTS (SELECT 1 FROM json_each(data, '$.artifacts') a WHERE json_extract(a.value, '$.artifactId') = ?) END END
+		FROM task_events WHERE scope = ? AND task_id = ? AND kind IN (?, ?) ORDER BY version DESC`,
+		kindArtifact, string(id), string(id), ts.scope, string(taskID), kindArtifact, kindTask)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	for rows.Next() {
+		var (
+			kind  string
+			match sql.NullBool
+		)
+		if err := rows.Scan(&kind, &match); err != nil {
+			return false, err
+		}
+		if match.Valid && match.Bool {
+			return true, nil
+		}
+		if kind == kindTask {
+			return false, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // snapshotEvery is how many events a task may have after its snapshot.
@@ -457,14 +537,15 @@ const defaultPageSize = 50
 
 // List implements [taskstore.Store].
 func (ts *TaskStore) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	resp, _, err := ts.list(ctx, req, 0)
+	resp, _, err := ts.list(ctx, req, 0, true)
 	return resp, err
 }
 
 // ListWithOwners is [TaskStore.List] that also returns the owner of each
-// listed task, in the order of the tasks.
+// listed task, in the order of the tasks. Its raw parts carry no bytes, so
+// that showing many tasks doesn't read their attachments.
 func (ts *TaskStore) ListWithOwners(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, []string, error) {
-	return ts.list(ctx, req, 0)
+	return ts.list(ctx, req, 0, false)
 }
 
 // CutLists returns ts for A2A handlers. Its List cuts each part longer than
@@ -476,20 +557,21 @@ func (ts *TaskStore) CutLists() taskstore.Store { return cutLists{ts} }
 type cutLists struct{ *TaskStore }
 
 func (c cutLists) List(ctx context.Context, req *a2a.ListTasksRequest) (*a2a.ListTasksResponse, error) {
-	resp, _, err := c.list(ctx, req, a2alimit.MaxListPart)
+	resp, _, err := c.list(ctx, req, a2alimit.MaxListPart, true)
 	return resp, err
 }
 
 // list lists the tasks that req selects, with parts cut to partLimit
-// bytes, or whole if partLimit is 0.
-func (ts *TaskStore) list(ctx context.Context, req *a2a.ListTasksRequest, partLimit int) (*a2a.ListTasksResponse, []string, error) {
+// bytes, or whole if partLimit is 0. Raw parts carry their bytes if raw is
+// true.
+func (ts *TaskStore) list(ctx context.Context, req *a2a.ListTasksRequest, partLimit int, raw bool) (*a2a.ListTasksResponse, []string, error) {
 	// Lists carry history only when asked, so that large messages don't
 	// make every page large.
 	b := listBounds{artifacts: req.IncludeArtifacts, part: partLimit}
 	if req.HistoryLength != nil {
 		b.history = max(*req.HistoryLength, 0)
 	}
-	pg, err := ts.page(ctx, req, b)
+	pg, err := ts.page(ctx, req, b, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -511,6 +593,10 @@ func (ts *TaskStore) list(ctx context.Context, req *a2a.ListTasksRequest, partLi
 		}
 		owners = append(owners, h.owner)
 		resp.Tasks = append(resp.Tasks, task)
+	}
+	if !raw {
+		leaveOutBlobs(resp.Tasks...)
+		return resp, owners, nil
 	}
 	if err := ts.s.loadBlobsUpTo(ctx, partLimit, resp.Tasks...); err != nil {
 		return nil, nil, err
@@ -585,7 +671,7 @@ type TaskSummary struct {
 // the first user message of each task, and no attachments, so that overviews
 // of many tasks stay cheap.
 func (ts *TaskStore) ListSummaries(ctx context.Context, req *a2a.ListTasksRequest) ([]TaskSummary, error) {
-	pg, err := ts.page(ctx, req, listBounds{})
+	pg, err := ts.page(ctx, req, listBounds{}, false)
 	if err != nil {
 		return nil, err
 	}
@@ -752,10 +838,11 @@ type taskPage struct {
 	tasks []*a2a.Task
 }
 
-// page reads the page of tasks that req selects. It folds the tasks within
-// b if b asks for history or artifacts, one task at a time, so that the
-// page holds at most one whole task.
-func (ts *TaskStore) page(ctx context.Context, req *a2a.ListTasksRequest, b listBounds) (*taskPage, error) {
+// page reads the page of tasks that req selects, and counts all of them if
+// count is true. It folds the tasks within b if b asks for history or
+// artifacts, one task at a time, so that the page holds at most one whole
+// task.
+func (ts *TaskStore) page(ctx context.Context, req *a2a.ListTasksRequest, b listBounds, count bool) (*taskPage, error) {
 	user, all, err := ts.viewer(ctx)
 	if err != nil {
 		return nil, err
@@ -790,8 +877,10 @@ func (ts *TaskStore) page(ctx context.Context, req *a2a.ListTasksRequest, b list
 
 	pg := &taskPage{size: pageSize}
 	err = ts.s.readTx(ctx, func(tx *sql.Tx) error {
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+filter, args...).Scan(&pg.total); err != nil {
-			return err
+		if count {
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE "+filter, args...).Scan(&pg.total); err != nil {
+				return err
+			}
 		}
 		pageWhere, pageArgs := filter, args
 		if req.PageToken != "" {
@@ -894,12 +983,17 @@ func terminalStates() []any {
 	return []any{string(a2a.TaskStateCompleted), string(a2a.TaskStateFailed), string(a2a.TaskStateCanceled), string(a2a.TaskStateRejected)}
 }
 
+// terminalStatesSQL is the list of [terminalStates] as SQL literals. Queries
+// of unfinished tasks spell it out, since SQLite uses the partial index
+// tasks_unfinished only for a filter that matches its own.
+const terminalStatesSQL = `('` + string(a2a.TaskStateCompleted) + `', '` + string(a2a.TaskStateFailed) + `', '` +
+	string(a2a.TaskStateCanceled) + `', '` + string(a2a.TaskStateRejected) + `')`
+
 // FailUnfinished marks every task of the scope which isn't in a terminal
 // state as failed with reason, except the ones keep keeps. Executions don't
 // survive a restart, so such tasks would otherwise never finish.
 func (ts *TaskStore) FailUnfinished(ctx context.Context, reason string, keep func(*a2a.Task) bool) (int, error) {
-	rows, err := ts.s.reads.QueryContext(ctx, `SELECT `+headerColumns+` FROM tasks WHERE scope = ? AND state NOT IN (?, ?, ?, ?)`,
-		append([]any{ts.scope}, terminalStates()...)...)
+	rows, err := ts.s.reads.QueryContext(ctx, `SELECT `+headerColumns+` FROM tasks WHERE scope = ? AND state NOT IN `+terminalStatesSQL, ts.scope)
 	if err != nil {
 		return 0, err
 	}
@@ -958,10 +1052,14 @@ func (ts *TaskStore) UnfinishedRemoved(ctx context.Context, u PairingUser) ([]a2
 	return ts.unfinished(ctx, where, args...)
 }
 
+// unfinishedQuery selects the IDs of the unfinished tasks of a scope that
+// match where.
+func unfinishedQuery(where string) string {
+	return `SELECT id FROM tasks WHERE scope = ? AND ` + where + ` AND state NOT IN ` + terminalStatesSQL
+}
+
 func (ts *TaskStore) unfinished(ctx context.Context, where string, args ...any) ([]a2a.TaskID, error) {
-	args = append([]any{ts.scope}, args...)
-	args = append(args, terminalStates()...)
-	rows, err := ts.s.reads.QueryContext(ctx, `SELECT id FROM tasks WHERE scope = ? AND `+where+` AND state NOT IN (?, ?, ?, ?)`, args...)
+	rows, err := ts.s.reads.QueryContext(ctx, unfinishedQuery(where), append([]any{ts.scope}, args...)...)
 	if err != nil {
 		return nil, err
 	}
