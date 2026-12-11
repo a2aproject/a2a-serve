@@ -362,14 +362,20 @@ func (e *observedExecutor) turn(ctx context.Context, execCtx *a2asrv.ExecutorCon
 // and kept out of the task store.
 func (e *observedExecutor) agentTurn(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	original := execCtx
-	if e.harness != nil {
-		execCtx = withPlainCommands(ctx, e.harness(), execCtx)
+	prompted, moved := execCtx, false
+	// The server's notes would make a message without content a prompt, so
+	// the agent gets such a message as sent and rejects it.
+	if execCtx.Message == nil || hasContent(execCtx.Message.Parts) {
+		if e.harness != nil {
+			execCtx = withPlainCommands(ctx, e.harness(), execCtx)
+		}
+		var withLine *a2asrv.ExecutorContext
+		ctx, withLine = e.claims.withAgentsLine(ctx, execCtx)
+		if execCtx.Message != nil {
+			e.claims.addTokens(execCtx.ContextID, estimateTokens(execCtx.Message.Parts))
+		}
+		prompted, moved = e.moved.withEarlier(ctx, withLine)
 	}
-	ctx, withLine := e.claims.withAgentsLine(ctx, execCtx)
-	if execCtx.Message != nil {
-		e.claims.addTokens(execCtx.ContextID, estimateTokens(execCtx.Message.Parts))
-	}
-	prompted, moved := e.moved.withEarlier(ctx, withLine)
 	execCtx = original
 	events := agentrun.CoalesceArtifacts(e.claims.countTokens(execCtx.ContextID, e.withServerOptions(execCtx, e.inner.Execute(ctx, prompted))), agentrun.CoalesceWindow)
 	if prompted == execCtx && !moved {
@@ -388,6 +394,30 @@ func (e *observedExecutor) agentTurn(ctx context.Context, execCtx *a2asrv.Execut
 			}
 		}
 	}
+}
+
+// hasContent reports whether parts hold content that the agent accepts as a
+// prompt. Empty text, empty URLs and empty files don't count.
+func hasContent(parts []*a2a.Part) bool {
+	for _, p := range parts {
+		switch c := p.Content.(type) {
+		case a2a.Text:
+			if c != "" {
+				return true
+			}
+		case a2a.URL:
+			if c != "" {
+				return true
+			}
+		case a2a.Raw:
+			if len(c) > 0 {
+				return true
+			}
+		case a2a.Data:
+			return true
+		}
+	}
+	return false
 }
 
 // withOriginalMessage replaces the message with the agents line in a task's

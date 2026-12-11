@@ -101,7 +101,7 @@ func (v *voiceTurns) turn(ctx context.Context, execCtx *a2asrv.ExecutorContext, 
 			agentCtx = textCtx
 		}
 		// An answer to a question is read as the answer alone.
-		if speak && !v.noSpeech.Load() && !agentrun.AnswersWaiting(execCtx) {
+		if speak && !v.noSpeech.Load() && !agentrun.AnswersWaiting(execCtx) && agentCtx.Message != nil && hasContent(agentCtx.Message.Parts) {
 			agentCtx = withSpeakLine(agentCtx)
 		}
 		var reply speakReply
