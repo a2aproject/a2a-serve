@@ -336,6 +336,7 @@ func TestMainReportsInvalidFlags(t *testing.T) {
 		{name: "argument", args: []string{"opencode"}, want: `a2a-serve-sidecar takes no arguments, got "opencode"`},
 		{name: "info on a terminal", args: []string{"info"}, want: `a2a-serve-sidecar takes no arguments, got "info"`},
 		{name: "egress with local", args: []string{"--agent", "opencode", "--workspace", workspace, "--sandbox", "local", "--egress", "allowlist"}, want: "--egress needs --sandbox docker"},
+		{name: "zero max processes", args: []string{"--sandbox", "local", "--command", "missing-agent", "--workspace", workspace, "--max-processes", "0"}, want: "invalid --max-processes 0: want 1 to 64"},
 		{name: "invalid max processes", args: []string{"--agent", "opencode", "--workspace", workspace, "--max-processes", "x"}, want: `invalid argument "x" for "--max-processes"`},
 	}
 	for _, tc := range tests {

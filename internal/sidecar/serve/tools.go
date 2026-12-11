@@ -24,6 +24,7 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
 
 	"github.com/a2aproject/a2a-serve/core/a2aserve"
@@ -178,7 +179,7 @@ var (
 func (m *toolApprovalMiddleware) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	if execCtx.StoredTask != nil && execCtx.Message != nil {
 		if _, _, isContact := askedApproval(execCtx.StoredTask); !isContact {
-			if q := question.FromStatus(execCtx.StoredTask.Status); q != nil {
+			if q := question.FromStatus(execCtx.StoredTask.Status); q != nil && q.Check(question.ReplyRef(execCtx.Message)) == question.Matches {
 				if opt, ok := replyOption(execCtx.Message, q); ok {
 					switch opt.ID {
 					case a2aacp.OptionOnce:
@@ -219,6 +220,29 @@ func (m *toolApprovalMiddleware) Cancel(ctx context.Context, execCtx *a2asrv.Exe
 			}
 		}
 	}
+}
+
+// taskStore returns s, which also forgets the unused single-use grants of
+// a task once it ends, such as when its agent stopped while it waited for
+// an answer, or s alone when approvals aren't tracked.
+func (t *hostTools) taskStore(s taskstore.Store) taskstore.Store {
+	if t == nil || t.approvals == nil {
+		return s
+	}
+	return endingTasks{Store: s, approvals: t.approvals}
+}
+
+type endingTasks struct {
+	taskstore.Store
+	approvals *hosttools.Approvals
+}
+
+func (s endingTasks) Update(ctx context.Context, req *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
+	v, err := s.Store.Update(ctx, req)
+	if err == nil && req.Task.Status.State.Terminal() {
+		s.approvals.ClearTurn(req.Task.ContextID, string(req.Task.ID))
+	}
+	return v, err
 }
 
 func (m *toolApprovalMiddleware) Cleanup(ctx context.Context, execCtx *a2asrv.ExecutorContext, result a2a.SendMessageResult, err error) {

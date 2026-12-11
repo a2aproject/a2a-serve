@@ -614,7 +614,7 @@ func (e *anthropicSSEEncoder) encode(resp *Response) ([]byte, error) {
 			continue
 		}
 
-		if p.Text == "" && len(p.ThoughtSignature) == 0 {
+		if p.Text == "" && (!p.Thought || len(p.ThoughtSignature) == 0) {
 			continue
 		}
 		blockType := "text"

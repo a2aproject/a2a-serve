@@ -16,6 +16,7 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -40,9 +41,6 @@ import (
 const ApprovalMetadataKey = "a2a-sidecar/contact-approval"
 
 const (
-	// maxPendingApprovals bounds the approvals of contacts that wait for
-	// the host; the oldest is forgotten first.
-	maxPendingApprovals = 1000
 	// resultTimeout bounds the wait for a contact's task after the host
 	// answered its approval.
 	resultTimeout = time.Hour
@@ -57,6 +55,16 @@ const (
 	maxResultText = 64 << 10
 )
 
+// approvalLimits bound the approvals of contacts that wait for the host;
+// the oldest is forgotten first.
+type approvalLimits struct {
+	Count int
+	// Bytes bounds the JSON size of their tasks and approvals.
+	Bytes int
+}
+
+var defaultApprovalLimits = approvalLimits{Count: 1000, Bytes: 64 << 20}
+
 // pendingApproval is an approval that a contact's task waits for, which a
 // turn of the agent started.
 type pendingApproval struct {
@@ -65,23 +73,28 @@ type pendingApproval struct {
 	task     *a2a.Task
 	approval *approval.Request
 	at       time.Time
+	// size is the JSON size of task and approval.
+	size int
 }
 
 // approvalQueue keeps the approvals that contacts ask in the turns of the
 // agent, by the task of the turn, until the turn ends and its task asks
 // them of the host. It is the [contact.Followup] of the proxy.
 type approvalQueue struct {
-	now func() time.Time
+	now    func() time.Time
+	limits approvalLimits
 
 	mu sync.Mutex
-	// waiting holds the approvals of each task, oldest first.
+	// waiting holds the approvals of each task, oldest first, and bytes
+	// the sum of their sizes.
 	waiting map[a2a.TaskID][]*pendingApproval
+	bytes   int
 }
 
 var _ contact.Followup = (*approvalQueue)(nil)
 
-func newApprovalQueue(now func() time.Time) *approvalQueue {
-	return &approvalQueue{now: now, waiting: map[a2a.TaskID][]*pendingApproval{}}
+func newApprovalQueue(now func() time.Time, limits approvalLimits) *approvalQueue {
+	return &approvalQueue{now: now, limits: limits, waiting: map[a2a.TaskID][]*pendingApproval{}}
 }
 
 // Follow keeps an approval that a contact's task waits for. a2a-serve-sidecar has no
@@ -95,6 +108,7 @@ func (q *approvalQueue) Follow(_ context.Context, t contact.Turn, o contact.Outs
 }
 
 func (q *approvalQueue) add(p *pendingApproval) {
+	p.size = q.sizeOf(p)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	now := q.now()
@@ -102,21 +116,43 @@ func (q *approvalQueue) add(p *pendingApproval) {
 	q.prune(now)
 	id := a2a.TaskID(p.turn.TaskID)
 	list := q.waiting[id]
+	q.bytes += p.size
 	if i := slices.IndexFunc(list, func(o *pendingApproval) bool { return o.contact == p.contact && o.task.ID == p.task.ID }); i >= 0 {
+		q.bytes -= list[i].size
 		list[i] = p
-		return
+	} else {
+		q.waiting[id] = append(list, p)
 	}
-	if q.count() >= maxPendingApprovals {
+	for q.count() > q.limits.Count || q.bytes > q.limits.Bytes {
 		q.forgetOldest()
 	}
-	q.waiting[id] = append(q.waiting[id], p)
+}
+
+// sizeOf returns the JSON size of the task and the approval of p. One that
+// doesn't encode counts as the whole budget.
+func (q *approvalQueue) sizeOf(p *pendingApproval) int {
+	task, err := json.Marshal(p.task)
+	if err != nil {
+		return q.limits.Bytes + 1
+	}
+	req, err := json.Marshal(p.approval)
+	if err != nil {
+		return q.limits.Bytes + 1
+	}
+	return len(task) + len(req)
 }
 
 // prune forgets the approvals that waited longer than questionTimeout:
 // the contact's task gave up on them too.
 func (q *approvalQueue) prune(now time.Time) {
 	for id, list := range q.waiting {
-		list = slices.DeleteFunc(list, func(p *pendingApproval) bool { return now.Sub(p.at) > questionTimeout })
+		list = slices.DeleteFunc(list, func(p *pendingApproval) bool {
+			if now.Sub(p.at) <= questionTimeout {
+				return false
+			}
+			q.bytes -= p.size
+			return true
+		})
 		if len(list) == 0 {
 			delete(q.waiting, id)
 			continue
@@ -140,9 +176,11 @@ func (q *approvalQueue) forgetOldest() {
 			oldest = list[0]
 		}
 	}
-	if oldest != nil {
-		q.remove(oldest)
+	if oldest == nil {
+		q.bytes = 0
+		return
 	}
+	q.remove(oldest)
 }
 
 // next returns the oldest approval of the task id, or nil.
@@ -178,7 +216,13 @@ func (q *approvalQueue) done(p *pendingApproval) {
 
 func (q *approvalQueue) remove(p *pendingApproval) {
 	id := a2a.TaskID(p.turn.TaskID)
-	list := slices.DeleteFunc(q.waiting[id], func(o *pendingApproval) bool { return o == p })
+	list := slices.DeleteFunc(q.waiting[id], func(o *pendingApproval) bool {
+		if o != p {
+			return false
+		}
+		q.bytes -= o.size
+		return true
+	})
 	if len(list) == 0 {
 		delete(q.waiting, id)
 		return
@@ -190,6 +234,9 @@ func (q *approvalQueue) remove(p *pendingApproval) {
 func (q *approvalQueue) drop(id a2a.TaskID) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for _, p := range q.waiting[id] {
+		q.bytes -= p.size
+	}
 	delete(q.waiting, id)
 }
 

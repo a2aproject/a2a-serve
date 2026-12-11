@@ -18,10 +18,12 @@ import (
 	"context"
 	"iter"
 	"testing"
+	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aext/structuredinput"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/a2aproject/a2a-go/v2/a2asrv/taskstore"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/jsonschema-go/jsonschema"
 
@@ -83,37 +85,43 @@ func (fakeApprovalExecutor) Cancel(context.Context, *a2asrv.ExecutorContext) ite
 	return func(func(a2a.Event, error) bool) {}
 }
 
+// permissionTask returns a task that asks permission for the tool call
+// callID, numbered seq unless 0.
+func permissionTask(t *testing.T, callID string, seq int) *a2a.Task {
+	t.Helper()
+	props := map[string]*jsonschema.Schema{"option": {
+		Type: "string",
+		OneOf: []*jsonschema.Schema{
+			{Const: jsonschema.Ptr[any]("once"), Title: "Allow once"},
+			{Const: jsonschema.Ptr[any]("always"), Title: "Always allow"},
+			{Const: jsonschema.Ptr[any]("reject"), Title: "Reject"},
+		},
+	}}
+	if seq > 0 {
+		props["seq"] = &jsonschema.Schema{Type: "integer", Const: jsonschema.Ptr[any](seq)}
+	}
+	schemaPart, err := structuredinput.NewSchemaPart(callID, &jsonschema.Schema{
+		Type:       "object",
+		Title:      "host_deploy_service",
+		Properties: props,
+		Required:   []string{"option"},
+	})
+	if err != nil {
+		t.Fatalf("structuredinput.NewSchemaPart() error = %v", err)
+	}
+	data := a2a.NewDataPart(map[string]any{"toolCall": map[string]any{"id": callID, "title": "host_deploy_service", "kind": "other"}})
+	return &a2a.Task{
+		ID:        "task-1",
+		ContextID: "ctx-1",
+		Status: a2a.TaskStatus{
+			State:   a2a.TaskStateInputRequired,
+			Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Permission required"), data, schemaPart),
+		},
+	}
+}
+
 func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 	t.Parallel()
-
-	permissionTask := func(callID string) *a2a.Task {
-		t.Helper()
-		optSchema := &jsonschema.Schema{
-			Type: "string",
-			OneOf: []*jsonschema.Schema{
-				{Const: jsonschema.Ptr[any]("once"), Title: "Allow once"},
-				{Const: jsonschema.Ptr[any]("always"), Title: "Always allow"},
-				{Const: jsonschema.Ptr[any]("reject"), Title: "Reject"},
-			},
-		}
-		schemaPart, err := structuredinput.NewSchemaPart(callID, &jsonschema.Schema{
-			Type:       "object",
-			Title:      "host_deploy_service",
-			Properties: map[string]*jsonschema.Schema{"option": optSchema},
-			Required:   []string{"option"},
-		})
-		if err != nil {
-			t.Fatalf("structuredinput.NewSchemaPart() error = %v", err)
-		}
-		return &a2a.Task{
-			ID:        "task-1",
-			ContextID: "ctx-1",
-			Status: a2a.TaskStatus{
-				State:   a2a.TaskStateInputRequired,
-				Message: a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Permission required"), schemaPart),
-			},
-		}
-	}
 
 	t.Run("plain text once", func(t *testing.T) {
 		t.Parallel()
@@ -133,7 +141,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 		execCtx := &a2asrv.ExecutorContext{
 			TaskID:     "task-1",
 			ContextID:  "ctx-1",
-			StoredTask: permissionTask("call-once"),
+			StoredTask: permissionTask(t, "call-once", 0),
 			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("once")),
 		}
 		for _, err := range exec.Execute(t.Context(), execCtx) {
@@ -168,7 +176,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 		execCtx := &a2asrv.ExecutorContext{
 			TaskID:     "task-1",
 			ContextID:  "ctx-1",
-			StoredTask: permissionTask("call-first"),
+			StoredTask: permissionTask(t, "call-first", 0),
 			Message:    a2a.NewMessage(a2a.MessageRoleUser, respPart),
 		}
 		for _, err := range exec.Execute(t.Context(), execCtx) {
@@ -201,7 +209,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 		execCtx := &a2asrv.ExecutorContext{
 			TaskID:     "task-1",
 			ContextID:  "ctx-1",
-			StoredTask: permissionTask("call-reject"),
+			StoredTask: permissionTask(t, "call-reject", 0),
 			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("reject")),
 		}
 		for _, err := range exec.Execute(t.Context(), execCtx) {
@@ -251,7 +259,7 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 		resumeTask1 := &a2asrv.ExecutorContext{
 			TaskID:     "task-1",
 			ContextID:  "ctx-1",
-			StoredTask: permissionTask("call-paused"),
+			StoredTask: permissionTask(t, "call-paused", 0),
 			Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("once")),
 		}
 		for _, err := range exec.Execute(t.Context(), resumeTask1) {
@@ -263,4 +271,52 @@ func TestToolsMiddlewareResolvesUserApprovals(t *testing.T) {
 			t.Fatalf("Approvals.Consume() = (%q, %q, %v), want (%q, %q, true)", consumedID, consumedScope, consumedOK, "call-paused", hosttools.ApprovalOnce)
 		}
 	})
+}
+
+func TestToolsMiddlewareIgnoresRepliesToOtherQuestions(t *testing.T) {
+	t.Parallel()
+	approvals := hosttools.NewApprovals(ToolsServer)
+	approvals.Ask("ctx-1", "task-1", "deploy_service", "call-2")
+	ht := &hostTools{approvals: approvals}
+	exec := ht.middleware(nil)(fakeApprovalExecutor{
+		onExecute: func(_ context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
+			return func(yield func(a2a.Event, error) bool) {
+				yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateInputRequired, nil), nil)
+			}
+		},
+	})
+	execCtx := &a2asrv.ExecutorContext{
+		TaskID:     "task-1",
+		ContextID:  "ctx-1",
+		StoredTask: permissionTask(t, "call-2", 2),
+		Message:    a2a.NewMessage(a2a.MessageRoleUser, a2a.NewDataPart(map[string]any{"option": "once", "seq": 1})),
+	}
+	for _, err := range exec.Execute(t.Context(), execCtx) {
+		if err != nil {
+			t.Fatalf("Execute() error = %v", err)
+		}
+	}
+	if id, scope, ok := approvals.Consume("ctx-1", "deploy_service"); ok {
+		t.Fatalf("Approvals.Consume() = (%q, %q, true), want false", id, scope)
+	}
+}
+
+func TestEndedTaskForgetsItsSingleUseApprovals(t *testing.T) {
+	t.Parallel()
+	approvals := hosttools.NewApprovals(ToolsServer)
+	approvals.AllowOnce("ctx-1", "task-1", "deploy_service", "call-1")
+	store := (&hostTools{approvals: approvals}).taskStore(newMemory(defaultMemoryLimits, time.Now, nil))
+	ctx := t.Context()
+	task := &a2a.Task{ID: "task-1", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired}}
+	v, err := store.Create(ctx, task)
+	if err != nil {
+		t.Fatalf("Store.Create() error = %v", err)
+	}
+	failed := &a2a.Task{ID: "task-1", ContextID: "ctx-1", Status: a2a.TaskStatus{State: a2a.TaskStateFailed}}
+	if _, err := store.Update(ctx, &taskstore.UpdateRequest{Task: failed, PrevTask: task, PrevVersion: v}); err != nil {
+		t.Fatalf("Store.Update() error = %v", err)
+	}
+	if id, scope, ok := approvals.Consume("ctx-1", "deploy_service"); ok {
+		t.Fatalf("Approvals.Consume() after the task failed = (%q, %q, true), want false", id, scope)
+	}
 }

@@ -74,7 +74,15 @@ func newRunCmd(std IO) *cobra.Command {
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, _ []string) error { return run(cmd.Context(), cfg, std) },
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			// Config takes 0 as the default, so only the flag knows that 0 was given.
+			if cmd.Flags().Changed("max-processes") {
+				if err := serve.CheckMaxProcesses(cfg.MaxProcesses); err != nil {
+					return err
+				}
+			}
+			return run(cmd.Context(), cfg, std)
+		},
 	}
 	cmd.SetOut(std.Stdout)
 	cmd.SetErr(std.Stderr)

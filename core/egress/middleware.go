@@ -236,9 +236,6 @@ func (m *MiddlewareRouter) forward(key string, target *middlewareTarget) func(ht
 				RawPath:  fullEscaped,
 				RawQuery: r.URL.RawQuery,
 			}
-			if out.URL.EscapedPath() == fullEscaped {
-				out.URL.RawPath = ""
-			}
 			return target.transport.RoundTrip(out)
 		})
 	}

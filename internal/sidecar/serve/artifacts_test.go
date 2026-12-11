@@ -116,3 +116,47 @@ func TestMemoryBoundsTheArtifactsThatWait(t *testing.T) {
 		t.Fatalf("memory.waitingBytes after every take = %d, want 0", m.waitingBytes)
 	}
 }
+
+func TestMemoryKeepsAnArtifactThatArrivesAsItsTaskEnds(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for i := range 50 {
+		m := newMemory(defaultMemoryLimits, time.Now, nil)
+		task := &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+		v, err := m.Create(ctx, task)
+		if err != nil {
+			t.Fatalf("memory.Create() error = %v", err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.attachArtifact("t1", artifactNamed("changes", 1<<20))
+		}()
+		ended := &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}
+		if _, err := m.Update(ctx, &taskstore.UpdateRequest{Task: ended, PrevTask: task, PrevVersion: v}); err != nil {
+			t.Fatalf("memory.Update() error = %v", err)
+		}
+		<-done
+		if diff := cmp.Diff([]string{"changes"}, artifactsOf(t, m, "t1")); diff != "" {
+			t.Fatalf("run %d: artifacts of the task wrong result (-want +got) diff = %s", i, diff)
+		}
+	}
+}
+
+func TestMemoryKeepsAWaitingArtifactThroughUpdatesBeforeTheEnd(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := newMemory(defaultMemoryLimits, time.Now, nil)
+	task := &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateWorking}}
+	v, err := m.Create(ctx, task)
+	if err != nil {
+		t.Fatalf("memory.Create() error = %v", err)
+	}
+	m.attachArtifact("t1", artifactNamed("changes", 10))
+	if _, err := m.Update(ctx, &taskstore.UpdateRequest{Task: task, PrevTask: task, PrevVersion: v}); err != nil {
+		t.Fatalf("memory.Update() error = %v", err)
+	}
+	if art := m.takeArtifact("t1"); art == nil || art.Name != "changes" {
+		t.Fatalf("memory.takeArtifact() = %v, want the changes artifact", art)
+	}
+}

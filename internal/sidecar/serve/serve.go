@@ -182,8 +182,8 @@ func Start(ctx context.Context, cfg Config) (_ *Server, err error) {
 		AgentAPI: srv.contacts.agentAPI(),
 		Hooks:    a2aserve.Hooks{Turn: turns.turn, Prompt: srv.contacts.prompt(), ToolDone: srv.tools.toolDone(), Explain: s.workspace.explain},
 		A2A: a2aserve.A2A{
-			TaskStore:     mem,
-			Middleware:    srv.contacts.middleware(turns, srv.log, srv.tools.middleware(changes.middleware)),
+			TaskStore:     srv.tools.taskStore(mem),
+			Middleware:    srv.contacts.middleware(turns, srv.log, replies(srv.log, srv.tools.middleware(changes.middleware))),
 			MaxExecutions: maxExecutions,
 			Capabilities:  &a2a.AgentCapabilities{Streaming: true},
 		},
@@ -324,23 +324,8 @@ func (s *Server) runtime(ctx context.Context, set settings, stderr io.Writer) (_
 	if err != nil {
 		return nil, "", sandbox.Capabilities{}, err
 	}
-	if !caps.Boundary && set.sandbox == SandboxGVisor {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--sandbox gvisor routes every connection of the agent through a2a-serve-sidecar, which can't work here: %s", caps.Problem)
-	}
-	if !caps.Boundary && set.egressProxy != "" {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--egress-proxy needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
-	}
-	if !caps.Boundary && len(set.egressMiddleware) > 0 {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--egress-middleware needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
-	}
-	if !caps.Boundary && set.modelEndpoint != "" {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--model-endpoint needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
-	}
-	if !caps.Boundary && set.hasInjectHeaders {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--egress-inject-header needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", here, caps.Problem)
-	}
-	if !caps.Boundary && set.tools != nil {
-		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--tools with --sandbox %s needs a sandbox that routes the agent's connections through a2a-serve-sidecar, which %s can't: %s; use --sandbox local with an http:// URL", set.sandbox, here, caps.Problem)
+	if err := checkBoundary(set, caps, here); err != nil {
+		return nil, "", sandbox.Capabilities{}, err
 	}
 	if set.workspace.served() && !slices.Contains(caps.Mounts, sandbox.MountServed) {
 		return nil, "", sandbox.Capabilities{}, fmt.Errorf("--workspace-sync live with --workspace %s needs a sandbox that mounts the workspace, which %s can't: %s; %s", set.workspace.shown, here, caps.MountProblems[sandbox.MountServed], liveHint)
@@ -356,6 +341,38 @@ func (s *Server) runtime(ctx context.Context, set settings, stderr io.Writer) (_
 		return rt, set.sandbox + " (rootless)", caps, nil
 	}
 	return rt, set.sandbox, caps, nil
+}
+
+// checkBoundary fails when set needs the egress boundary and the Docker
+// runtime of caps, which here names, can't route the sandbox's connections
+// through it.
+func checkBoundary(set settings, caps sandbox.Capabilities, here string) error {
+	if caps.Boundary {
+		return nil
+	}
+	if set.sandbox == SandboxGVisor {
+		return fmt.Errorf("--sandbox gvisor routes every connection of the agent through a2a-serve-sidecar, which can't work here: %s", caps.Problem)
+	}
+	var flag string
+	switch {
+	case set.egressProxy != "":
+		flag = "--egress-proxy"
+	case len(set.egressMiddleware) > 0:
+		flag = "--egress-middleware"
+	case set.modelEndpoint != "":
+		flag = "--model-endpoint"
+	case set.policy.Mode == egress.ModeAllowlist:
+		flag = "--egress allowlist"
+	case set.hasModelKeys:
+		flag = "--inject-model-key"
+	case set.hasInjectHeaders:
+		flag = "--egress-inject-header"
+	case set.tools != nil:
+		return fmt.Errorf("--tools with --sandbox %s needs a sandbox that routes the agent's connections through a2a-serve-sidecar, which %s can't: %s; use --sandbox local with an http:// URL", set.sandbox, here, caps.Problem)
+	default:
+		return nil
+	}
+	return fmt.Errorf("%s needs a sandbox that routes every connection of the agent through a2a-serve-sidecar, which %s can't: %s", flag, here, caps.Problem)
 }
 
 // bwrapRuntime returns the bubblewrap runtime of set, which runs the agent

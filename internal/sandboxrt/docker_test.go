@@ -263,6 +263,30 @@ func TestDockerRunnerProbe(t *testing.T) {
 	}
 }
 
+func TestDockerRunnerProbeRemovesTheCheckThatRunsOutOfTime(t *testing.T) {
+	log := sandboxtest.FakeDocker(t, `[ "$1" = run ] && exec sleep 60`+"\nexit 0")
+	r := &DockerRunner{Name: "a2a-coder-1", Image: "img:1", Egress: &DockerEgress{Socket: "/s/egress.sock", Launcher: "/bin/a2a-serve"}, probeRetryDelay: time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	err := r.Probe(ctx)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("DockerRunner.Probe() error = %v, want %v", err, context.DeadlineExceeded)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for line := range strings.Lines(string(data)) {
+		calls = append(calls, strings.Fields(line)[0])
+	}
+	if diff := cmp.Diff([]string{"rm", "run", "rm"}, calls); diff != "" {
+		t.Fatalf("DockerRunner.Probe() wrong docker calls (-want +got) diff = %s", diff)
+	}
+}
+
 func TestDockerRunnerCommand(t *testing.T) {
 	t.Parallel()
 	envDir := t.TempDir()

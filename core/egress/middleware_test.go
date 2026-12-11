@@ -279,6 +279,16 @@ func TestMiddlewareRouterForwardsRequests(t *testing.T) {
 		t.Fatalf("GET api.unix.test = %d %q, %v, want 200 %q", status, gotBody, err, "middleware /v1/ping")
 	}
 
+	status, gotBody, err = get(t, c, "https://api.anthropic.com/v1/files/a%2Fb", nil)
+	if err != nil || status != http.StatusOK || gotBody != "middleware /v1/files/a%2Fb" {
+		t.Fatalf("GET api.anthropic.com/v1/files/a%%2Fb = %d %q, %v, want 200 %q", status, gotBody, err, "middleware /v1/files/a%2Fb")
+	}
+
+	status, gotBody, err = get(t, c, "https://api.prefixed.test:8443/v1/files/a%2Fb", nil)
+	if err != nil || status != http.StatusOK || gotBody != "middleware /proxy/v1/files/a%2Fb" {
+		t.Fatalf("GET api.prefixed.test:8443/v1/files/a%%2Fb = %d %q, %v, want 200 %q", status, gotBody, err, "middleware /proxy/v1/files/a%2Fb")
+	}
+
 	status, gotBody, err = get(t, c, "https://"+credHost+"/repos", http.Header{"Authorization": {"Bearer placeholder"}})
 	if err != nil || status != http.StatusOK || gotBody != "Bearer secret" {
 		t.Fatalf("GET https://%s/repos = %d %q, %v, want 200 %q", credHost, status, gotBody, err, "Bearer secret")
@@ -292,6 +302,8 @@ func TestMiddlewareRouterForwardsRequests(t *testing.T) {
 		`POST /v1/messages?stream=false host=api.anthropic.com context=ctx-1 task=task-of-ctx-1 body={"hi":1}`,
 		`GET /proxy/v1/models?page=2 host=api.prefixed.test:8443 context=ctx-1 task=task-of-ctx-1 body=`,
 		`GET /v1/ping host=api.unix.test context=ctx-1 task=task-of-ctx-1 body=`,
+		`GET /v1/files/a%2Fb host=api.anthropic.com context=ctx-1 task=task-of-ctx-1 body=`,
+		`GET /proxy/v1/files/a%2Fb host=api.prefixed.test:8443 context=ctx-1 task=task-of-ctx-1 body=`,
 	}
 	if diff := cmp.Diff(want, mw.requests()); diff != "" {
 		t.Fatalf("middleware requests wrong result (-want +got) diff = %s", diff)

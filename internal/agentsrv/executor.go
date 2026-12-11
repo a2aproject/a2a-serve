@@ -239,8 +239,8 @@ func (e *observedExecutor) Cleanup(ctx context.Context, execCtx *a2asrv.Executor
 }
 
 func (e *observedExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
-	if note, ok := otherQuestionNote(execCtx); ok {
-		return e.observe(ctx, execCtx, askAgain(reask(execCtx, note)))
+	if note, ok := question.OtherQuestionNote(execCtx); ok {
+		return e.observe(ctx, execCtx, askAgain(question.Reask(execCtx, note)))
 	}
 	if id, ok := callerQuestionOf(execCtx.StoredTask); ok {
 		return e.observe(ctx, execCtx, e.answerCallerQuestion(ctx, execCtx, id))
@@ -262,7 +262,7 @@ func (e *observedExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executor
 		if err := e.answers.record(ctx, p, execCtx, q, opt); err != nil {
 			slog.Error("saving what an approval allows", "task", execCtx.TaskID, "error", err)
 			e.approvals.Release(context.WithoutCancel(ctx), execCtx.TaskID, q.ID, p.ID)
-			return e.observe(ctx, execCtx, askAgain(reask(execCtx, "I couldn't save the answer, so the question still waits for an answer. Try again.\n")))
+			return e.observe(ctx, execCtx, askAgain(question.Reask(execCtx, "I couldn't save the answer, so the question still waits for an answer. Try again.\n")))
 		}
 	}
 	// The agent takes only structured input for the question, and the
@@ -273,7 +273,7 @@ func (e *observedExecutor) Execute(ctx context.Context, execCtx *a2asrv.Executor
 			slog.Warn("translating an approval", "task", execCtx.TaskID, "error", err)
 			p, _ := auth.Caller(ctx)
 			e.approvals.Release(context.WithoutCancel(ctx), execCtx.TaskID, q.ID, p.ID)
-			return e.observe(ctx, execCtx, askAgain(reask(execCtx, "I couldn't pass the answer on, so the question still waits for an answer. Try again.\n")))
+			return e.observe(ctx, execCtx, askAgain(question.Reask(execCtx, "I couldn't pass the answer on, so the question still waits for an answer. Try again.\n")))
 		}
 	}
 	return e.observe(ctx, execCtx, e.withAnswer(ctx, execCtx, q, e.withCallerQuestion(answer, e.turn(ctx, answer))))

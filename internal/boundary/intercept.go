@@ -243,7 +243,7 @@ func (b *Boundary) forward(w http.ResponseWriter, r *http.Request, dest destinat
 			b.log.write(slog.LevelDebug, "egress request", append(logArgs, "status", resp.StatusCode)...)
 			return nil
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+		ErrorHandler: func(w http.ResponseWriter, pr *http.Request, err error) {
 			status := http.StatusBadGateway
 			var tooLarge *http.MaxBytesError
 			if rerr, ok := errors.AsType[*refusal](err); ok {
@@ -256,7 +256,7 @@ func (b *Boundary) forward(w http.ResponseWriter, r *http.Request, dest destinat
 				status = http.StatusRequestEntityTooLarge
 			case errors.Is(err, context.DeadlineExceeded):
 				status = http.StatusGatewayTimeout
-			case errors.Is(err, context.Canceled):
+			case errors.Is(err, context.Canceled) && pr.Context().Err() != nil:
 				return
 			}
 			b.log.write(slog.LevelWarn, "egress request failed", "destination", dest.target, "status", status, "error", withoutURL(err))

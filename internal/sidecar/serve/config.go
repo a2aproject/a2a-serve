@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/netip"
 	neturl "net/url"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -138,6 +139,15 @@ func (e *UsageError) Error() string { return e.Err.Error() }
 
 func (e *UsageError) Unwrap() error { return e.Err }
 
+// CheckMaxProcesses checks the value of --max-processes. Its error is a
+// [UsageError].
+func CheckMaxProcesses(n int) error {
+	if n < 1 || n > maxMaxProcesses {
+		return usagef("invalid --max-processes %d: want 1 to %d", n, maxMaxProcesses)
+	}
+	return nil
+}
+
 func usagef(format string, args ...any) error {
 	return &UsageError{Err: fmt.Errorf(format, args...)}
 }
@@ -154,6 +164,7 @@ type settings struct {
 	egressProxy      string
 	env              []string
 	credentials      []egress.Credential
+	hasModelKeys     bool
 	hasInjectHeaders bool
 	workspace        workspace
 	tools            *hosttools.Endpoint
@@ -176,8 +187,14 @@ var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // resolve checks cfg and reads the variables it names. Its errors are
 // [UsageError]s.
 func (cfg Config) resolve(ctx context.Context) (settings, error) {
-	s := settings{model: cfg.Model, image: cfg.Image, home: cfg.Home, stateDir: cfg.StateDir}
+	s := settings{model: cfg.Model, image: cfg.Image}
 	var err error
+	if s.home, err = resolveDir("--home", cfg.Home); err != nil {
+		return settings{}, err
+	}
+	if s.stateDir, err = resolveDir("--state-dir", cfg.StateDir); err != nil {
+		return settings{}, err
+	}
 	if s.sandbox, err = resolveSandbox(cfg); err != nil {
 		return settings{}, err
 	}
@@ -202,6 +219,7 @@ func (cfg Config) resolve(ctx context.Context) (settings, error) {
 		return settings{}, err
 	}
 	s.credentials = append(modelCreds, headerCreds...)
+	s.hasModelKeys = len(modelCreds) > 0
 	s.hasInjectHeaders = len(headerCreds) > 0
 	var mwPlaceholders, modelPlaceholders []string
 	if s.egressMiddleware, mwPlaceholders, err = resolveEgressMiddleware(cfg, credTargets); err != nil {
@@ -233,8 +251,8 @@ func (cfg Config) resolve(ctx context.Context) (settings, error) {
 	if s.maxProcesses == 0 {
 		s.maxProcesses = DefaultMaxProcesses
 	}
-	if s.maxProcesses < 1 || s.maxProcesses > maxMaxProcesses {
-		return settings{}, usagef("invalid --max-processes %d: want 1 to %d", cfg.MaxProcesses, maxMaxProcesses)
+	if err := CheckMaxProcesses(s.maxProcesses); err != nil {
+		return settings{}, err
 	}
 	stdin := &stdinSecret{in: cfg.Stdin, prompt: cfg.Stderr, waitHint: stdinWaitHint}
 	if needsHostToken(cfg, s, contacts) {
@@ -406,6 +424,22 @@ func resolvePolicy(cfg Config, sandbox string) (egress.Policy, error) {
 	return p, nil
 }
 
+// resolveDir returns the absolute path of the directory dir of flag, which
+// may not exist yet, or "" for "".
+func resolveDir(flag, dir string) (string, error) {
+	if dir == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", usagef("invalid %s %q: %w", flag, dir, err)
+	}
+	if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
+		return "", usagef("invalid %s %s: it isn't a directory", flag, abs)
+	}
+	return abs, nil
+}
+
 func resolveEnv(cfg Config) ([]string, error) {
 	var out []string
 	for _, kv := range cfg.Env {
@@ -448,6 +482,9 @@ func resolveModelKeys(cfg Config) ([]egress.Credential, map[string]string, error
 		key := cfg.getenv(name)
 		if key == "" {
 			return nil, nil, usagef("--inject-model-key %s: the variable %s is unset or empty; export it before you start a2a-serve-sidecar", kv, name)
+		}
+		if !httpguts.ValidHeaderFieldValue(key) {
+			return nil, nil, usagef("--inject-model-key %s: the variable %s has a character that a header can't carry", kv, name)
 		}
 		out = append(out, egress.ModelKey{Provider: provider, Key: key})
 		targets[net.JoinHostPort(p.Host, strconv.Itoa(egressrules.HTTPSPort))] = "--inject-model-key"

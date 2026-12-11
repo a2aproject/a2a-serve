@@ -211,10 +211,10 @@ var errStarting = errors.New("process is still starting a program")
 
 // environ returns the environment of a process in the proc tree. A process
 // that starts a program shows an empty environment until the kernel has
-// copied it to the program's stack, which can happen after its parent
-// learns that the program started. So environ waits until deadline for a
-// live process to show one, and then takes the environment as it reads
-// once the kernel has set its address.
+// copied it to the program's stack and set its address, which can happen
+// after its parent learns that the program started. So environ waits until
+// deadline for a live process to have its address set, and then takes the
+// environment as it reads.
 func environ(proc string, pid int, deadline time.Time) ([]byte, error) {
 	dir := proc + "/" + strconv.Itoa(pid)
 	for {
@@ -226,12 +226,12 @@ func environ(proc string, pid int, deadline time.Time) ([]byte, error) {
 		if err != nil || !live {
 			return nil, err
 		}
-		if time.Now().After(deadline) {
-			if !envSet {
-				return nil, fmt.Errorf("process %d: %w", pid, errStarting)
-			}
+		if envSet {
 			// The kernel may have set the environment since the read above.
 			return os.ReadFile(dir + "/environ")
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("process %d: %w", pid, errStarting)
 		}
 		time.Sleep(time.Millisecond)
 	}

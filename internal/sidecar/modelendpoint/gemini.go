@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -143,7 +144,10 @@ func translateGeminiResponse(origReq *http.Request, hostResp *http.Response, mod
 
 	switch mode {
 	case geminiModeSSE:
-		payload := append(append([]byte("data: "), trimmed...), "\r\n\r\n"...)
+		payload, err := sseEvent(trimmed)
+		if err != nil {
+			return geminiErrorResponse(origReq, http.StatusBadGateway, "model endpoint returned invalid JSON")
+		}
 		return bytesResponse(origReq, http.StatusOK, "text/event-stream", payload)
 	case geminiModeArray:
 		payload := make([]byte, 0, len(trimmed)+2)
@@ -196,7 +200,11 @@ func translateGeminiSSEHostResponse(origReq *http.Request, hostResp *http.Respon
 				return
 			}
 			if mode == geminiModeSSE {
-				chunk := append(append([]byte("data: "), trimmed...), "\r\n\r\n"...)
+				chunk, err := sseEvent([]byte(trimmed))
+				if err != nil {
+					closePipe(pw, err)
+					return
+				}
 				if _, err := pw.Write(chunk); err != nil {
 					closePipe(pw, err)
 					return
@@ -285,17 +293,35 @@ func isEventStream(contentType string) bool {
 	return err == nil && strings.EqualFold(mt, "text/event-stream")
 }
 
+// sseEvent frames the JSON data as one Gemini SSE event, on one line.
+func sseEvent(data []byte) ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteString("data: ")
+	if err := json.Compact(&b, data); err != nil {
+		return nil, err
+	}
+	b.WriteString("\r\n\r\n")
+	return b.Bytes(), nil
+}
+
+// readAllCanonicalSSE reads the events of r, which together hold at most
+// MaxBody bytes of data.
 func readAllCanonicalSSE(r io.Reader) ([]*Response, error) {
 	br := bufio.NewReader(r)
 	var chunks []*Response
+	left := MaxBody
 	for {
-		data, ok, err := readSSEEvent(br, MaxBody)
+		data, ok, err := readSSEEvent(br, left)
+		if errors.Is(err, errSSEEventTooLarge) {
+			return nil, errSSEResponseTooLarge
+		}
 		if err != nil {
 			return nil, err
 		}
 		if !ok {
 			return chunks, nil
 		}
+		left -= len(data)
 		trimmed := strings.TrimSpace(data)
 		if trimmed == "" || trimmed == "[DONE]" {
 			continue

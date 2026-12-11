@@ -20,6 +20,7 @@ package modelendpoint
 
 import (
 	"encoding/json"
+	"strings"
 
 	"github.com/a2aproject/a2a-serve/core/egress"
 )
@@ -213,19 +214,41 @@ func mergeResponses(chunks []*Response) *Response {
 
 func mergeTextParts(parts []*Part) []*Part {
 	out := make([]*Part, 0, len(parts))
+	// text holds the text of the last part of out while more parts merge
+	// into it.
+	var text strings.Builder
+	merging := false
+	flush := func() {
+		if merging {
+			last := *out[len(out)-1]
+			last.Text = text.String()
+			out[len(out)-1] = &last
+		}
+		text.Reset()
+		merging = false
+	}
 	for _, p := range parts {
 		if p == nil {
 			continue
 		}
-		if len(out) > 0 && isPlainTextPart(p) && isPlainTextPart(out[len(out)-1]) && p.Thought == out[len(out)-1].Thought && len(p.ThoughtSignature) == 0 && len(out[len(out)-1].ThoughtSignature) == 0 {
-			merged := *out[len(out)-1]
-			merged.Text += p.Text
-			out[len(out)-1] = &merged
+		if len(out) > 0 && mergeable(out[len(out)-1], p) {
+			if !merging {
+				text.WriteString(out[len(out)-1].Text)
+				merging = true
+			}
+			text.WriteString(p.Text)
 			continue
 		}
+		flush()
 		out = append(out, p)
 	}
+	flush()
 	return out
+}
+
+// mergeable reports whether the text of p can join that of prev.
+func mergeable(prev, p *Part) bool {
+	return isPlainTextPart(p) && isPlainTextPart(prev) && p.Thought == prev.Thought && len(p.ThoughtSignature) == 0 && len(prev.ThoughtSignature) == 0
 }
 
 func isPlainTextPart(p *Part) bool {

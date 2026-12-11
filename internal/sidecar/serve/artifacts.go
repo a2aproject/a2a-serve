@@ -36,11 +36,18 @@ func (m *memory) attachArtifact(id a2a.TaskID, art *a2a.Artifact) {
 	if err != nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if st := m.tasks[id]; st != nil && st.state.Terminal() {
+	for range maxEncodeAttempts {
+		m.mu.Lock()
+		st := m.tasks[id]
+		if st == nil || !st.state.Terminal() {
+			m.waitLocked(id, &waitingArtifact{art: art, size: len(data)})
+			m.mu.Unlock()
+			return
+		}
+		stored, version := st.data, st.version
+		m.mu.Unlock()
 		var task a2a.Task
-		if json.Unmarshal(st.data, &task) != nil {
+		if json.Unmarshal(stored, &task) != nil {
 			return
 		}
 		task.Artifacts = append(task.Artifacts, art)
@@ -48,17 +55,27 @@ func (m *memory) attachArtifact(id a2a.TaskID, art *a2a.Artifact) {
 		if err != nil {
 			return
 		}
+		m.mu.Lock()
+		if m.tasks[id] != st || st.version != version {
+			m.mu.Unlock()
+			continue
+		}
 		now := m.now()
 		m.bytes += len(updated) - len(st.data)
 		st.data, st.updated = updated, now
 		st.version++
 		m.trim(st.contextID, id, now)
+		m.mu.Unlock()
 		return
 	}
+}
+
+// waitLocked keeps w until the task id ends. It runs with m.mu held.
+func (m *memory) waitLocked(id a2a.TaskID, w *waitingArtifact) {
 	m.dropWaitingLocked(id)
-	m.waiting[id] = waitingArtifact{art: art, size: len(data)}
+	m.waiting[id] = w
 	m.waitingOrder = append(m.waitingOrder, id)
-	m.waitingBytes += len(data)
+	m.waitingBytes += w.size
 	for len(m.waitingOrder) > 0 && (len(m.waitingOrder) > m.limits.WaitingArtifacts || m.waitingBytes > m.limits.WaitingArtifactBytes) {
 		m.dropWaitingLocked(m.waitingOrder[0])
 	}
@@ -77,14 +94,20 @@ func (m *memory) takeArtifact(id a2a.TaskID) *a2a.Artifact {
 	return w.art
 }
 
-// withWaitingLocked returns task with the artifact that waits for it, if
-// task ended, and forgets the artifact. It runs with m.mu held.
-func (m *memory) withWaitingLocked(task *a2a.Task) *a2a.Task {
-	w, ok := m.waiting[task.ID]
-	if !ok || !task.Status.State.Terminal() {
+// waitingFor returns the artifact that waits for task, if task ended, or
+// nil. It runs with m.mu held.
+func (m *memory) waitingFor(task *a2a.Task) *waitingArtifact {
+	if !task.Status.State.Terminal() {
+		return nil
+	}
+	return m.waiting[task.ID]
+}
+
+// withArtifact returns task with the artifact of w, or task without w.
+func withArtifact(task *a2a.Task, w *waitingArtifact) *a2a.Task {
+	if w == nil {
 		return task
 	}
-	m.dropWaitingLocked(task.ID)
 	out := *task
 	out.Artifacts = append(slices.Clone(task.Artifacts), w.art)
 	return &out

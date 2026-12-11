@@ -344,3 +344,36 @@ func TestOpencodeAsksBeforeToolsThatChangeThings(t *testing.T) {
 		t.Fatalf("opencode permission = %s, want \"*\" first, since opencode applies the last rule that matches", opencodePermission)
 	}
 }
+
+func TestSetJSONPathReplacesNull(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		file string
+		want string
+	}{
+		{name: "null file", file: "null", want: "{\n  \"a\": {\n    \"b\": true\n  }\n}\n"},
+		{name: "null parent", file: `{"a": null, "c": 1}`, want: "{\n  \"a\": {\n    \"b\": true\n  },\n  \"c\": 1\n}\n"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(tc.file), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := setJSONPath(home, "settings.json", []string{"a", "b"}, true); err != nil {
+				t.Fatalf("setJSONPath() error = %v", err)
+			}
+
+			data, err := os.ReadFile(filepath.Join(home, "settings.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.want, string(data)); diff != "" {
+				t.Fatalf("setJSONPath() wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}

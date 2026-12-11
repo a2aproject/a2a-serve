@@ -338,7 +338,8 @@ func (r *DockerRunner) probe(ctx context.Context, envFile string) error {
 		return nil
 	}
 	if ctx.Err() != nil {
-		return fmt.Errorf("the check didn't finish: %w", ctx.Err())
+		// Killing docker run leaves its container running.
+		return errors.Join(fmt.Errorf("the check didn't finish: %w", ctx.Err()), RemoveContainer(ctx, name))
 	}
 	ee, exited := errors.AsType[*exec.ExitError](err)
 	if exited && len(r.Served) > 0 && ee.ExitCode() == boundary.TreeFailedExit {
