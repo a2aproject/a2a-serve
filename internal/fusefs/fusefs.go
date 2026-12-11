@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 
@@ -94,10 +93,10 @@ type mountState struct {
 	opts    Options
 	budget  *budget
 	mounted time.Time
-	// paths is held shared by the writes of open files, and exclusively by
-	// the removals and renames, which change where files are, so that a
-	// write can't land at a path its file left.
-	paths sync.RWMutex
+	// locks are held shared on its path by the write of an open file, and
+	// exclusively by the removals and renames on the paths they change, so
+	// that a write can't land at a path its file left.
+	locks pathLocks
 }
 
 // fill describes info in out.

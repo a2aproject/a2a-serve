@@ -49,10 +49,20 @@ type handle struct {
 	size     int64
 	reserved int64
 	dirty    bool
-	// rc streams the file from pos.
-	rc  io.ReadCloser
-	pos int64
+	// rc streams the file from pos to end, or to the end of the file when
+	// end is negative; eof is set once it reached the end of the file.
+	rc       io.ReadCloser
+	pos, end int64
+	eof      bool
 }
+
+const (
+	// seekReadAhead is the least that a read after a seek streams.
+	seekReadAhead = 128 << 10
+	// drainLimit bounds what a stream that is closed early reads to keep
+	// its connection.
+	drainLimit = 64 << 10
+)
 
 var (
 	_ gofs.FileReader   = (*handle)(nil)
@@ -87,6 +97,22 @@ func (h *handle) bufferedSize() (int64, bool) {
 	return h.size, h.buf != nil
 }
 
+// lockPath locks the path of the file n, shared, and returns it with the
+// function that releases it, or ENOENT once n was removed.
+func (n *node) lockPath() (string, func(), syscall.Errno) {
+	paths, unlock, e := n.m.lockPaths(false, func() ([]string, syscall.Errno) {
+		p, ok := n.path()
+		if !ok {
+			return nil, syscall.ENOENT
+		}
+		return []string{p}, 0
+	})
+	if e != 0 {
+		return "", nil, e
+	}
+	return paths[0], unlock, 0
+}
+
 // truncateEmpty gives h an empty buffer, as for a file opened with
 // O_TRUNC or created.
 func (h *handle) truncateEmpty() syscall.Errno {
@@ -104,30 +130,19 @@ func (h *handle) truncateEmpty() syscall.Errno {
 }
 
 // loadLocked fills the buffer with the file in the tree, if h has none.
+// It holds the lock of the path only to open the file, so that the copy
+// doesn't hold up the removals and renames of the path.
 func (h *handle) loadLocked(ctx context.Context) syscall.Errno {
 	if h.buf != nil {
 		return 0
 	}
-	h.n.m.paths.RLock()
-	defer h.n.m.paths.RUnlock()
-	p, ok := h.n.path()
-	if !ok {
-		return syscall.ENOENT
-	}
-	info, err := h.n.m.tree.Stat(ctx, p)
-	if err != nil {
-		return errno(err)
-	}
-	if err := h.growLocked(info.Size); err != nil {
-		return errno(err)
+	rc, e := h.openForLoadLocked(ctx)
+	if e != 0 {
+		return e
 	}
 	buf, err := newBuffer(h.n.m.opts.TempDir)
 	if err != nil {
-		return errno(err)
-	}
-	rc, err := h.n.m.tree.Open(ctx, p)
-	if err != nil {
-		return errno(errors.Join(err, buf.Close()))
+		return errno(errors.Join(err, rc.Close()))
 	}
 	n, err := io.Copy(buf, io.LimitReader(rc, h.n.m.opts.MaxFileBytes+1))
 	err = errors.Join(err, rc.Close())
@@ -142,6 +157,28 @@ func (h *handle) loadLocked(ctx context.Context) syscall.Errno {
 	}
 	h.buf, h.size = buf, n
 	return 0
+}
+
+// openForLoadLocked reserves the budget for the file in the tree and opens
+// it.
+func (h *handle) openForLoadLocked(ctx context.Context) (io.ReadCloser, syscall.Errno) {
+	p, unlock, e := h.n.lockPath()
+	if e != 0 {
+		return nil, e
+	}
+	defer unlock()
+	info, err := h.n.m.tree.Stat(ctx, p)
+	if err != nil {
+		return nil, errno(err)
+	}
+	if err := h.growLocked(info.Size); err != nil {
+		return nil, errno(err)
+	}
+	rc, err := h.n.m.tree.Open(ctx, p)
+	if err != nil {
+		return nil, errno(err)
+	}
+	return rc, 0
 }
 
 // growLocked takes what a buffer of size bytes needs of the budget.
@@ -169,33 +206,88 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 		}
 		return fuse.ReadResultData(dest[:n]), 0
 	}
-	if h.rc == nil || h.pos != off {
-		if e := h.closeStreamLocked(); e != 0 {
-			return nil, e
-		}
-		p, ok := h.n.path()
-		if !ok {
-			return nil, syscall.ENOENT
-		}
-		rc, err := fsys.OpenRange(ctx, h.n.m.tree, p, off, -1)
-		if err != nil {
-			return nil, errno(err)
-		}
-		h.rc, h.pos = rc, off
-	}
-	n, err := io.ReadFull(h.rc, dest)
-	h.pos += int64(n)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, errno(errors.Join(err, errorOf(h.closeStreamLocked())))
+	n, e := h.readStreamLocked(ctx, dest, off)
+	if e != 0 {
+		return nil, e
 	}
 	return fuse.ReadResultData(dest[:n]), 0
 }
 
+// readStreamLocked reads the file from off into dest. A read from the
+// start streams the whole file, which keeps the version that the first
+// read found. After a seek it streams a range, so that a random read
+// doesn't stream the rest of the file, and the rest of the file once the
+// reads go past the range.
+func (h *handle) readStreamLocked(ctx context.Context, dest []byte, off int64) (int, syscall.Errno) {
+	if h.rc == nil || h.pos != off || h.eof {
+		if e := h.closeStreamLocked(); e != 0 {
+			return 0, e
+		}
+		h.pos, h.eof = off, false
+		length := int64(-1)
+		if off > 0 {
+			length = max(int64(len(dest)), seekReadAhead)
+		}
+		if e := h.openStreamLocked(ctx, length); e != 0 {
+			return 0, e
+		}
+	}
+	n := 0
+	for n < len(dest) && !h.eof {
+		if h.end >= 0 && h.pos == h.end {
+			if e := h.openStreamLocked(ctx, -1); e != 0 {
+				return 0, e
+			}
+		}
+		want := int64(len(dest) - n)
+		if h.end >= 0 {
+			want = min(want, h.end-h.pos)
+		}
+		m, err := io.ReadFull(h.rc, dest[n:n+int(want)])
+		n += m
+		h.pos += int64(m)
+		switch {
+		case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			h.eof = true
+		case err != nil:
+			return 0, errno(errors.Join(err, errorOf(h.closeStreamLocked())))
+		}
+	}
+	return n, 0
+}
+
+// openStreamLocked replaces the stream with one of length bytes of the
+// file from pos, or to its end when length is negative.
+func (h *handle) openStreamLocked(ctx context.Context, length int64) syscall.Errno {
+	if e := h.closeStreamLocked(); e != 0 {
+		return e
+	}
+	p, ok := h.n.path()
+	if !ok {
+		return syscall.ENOENT
+	}
+	rc, err := fsys.OpenRange(ctx, h.n.m.tree, p, h.pos, length)
+	if err != nil {
+		return errno(err)
+	}
+	h.rc, h.end = rc, -1
+	if length >= 0 {
+		h.end = h.pos + length
+	}
+	return 0
+}
+
+// closeStreamLocked closes the stream. It reads what is left of a short
+// range first, so that the tree's connection can serve the next one.
 func (h *handle) closeStreamLocked() syscall.Errno {
 	if h.rc == nil {
 		return 0
 	}
-	err := h.rc.Close()
+	var err error
+	if !h.eof && h.end >= 0 && h.end-h.pos <= drainLimit {
+		_, err = io.Copy(io.Discard, io.LimitReader(h.rc, drainLimit))
+	}
+	err = errors.Join(err, h.rc.Close())
 	h.rc = nil
 	return errno(err)
 }
@@ -220,10 +312,18 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 	return uint32(len(data)), 0
 }
 
-// apply applies ch to the buffer of h.
+// apply applies ch to the buffer of h. A truncation to zero doesn't read
+// the file it drops.
 func (h *handle) apply(ctx context.Context, ch change) syscall.Errno {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if ch.hasSize && ch.size == 0 && h.buf == nil {
+		buf, err := newBuffer(h.n.m.opts.TempDir)
+		if err != nil {
+			return errno(err)
+		}
+		h.buf, h.size = buf, 0
+	}
 	if e := h.loadLocked(ctx); e != 0 {
 		return e
 	}
@@ -259,13 +359,15 @@ func (h *handle) flushLocked(ctx context.Context) syscall.Errno {
 	if !h.dirty {
 		return 0
 	}
-	h.n.m.paths.RLock()
-	defer h.n.m.paths.RUnlock()
-	p, ok := h.n.path()
-	if !ok {
+	p, unlock, e := h.n.lockPath()
+	if e == syscall.ENOENT {
 		h.dirty = false
 		return 0
 	}
+	if e != 0 {
+		return e
+	}
+	defer unlock()
 	var r io.Reader = io.NewSectionReader(h.buf, 0, h.size)
 	if h.buf == nil {
 		r = strings.NewReader("")

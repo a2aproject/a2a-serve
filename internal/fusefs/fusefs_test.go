@@ -17,8 +17,10 @@
 package fusefs
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -27,6 +29,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -336,5 +339,169 @@ func TestInterruptsDontCancelOperations(t *testing.T) {
 	}
 	if got := get(t, tree, "f"); got != "x" {
 		t.Fatalf("the tree's f = %q, want %q", got, "x")
+	}
+}
+
+func TestMountListsDirectoryWithOneRequest(t *testing.T) {
+	t.Parallel()
+	dir, tree, probe := mountProbedTree(t, Options{})
+	const files = 20
+	for i := range files {
+		put(t, tree, fmt.Sprintf("d/f%02d", i), "x", 0o644)
+	}
+	before := probe()
+	entries, err := os.ReadDir(filepath.Join(dir, "d"))
+	if err != nil {
+		t.Fatalf("os.ReadDir(d) error = %v", err)
+	}
+	for _, e := range entries {
+		if fi, err := e.Info(); err != nil || fi.Size() != 1 {
+			t.Fatalf("DirEntry.Info(%s) = %v, %v, want a file of 1 byte", e.Name(), fi, err)
+		}
+	}
+	if len(entries) != files {
+		t.Fatalf("os.ReadDir(d) = %d entries, want %d", len(entries), files)
+	}
+	after := probe()
+	if got := after.ReadDirs - before.ReadDirs; got != 1 {
+		t.Fatalf("listing d took %d listings of the tree, want 1", got)
+	}
+	if got := after.Stats - before.Stats; got > 2 {
+		t.Fatalf("listing d took %d stats of the tree, want at most 2", got)
+	}
+}
+
+func TestMountReadsRangesOfFiles(t *testing.T) {
+	t.Parallel()
+	dir, tree, probe := mountProbedTree(t, Options{})
+	data := make([]byte, 4<<20)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	put(t, tree, "big", string(data), 0o644)
+
+	f, err := os.Open(filepath.Join(dir, "big"))
+	if err != nil {
+		t.Fatalf("os.Open(big) error = %v", err)
+	}
+	t.Cleanup(func() { closeQuietly(t, f) })
+	before := probe()
+	const off = 3 << 20
+	got := make([]byte, 4096)
+	if _, err := f.ReadAt(got, off); err != nil {
+		t.Fatalf("reading big at %d error = %v", off, err)
+	}
+	if !bytes.Equal(got, data[off:off+4096]) {
+		t.Fatalf("reading big at %d returned other bytes than the file has", off)
+	}
+	after := probe()
+	if n := after.UnboundedRanges - before.UnboundedRanges; n != 0 {
+		t.Fatalf("a read of 4096 bytes opened %d ranges to the end of the file, want 0", n)
+	}
+	if n := after.Streamed - before.Streamed; n >= 1<<20 {
+		t.Fatalf("a read of 4096 bytes at %d streamed %d bytes of the file, want less than 1 MiB", off, n)
+	}
+	long := make([]byte, 512<<10)
+	if _, err := f.ReadAt(long, 1<<20+1); err != nil {
+		t.Fatalf("reading big at %d error = %v", 1<<20+1, err)
+	}
+	if !bytes.Equal(long, data[1<<20+1:1<<20+1+len(long)]) {
+		t.Fatalf("reading %d bytes of big at %d returned other bytes than the file has", len(long), 1<<20+1)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing big error = %v", err)
+	}
+
+	whole, err := os.ReadFile(filepath.Join(dir, "big"))
+	if err != nil {
+		t.Fatalf("os.ReadFile(big) error = %v", err)
+	}
+	if !bytes.Equal(whole, data) {
+		t.Fatalf("os.ReadFile(big) = %d bytes, want the %d bytes of the file", len(whole), len(data))
+	}
+}
+
+func TestMountTruncatesWithoutReadingTheFile(t *testing.T) {
+	t.Parallel()
+	dir, tree, probe := mountProbedTree(t, Options{})
+	put(t, tree, "f", strings.Repeat("x", 1<<20), 0o644)
+	before := probe()
+	f, err := os.OpenFile(filepath.Join(dir, "f"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("os.OpenFile(f) error = %v", err)
+	}
+	t.Cleanup(func() { closeQuietly(t, f) })
+	if err := f.Truncate(0); err != nil {
+		t.Fatalf("truncating f error = %v", err)
+	}
+	if _, err := f.WriteString("new"); err != nil {
+		t.Fatalf("writing f error = %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing f error = %v", err)
+	}
+	if err := os.Truncate(filepath.Join(dir, "f"), 0); err != nil {
+		t.Fatalf("os.Truncate(f) error = %v", err)
+	}
+	if n := probe().Opens - before.Opens; n != 0 {
+		t.Fatalf("truncating f to 0 opened it %d times, want 0", n)
+	}
+	if got := get(t, tree, "f"); got != "" {
+		t.Fatalf("the tree's f = %q, want it empty", got)
+	}
+}
+
+func TestMountRemovesFilesWhileAnotherIsWritten(t *testing.T) {
+	t.Parallel()
+	dir, tree, probe := mountProbedTree(t, Options{})
+	put(t, tree, "other", "x", 0o644)
+	put(t, tree, "moved", "y", 0o644)
+	f, err := os.Create(filepath.Join(dir, "held"))
+	if err != nil {
+		t.Fatalf("os.Create(held) error = %v", err)
+	}
+	t.Cleanup(func() { closeQuietly(t, f) })
+	if _, err := f.WriteString("data"); err != nil {
+		t.Fatalf("writing held error = %v", err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- f.Close() }()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			put(t, tree, "release", "", 0o644)
+		}
+	}
+	t.Cleanup(release)
+	for deadline := time.Now().Add(time.Minute); probe().Held == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("closing held didn't write it to the tree")
+		}
+	}
+
+	changed := make(chan error, 1)
+	go func() {
+		err := os.Remove(filepath.Join(dir, "other"))
+		if err == nil {
+			err = os.Rename(filepath.Join(dir, "moved"), filepath.Join(dir, "renamed"))
+		}
+		changed <- err
+	}()
+	select {
+	case err := <-changed:
+		if err != nil {
+			t.Fatalf("removing and renaming other files error = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		release()
+		t.Fatalf("removing and renaming other files waited for the write of held")
+	}
+	release()
+	if err := <-closed; err != nil {
+		t.Fatalf("closing held error = %v", err)
+	}
+	if got := get(t, tree, "held"); got != "data" {
+		t.Fatalf("the tree's held = %q, want %q", got, "data")
 	}
 }

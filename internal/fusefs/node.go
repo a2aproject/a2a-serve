@@ -57,19 +57,19 @@ type place struct {
 }
 
 var (
-	_ gofs.NodeLookuper   = (*node)(nil)
-	_ gofs.NodeGetattrer  = (*node)(nil)
-	_ gofs.NodeSetattrer  = (*node)(nil)
-	_ gofs.NodeReaddirer  = (*node)(nil)
-	_ gofs.NodeOpener     = (*node)(nil)
-	_ gofs.NodeCreater    = (*node)(nil)
-	_ gofs.NodeMkdirer    = (*node)(nil)
-	_ gofs.NodeSymlinker  = (*node)(nil)
-	_ gofs.NodeReadlinker = (*node)(nil)
-	_ gofs.NodeUnlinker   = (*node)(nil)
-	_ gofs.NodeRmdirer    = (*node)(nil)
-	_ gofs.NodeRenamer    = (*node)(nil)
-	_ gofs.NodeStatfser   = (*node)(nil)
+	_ gofs.NodeLookuper       = (*node)(nil)
+	_ gofs.NodeGetattrer      = (*node)(nil)
+	_ gofs.NodeSetattrer      = (*node)(nil)
+	_ gofs.NodeOpendirHandler = (*node)(nil)
+	_ gofs.NodeOpener         = (*node)(nil)
+	_ gofs.NodeCreater        = (*node)(nil)
+	_ gofs.NodeMkdirer        = (*node)(nil)
+	_ gofs.NodeSymlinker      = (*node)(nil)
+	_ gofs.NodeReadlinker     = (*node)(nil)
+	_ gofs.NodeUnlinker       = (*node)(nil)
+	_ gofs.NodeRmdirer        = (*node)(nil)
+	_ gofs.NodeRenamer        = (*node)(nil)
+	_ gofs.NodeStatfser       = (*node)(nil)
 )
 
 // path returns the path of n in the tree, or false when n was removed.
@@ -232,23 +232,6 @@ func release(ctx context.Context, h *handle, e syscall.Errno) syscall.Errno {
 	return e
 }
 
-func (n *node) Readdir(ctx context.Context) (gofs.DirStream, syscall.Errno) {
-	p, ok := n.path()
-	if !ok {
-		return nil, syscall.ENOENT
-	}
-	infos, err := n.m.tree.ReadDir(ctx, p)
-	if err != nil {
-		return nil, errno(err)
-	}
-	entries := make([]fuse.DirEntry, 0, len(infos))
-	for _, info := range infos {
-		name := info.Path[strings.LastIndexByte(info.Path, '/')+1:]
-		entries = append(entries, fuse.DirEntry{Name: name, Mode: typeBits(info.Mode)})
-	}
-	return gofs.NewListDirStream(entries), 0
-}
-
 func (n *node) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uint32, syscall.Errno) {
 	p, ok := n.path()
 	if !ok {
@@ -348,13 +331,29 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 	return []byte(info.Target), 0
 }
 
+// lockChildren locks the paths of the entries names of the directory n
+// exclusively, and returns them with the function that releases them.
+func (n *node) lockChildren(names ...string) ([]string, func(), syscall.Errno) {
+	return n.m.lockPaths(true, func() ([]string, syscall.Errno) {
+		paths := make([]string, len(names))
+		for i, name := range names {
+			p, e := n.child(name)
+			if e != 0 {
+				return nil, e
+			}
+			paths[i] = p
+		}
+		return paths, 0
+	})
+}
+
 func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
-	n.m.paths.Lock()
-	defer n.m.paths.Unlock()
-	p, e := n.child(name)
+	paths, unlock, e := n.lockChildren(name)
 	if e != 0 {
 		return e
 	}
+	defer unlock()
+	p := paths[0]
 	info, err := n.m.tree.Stat(ctx, p)
 	if err != nil {
 		return errno(err)
@@ -372,12 +371,12 @@ func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
 }
 
 func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
-	n.m.paths.Lock()
-	defer n.m.paths.Unlock()
-	p, e := n.child(name)
+	paths, unlock, e := n.lockChildren(name)
 	if e != 0 {
 		return e
 	}
+	defer unlock()
+	p := paths[0]
 	if e := n.removableDir(ctx, p); e != 0 {
 		return e
 	}
@@ -420,20 +419,26 @@ func (n *node) Rename(ctx context.Context, name string, newParent gofs.InodeEmbe
 	if flags&renameExchange != 0 {
 		return syscall.EINVAL
 	}
-	n.m.paths.Lock()
-	defer n.m.paths.Unlock()
-	from, e := n.child(name)
-	if e != 0 {
-		return e
-	}
 	dst, ok := newParent.(*node)
 	if !ok {
 		return syscall.EXDEV
 	}
-	to, e := dst.child(newName)
+	paths, unlock, e := n.m.lockPaths(true, func() ([]string, syscall.Errno) {
+		from, e := n.child(name)
+		if e != 0 {
+			return nil, e
+		}
+		to, e := dst.child(newName)
+		if e != 0 {
+			return nil, e
+		}
+		return []string{from, to}, 0
+	})
 	if e != 0 {
 		return e
 	}
+	defer unlock()
+	from, to := paths[0], paths[1]
 	if from == to {
 		return 0
 	}
