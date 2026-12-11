@@ -13,7 +13,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Size of an `own` copy of the workspace | 1 GiB in 200,000 entries |
 | `own` copies | 100. A copy of a caller without a pairing is deleted after 30 days without use. |
 | A single message from the agent | 64 MiB |
-| Task with no output from the agent | Fails after 10 minutes |
+| Task with no output from the agent | Fails after 10 minutes, or after 1 hour while a tool call runs |
 
 ## Network
 
@@ -168,6 +168,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Idle agent process | Stops after 10 minutes |
 | Tasks running at once | 64 |
 | Question with no answer | The task fails after 4 hours |
+| Task with no output from the agent | Fails after 10 minutes, or after 1 hour while a tool call runs |
 | Memory, CPUs and processes of a container | 4 GB, 2 CPUs and 512 processes |
 | Length of a context ID | 256 characters |
 | Tasks and agent sessions of a context | Forgotten 1 hour after the context's last change, once all its tasks ended |
@@ -198,7 +199,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Fetch of a contact's agent card | 10 seconds. `a2a-serve-sidecar` fetches the cards every hour, and a card that failed every minute. |
 | Approvals of contacts that wait for the host | 1000. An approval is forgotten after 4 hours. |
 | Wait for a contact's task after an answer to its approval | 1 hour |
-| A `--contact-auth` value read from stdin with `-` | 64 KiB |
+| A `--contact-auth` value read from stdin with `-`, and the host's loopback token | 64 KiB |
 
 ## Workspace protocol
 

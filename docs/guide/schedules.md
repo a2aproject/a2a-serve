@@ -20,6 +20,6 @@ a2a-serve schedule rm morning-brief
 
 The agent can create schedules too. When someone asks "remind me on Friday at 5", the agent adds a schedule that runs as that person and reports back in the same conversation. The server posts a notice in the chat when the agent adds a schedule. See [limits](../reference/limits.md#schedules) for how many schedules a person can have.
 
-People can list and remove only their own schedules. `a2a-serve schedule list` shows all of them. In a group chat, the agent manages schedules as the person who started the conversation, and runs continue the conversation like a message from that person.
+People can list and remove only their own schedules. `a2a-serve schedule list` shows all of them. In a group chat, the agent manages schedules as the person who wrote the message. When a member started the conversation, someone with the same or a higher role acts as that member. Runs continue the conversation like a message from the schedule's person.
 
 Not in this version: schedules in `config.yaml`, and editing a schedule. Remove it and add it again.

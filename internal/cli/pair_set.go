@@ -42,7 +42,9 @@ func newPairSetCmd(cfg *globalConfig, sf *serverFlags) *cobra.Command {
 device or agent), what its agent container gets, or the webhook, headers,
 description and advertising of a webhook node. Its tokens keep working, and
 a change applies to their next request. A change of --storage or --secrets
-applies to its agent container once its current turn ends.
+that gives its agent container more applies once its current turn ends. One
+that gives it less cancels the unfinished tasks of the pairing within
+seconds.
 
 --rotate revokes every token of the pairing and its pending codes, and
 prints a new code. The caller joins again with the code and --replace, and

@@ -75,7 +75,7 @@ if [[ ${#stray[@]} -gt 0 ]]; then
   kill -9 "${stray[@]}" 2>/dev/null || true
 fi
 
-left="$(docker ps -q | xargs -r docker inspect --format '{{.Name}} {{range .Mounts}}{{.Source}} {{end}}' | grep -F "$ROOT" | cut -d' ' -f1 || true)"
+left="$(docker ps -q | xargs -r docker inspect --format '{{.Name}} {{range .Mounts}}{{.Source}} {{end}}' | awk -v root="${ROOT%/}" '{ for (i = 2; i <= NF; i++) if ($i == root || index($i, root "/") == 1) { print $1; next } }' || true)"
 if [[ -n "$left" ]]; then
   echo "containers still running from $ROOT:" >&2
   echo "$left" >&2

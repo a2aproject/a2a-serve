@@ -32,7 +32,7 @@ For a demo, `--tunnel cloudflare` publishes the relay through a Cloudflare quick
 The relay signs people in with Google and admits the accounts that match `--allow-email`. An entry is an email or `*@example.com`, with the [same rules as for agents](email-sign-in.md). Register the relay's Google app once:
 
 1. In the Google Cloud console, create an OAuth client of type **Web application**.
-2. Add `https://relay.example.com/a2a-serve/signin/callback` as an authorized redirect URI. `a2a-serve doctor` in the relay directory prints it.
+2. Add `https://relay.example.com/a2a-serve/signin/callback` as an authorized redirect URI: the relay's URL followed by `/a2a-serve/signin/callback`.
 3. Publish the app, as **Internal** for a Workspace domain or **In production** otherwise. Google expires the sign-ins of an app in testing after 7 days.
 
 Give the app and the allowlist to the relay:

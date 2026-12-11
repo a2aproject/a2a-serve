@@ -22,7 +22,7 @@ To start a container the server:
 1. Opens two unix sockets for the container: the a2a-cli socket and the all-egress socket.
 1. Writes the env vars and secrets into a private docker env file with placeholders for injected keys, and deletes the file when the container stops.
 1. Runs `docker run` with `--network none`, `--device /dev/net/tun` and net-admin capabilities.
-1. The `docker run` command bind-mounts the workspace, the agent home, and both socket directories as read-only. An empty read-only tmpfs is mounted on top of `.a2a` to mask it in the sandbox.
+1. The `docker run` command bind-mounts the workspace and the agent home as read-write, and both socket directories as read-only. The workspace is read-only for callers with `read-only` storage and for a configured `:ro` mount. An empty read-only tmpfs is mounted on top of `.a2a` to mask it in the sandbox.
 1. The `docker run` command replaces the entrypoint with `/run/a2a-init` (i.e. the launcher).
 
 The launcher:
@@ -88,7 +88,7 @@ A live workspace needs the launcher, so it runs only behind the egress boundary.
 
 ## Bubblewrap
 
-`a2a-serve --sandbox bwrap`, `a2a-serve-sidecar --sandbox bwrap`, and the `sandbox.Bubblewrap` runtime in Go, run the agent of this machine with bubblewrap, in new user, PID, IPC, UTS, cgroup, mount and network namespaces. No daemon and no image are involved, and no privileges beyond unprivileged user namespaces. a2a-serve gives the sandbox what it gives a container: the masks of `.a2a`, `.mcp.json` and the agent's settings files, the agent's managed policy, the read-only settings in the homes of members and guests, and the server's socket.
+`a2a-serve start <agent> --sandbox bwrap`, `a2a-serve-sidecar --sandbox bwrap`, and the `sandbox.Bubblewrap` runtime in Go, run the agent of this machine with bubblewrap, in new user, PID, IPC, UTS, cgroup, mount and network namespaces. No daemon and no image are involved, and no privileges beyond unprivileged user namespaces. a2a-serve gives the sandbox what it gives a container: the masks of `.a2a`, `.mcp.json` and the agent's settings files, the agent's managed policy, the read-only settings in the homes of members and guests, and the server's socket.
 
 The agent sees:
 
