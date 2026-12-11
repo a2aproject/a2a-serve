@@ -72,6 +72,9 @@ type Config struct {
 	// Authenticate puts the principal of a request on a listener into its
 	// context, or rejects it.
 	Authenticate func(listener string, next http.Handler) http.Handler
+	// A2ARoute serves an A2A transport on a listener to authenticated
+	// callers, and bounds the request body.
+	A2ARoute func(listener string, next http.Handler) http.Handler
 	// WebhookRetries are the delays before each wake delivery attempt;
 	// nil uses the default retries.
 	WebhookRetries []time.Duration
@@ -276,6 +279,7 @@ func (n *Host) Register(mux *http.ServeMux, kind string, base func(*http.Request
 			return
 		}
 		if _, err := n.cfg.Store.Node(r.Context(), id); err != nil {
+			jsonhttp.SkipBody(w, r)
 			jsonhttp.Error(w, http.StatusNotFound, "no such agent")
 			return
 		}
@@ -286,9 +290,9 @@ func (n *Host) Register(mux *http.ServeMux, kind string, base func(*http.Request
 		if r.Method == http.MethodPost && rest == "/" {
 			inner = a2asrv.NewJSONRPCHandler(h, a2asrv.WithTransportKeepAlive(15*time.Second))
 		}
-		n.cfg.Authenticate(kind, inner).ServeHTTP(w, r2)
+		n.cfg.A2ARoute(kind, inner).ServeHTTP(w, r2)
 	}
-	node := jsonhttp.RequireJSON(jsonhttp.LimitBody(http.HandlerFunc(serveNode)))
+	node := jsonhttp.RequireJSON(http.HandlerFunc(serveNode))
 	mux.Handle("/n/{node}", node)
 	mux.Handle("/n/{node}/{rest...}", node)
 	mux.Handle("GET "+mailboxapi.Prefix+"/api/node", n.nodeAPI(base, members, n.handleGetNode))
@@ -378,15 +382,18 @@ func (n *Host) nodeAPI(base func(*http.Request) string, members func(caller stri
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok, _ := auth.BearerToken(r.Header.Get("Authorization"))
 		if _, _, ok := mailboxapi.ParseNodeToken(tok); !ok {
+			jsonhttp.SkipBody(w, r)
 			jsonhttp.Error(w, http.StatusUnauthorized, "node token required")
 			return
 		}
 		node, ok, err := auth.NodeOfToken(r.Context(), n.cfg.Store, tok)
 		if err != nil {
+			jsonhttp.SkipBody(w, r)
 			jsonhttp.Error(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		if !ok {
+			jsonhttp.SkipBody(w, r)
 			jsonhttp.Error(w, http.StatusUnauthorized, "invalid node token")
 			return
 		}

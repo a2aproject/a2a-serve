@@ -52,6 +52,7 @@ type fakeNode struct {
 
 	mu     sync.Mutex
 	client *mailboxapi.Client
+	token  string
 	secret func() string
 	wakes  []mailboxapi.Envelope
 	badSig bool
@@ -124,7 +125,7 @@ func addNode(t *testing.T, ts *testServer, id string, delay time.Duration) *fake
 		t.Fatalf("ParseNodeToken() = %q, %q, want %q, %q", base, nodeID, mailboxapi.APIBase(ts.srv.bestURL()), id)
 	}
 	node.mu.Lock()
-	node.client = client
+	node.client, node.token = client, paired.Token
 	node.secret = func() string { return mailboxapi.WakeKey(paired.Token) }
 	node.mu.Unlock()
 	return node

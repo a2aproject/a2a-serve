@@ -80,7 +80,7 @@ A response returns at most 100 history messages of a task when the request sets 
 
 ## Errors
 
-The A2A routes answer 401, 403 and 413 with A2A errors, so that A2A clients show the server's message. `POST /` answers with a JSON-RPC error and `"id": null`, and the REST paths answer with a `google.rpc.Status`. The error's `google.rpc.ErrorInfo` carries the A2A reason:
+The A2A routes and `/n/…` answer 401, 403 and 413 with A2A errors, so that A2A clients show the server's message. `POST /` answers with a JSON-RPC error and `"id": null`, and the REST paths answer with a `google.rpc.Status`. The error's `google.rpc.ErrorInfo` carries the A2A reason:
 
 | Status | JSON-RPC code | REST status | Reason |
 | --- | --- | --- | --- |

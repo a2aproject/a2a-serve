@@ -256,3 +256,53 @@ func TestClientSeesUnauthorizedHint(t *testing.T) {
 		})
 	}
 }
+
+func TestNodeBodyTooLargeIsA2AError(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	addNode(t, ts, "grok", 0)
+	owner := "Bearer " + ts.pair("me", auth.RoleOwner)
+	tooLarge := `{"padding":"` + strings.Repeat("a", jsonhttp.MaxBody) + `"}`
+	header := http.Header{"Content-Type": {"application/json"}, "Authorization": {owner}}
+	tests := []struct {
+		name    string
+		path    string
+		chunked bool
+		want    a2aErrorBody
+	}{
+		{name: "JSON-RPC", path: "/n/grok", want: a2aErrorBody{Status: http.StatusRequestEntityTooLarge, Code: -32600, Reason: "INVALID_REQUEST"}},
+		{name: "JSON-RPC chunked", path: "/n/grok", chunked: true, want: a2aErrorBody{Status: http.StatusRequestEntityTooLarge, Code: -32600, Reason: "INVALID_REQUEST"}},
+		{name: "REST", path: "/n/grok/message:send", want: a2aErrorBody{Status: http.StatusRequestEntityTooLarge, Code: http.StatusRequestEntityTooLarge, Reason: "INVALID_REQUEST"}},
+		{name: "REST chunked", path: "/n/grok/message:send", chunked: true, want: a2aErrorBody{Status: http.StatusRequestEntityTooLarge, Code: http.StatusRequestEntityTooLarge, Reason: "INVALID_REQUEST"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var resp *http.Response
+			if tc.chunked {
+				req, err := http.NewRequest(http.MethodPost, ts.localURL()+tc.path, io.MultiReader(strings.NewReader(tooLarge)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header = header.Clone()
+				if resp, err = testHTTP.Do(req); err != nil {
+					t.Fatalf("POST %s error = %v", tc.path, err)
+				}
+			} else {
+				resp = postHeaders(t, ts.localURL()+tc.path, header, len(tooLarge))
+			}
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("closing the body: %v", err)
+				}
+			}()
+
+			got := readA2AError(t, resp, tc.path == "/n/grok")
+
+			got.Message = ""
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("POST %s wrong result (-want +got) diff = %s", tc.path, diff)
+			}
+		})
+	}
+}

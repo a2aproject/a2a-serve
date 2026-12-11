@@ -35,15 +35,22 @@ type APIError struct {
 	Error string `json:"error"`
 }
 
-// Read decodes the JSON body of r into v. On failure it writes a 400
-// response and returns false. An empty body leaves v unchanged.
+// Read decodes the JSON body of r into v. On failure it writes a 413
+// response for a body over the limit and a 400 response otherwise, and
+// returns false. An empty body leaves v unchanged.
 func Read(w http.ResponseWriter, r *http.Request, v any) bool {
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBody))
-	if err := dec.Decode(v); err != nil && !errors.Is(err, io.EOF) {
+	err := dec.Decode(v)
+	var tooLarge *http.MaxBytesError
+	switch {
+	case err == nil, errors.Is(err, io.EOF):
+		return true
+	case errors.As(err, &tooLarge):
+		Error(w, http.StatusRequestEntityTooLarge, "request body too large")
+	default:
 		Error(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
-		return false
 	}
-	return true
+	return false
 }
 
 // Write writes v as an indented JSON response with status code.
@@ -76,8 +83,22 @@ func RequireJSON(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		SkipBody(w, r)
 		Error(w, http.StatusUnsupportedMediaType, "send the request body as application/json")
 	})
+}
+
+// SkipBody closes the connection after the response to r when r has a
+// body that the handler refuses unread, so that the server neither waits
+// for the body before it answers nor reads it after.
+func SkipBody(w http.ResponseWriter, r *http.Request) {
+	if r.ContentLength == 0 {
+		return
+	}
+	w.Header().Set("Connection", "close")
+	if err := http.NewResponseController(w).SetReadDeadline(time.Now()); err != nil {
+		slog.Debug("no read deadline for a skipped request body", "error", err)
+	}
 }
 
 // Timeouts of reading request bodies.
