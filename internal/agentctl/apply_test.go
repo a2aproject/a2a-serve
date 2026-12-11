@@ -1062,6 +1062,67 @@ func TestApplyThen(t *testing.T) {
 	}
 }
 
+func TestApplyChecksChangesSavedMeanwhile(t *testing.T) {
+	t.Parallel()
+	d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode", Policy: agentdir.PolicyConfig{AllowEmails: []string{"anna@example.com"}}}, agentdir.Secrets{"GOOGLE": "s"})
+	calls := 0
+	mutate := func(cfg *agentdir.Config) (agentdir.Secrets, []string, error) {
+		if calls++; calls == 1 {
+			if err := d.UpdateConfig(func(c *agentdir.Config) error {
+				c.Auth = agentdir.AuthConfig{GoogleClientID: "id", GoogleClientSecret: agentdir.SecretPrefix + "GOOGLE"}
+				return nil
+			}); err != nil {
+				t.Errorf("UpdateConfig() error = %v", err)
+			}
+		}
+		cfg.Policy.AllowEmails = nil
+		return nil, nil, nil
+	}
+
+	_, err := Apply(t.Context(), d, controlapi.NewClient(d), mutate, false)
+
+	if _, ok := errors.AsType[*agentdir.SettingsError](err); !ok {
+		t.Fatalf("Apply() of a change that a change saved meanwhile makes invalid error = %v, want a settings error", err)
+	}
+	if got := loadConfig(t, d).Policy.AllowEmails; len(got) != 1 {
+		t.Fatalf("saved allowed emails = %q, want the email kept", got)
+	}
+}
+
+func TestApplyKeepsSecretReferencedMeanwhile(t *testing.T) {
+	t.Parallel()
+	d := newAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode", Env: []string{"VAR=1"}}, agentdir.Secrets{"KEY": "v"})
+	calls := 0
+	mutate := func(cfg *agentdir.Config) (agentdir.Secrets, []string, error) {
+		if calls++; calls == 1 {
+			if err := d.UpdateConfig(func(c *agentdir.Config) error { c.Secrets = []string{"KEY"}; return nil }); err != nil {
+				t.Errorf("UpdateConfig() error = %v", err)
+			}
+		}
+		cfg.Env = nil
+		if slices.Contains(cfg.Secrets, "KEY") {
+			return nil, nil, nil
+		}
+		return nil, []string{"KEY"}, nil
+	}
+
+	res, err := Apply(t.Context(), d, controlapi.NewClient(d), mutate, false)
+	if err != nil {
+		t.Fatalf("Apply() error = %v", err)
+	}
+
+	if len(res.Secrets) != 0 {
+		t.Fatalf("Apply() secret changes = %+v, want none", res.Secrets)
+	}
+	secrets, err := d.LoadSecrets()
+	if err != nil {
+		t.Fatalf("LoadSecrets() error = %v", err)
+	}
+	if secrets["KEY"] != "v" {
+		t.Fatalf("LoadSecrets()[KEY] = %q, want the secret kept for the reference saved meanwhile", secrets["KEY"])
+	}
+}
+
 func TestApplyToInvalidFile(t *testing.T) {
 	t.Parallel()
 	const file = "name: coder\nagent: opencode\napprovals:\n    deny:\n        - exec\n"

@@ -176,6 +176,9 @@ func (s *Service) Invite(ctx context.Context, req InviteRequest) (*Code, error) 
 	if err := validateName(req.Name); err != nil {
 		return nil, err
 	}
+	if s.isRemoving(req.Name) {
+		return nil, agenterr.Conflictf("%s is being removed; try again", req.Name)
+	}
 	p, exists, err := s.pairing(ctx, req.Name)
 	if err != nil {
 		return nil, err
@@ -203,7 +206,7 @@ func (s *Service) Invite(ctx context.Context, req InviteRequest) (*Code, error) 
 		if err != nil {
 			return nil, err
 		}
-		return s.nodeCode(ctx, node, false)
+		return s.nodeCode(ctx, node)
 	case exists && req.Owner && p.Role != auth.RoleOwner:
 		return nil, agenterr.WithHint(invalid("%s is paired as %s", req.Name, p.Role), agenterr.HintPairSetOwner, req.Name)
 	}
@@ -259,7 +262,7 @@ func (s *Service) addNode(ctx context.Context, req InviteRequest) (*Code, error)
 		return nil, err
 	}
 	defer s.changed(ctx)
-	resp, err := s.nodeCode(ctx, node, false)
+	resp, err := s.nodeCode(ctx, node)
 	if err == nil && req.Advertised != nil {
 		err = s.setAdvertised(node, *req.Advertised)
 		resp.Advertised = *req.Advertised
@@ -276,18 +279,18 @@ func (s *Service) addNode(ctx context.Context, req InviteRequest) (*Code, error)
 	return nil, err
 }
 
-func (s *Service) nodeCode(ctx context.Context, node store.Node, sole bool) (*Code, error) {
-	mint := auth.MintCode
-	if sole {
-		mint = auth.MintSoleCode
-	}
-	code, expires, err := mint(ctx, s.deps.Store, node.ID)
+func (s *Service) nodeCode(ctx context.Context, node store.Node) (*Code, error) {
+	code, expires, err := auth.MintCode(ctx, s.deps.Store, node.ID)
 	if err != nil {
 		return nil, err
 	}
+	return s.codeOf(node, code, expires), nil
+}
+
+func (s *Service) codeOf(node store.Node, code string, expires time.Time) *Code {
 	base := s.deps.BaseURL()
 	info := NodeInfo(base, node)
-	return &Code{Code: code, Expires: expires, URL: base, Node: &info}, nil
+	return &Code{Code: code, Expires: expires, URL: base, Node: &info}
 }
 
 // NodeInfo describes a node hosted at the agent URL base.
@@ -415,15 +418,15 @@ func (s *Service) updateNode(ctx context.Context, node store.Node, req UpdateReq
 		return err
 	}
 	var resp UpdateResult
+	var err error
 	if req.Rotate {
-		code, err := s.nodeCode(ctx, node, true)
-		if err != nil {
-			return nil, undo(err)
-		}
-		code.Advertised = advertised
-		resp.Code = code
+		code, expires := auth.NewCode(), time.Now().Add(auth.CodeTTL)
+		err = s.deps.Store.UpdateNodeWithCode(ctx, prev, node, auth.NormalizeCode(code), expires)
+		resp.Code = s.codeOf(node, code, expires)
+		resp.Code.Advertised = advertised
+	} else {
+		err = s.deps.Store.UpdateNode(ctx, prev, node)
 	}
-	err := s.deps.Store.UpdateNode(ctx, prev, node)
 	if errors.Is(err, store.ErrChanged) {
 		return nil, undo(agenterr.Conflictf("%s changed while it was updated; try again", node.ID))
 	}
@@ -461,8 +464,8 @@ func (s *Service) Remove(ctx context.Context, name string) (*RemoveResult, error
 		return resp, s.deps.Store.RevokeCredentials(ctx, name)
 	}
 	endRemoval := s.beginRemoval(name)
+	defer endRemoval()
 	warnings, err := s.deletePairing(ctx, name)
-	endRemoval()
 	if err != nil {
 		return nil, err
 	}
@@ -474,7 +477,7 @@ func (s *Service) Remove(ctx context.Context, name string) (*RemoveResult, error
 		}
 		if s.deps.Ads != nil {
 			if err := s.deps.Ads.Withdraw(name); err != nil {
-				return nil, fmt.Errorf("withdrawing the advertisement of %s: %w", name, err)
+				resp.Warnings = append(resp.Warnings, fmt.Sprintf("withdrawing the advertisement of %s: %v", name, err))
 			}
 		}
 	}
@@ -555,9 +558,10 @@ func existing(dir string) ([]string, error) {
 	return []string{dir}, nil
 }
 
-// beginRemoval makes [Service.Redeem] refuse the codes of the pairing name
-// until the returned function is called, so no credential is issued while
-// the pairing's users are stopped and its homes deleted.
+// beginRemoval makes [Service.Redeem] refuse the codes of the pairing name,
+// and [Service.Invite] refuse the name, until the returned function is
+// called, so no credential or new node is issued while the pairing's users
+// are stopped, its homes deleted and its advertisement withdrawn.
 func (s *Service) beginRemoval(name string) (end func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

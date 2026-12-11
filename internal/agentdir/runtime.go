@@ -48,8 +48,7 @@ func NewRuntime(d Dir, cfg *Config, secrets Secrets) *Runtime {
 
 // Config returns a copy of the config in use.
 func (r *Runtime) Config() *Config {
-	c := *r.cur.Load().cfg
-	return &c
+	return r.cur.Load().cfg.Clone()
 }
 
 // Secrets are the secrets in use. Callers must not change them.
@@ -62,14 +61,14 @@ func (r *Runtime) Update(fn func(*Config) error) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cur := r.cur.Load()
-	next := *cur.cfg
-	if err := fn(&next); err != nil {
+	next := cur.cfg.Clone()
+	if err := fn(next); err != nil {
 		return err
 	}
 	if err := r.dir.UpdateConfig(fn); err != nil {
 		return err
 	}
-	r.cur.Store(&runtimeState{cfg: &next, secrets: cur.secrets})
+	r.cur.Store(&runtimeState{cfg: next, secrets: cur.secrets})
 	return nil
 }
 
@@ -90,9 +89,9 @@ func (r *Runtime) UpdateSandbox(fn func(*Config) error) error {
 		return err
 	}
 	cur := r.cur.Load()
-	next := *cur.cfg
+	next := cur.cfg.Clone()
 	next.Policy.Sandbox = loadedRules(saved, next.Secrets)
-	r.cur.Store(&runtimeState{cfg: &next, secrets: cur.secrets})
+	r.cur.Store(&runtimeState{cfg: next, secrets: cur.secrets})
 	return nil
 }
 
@@ -106,9 +105,9 @@ func (r *Runtime) Reload() error {
 		return err
 	}
 	cur := r.cur.Load()
-	next := *cur.cfg
-	CopyLive(&next, saved)
-	r.cur.Store(&runtimeState{cfg: &next, secrets: cur.secrets})
+	next := cur.cfg.Clone()
+	CopyLive(next, saved)
+	r.cur.Store(&runtimeState{cfg: next, secrets: cur.secrets})
 	return nil
 }
 

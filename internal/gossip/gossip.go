@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -161,10 +162,15 @@ func Open(path, self string) (*Table, error) {
 func (t *Table) SetClock(now func() time.Time) { t.now = now }
 
 // save writes the table. t.mu is held.
-func (t *Table) save() error {
-	list := make([]stored, 0, len(t.entries))
-	for _, k := range sortedKeys(t.entries) {
-		list = append(list, stored{Entry: t.entries[k], Direct: t.direct[k]})
+func (t *Table) save() error { return t.commit(t.entries, t.direct) }
+
+// commit writes entries and direct as the table, and uses them once they
+// are saved, so that a failed write leaves the table as it was. t.mu is
+// held.
+func (t *Table) commit(entries map[string]Entry, direct map[string]bool) error {
+	list := make([]stored, 0, len(entries))
+	for _, k := range sortedKeys(entries) {
+		list = append(list, stored{Entry: entries[k], Direct: direct[k]})
 	}
 	data, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
@@ -173,6 +179,7 @@ func (t *Table) save() error {
 	if err := fsutil.WriteAtomic(t.path, data, 0o600); err != nil {
 		return err
 	}
+	t.entries, t.direct = entries, direct
 	t.dirty = false
 	return nil
 }
@@ -250,8 +257,9 @@ func (t *Table) Advertise(name, description string) error {
 		return agenterr.Conflictf("this agent already advertises %d pairings, the most it can; stop advertising one with `a2a-serve pair set <name> --advertised=false`", MaxPerHost)
 	}
 	e.Version = t.version(e.Key())
-	t.entries[e.Key()] = e
-	return t.save()
+	next := maps.Clone(t.entries)
+	next[e.Key()] = e
+	return t.commit(next, t.direct)
 }
 
 // Withdraw marks an entry of this agent as removed. It is a no-op for
@@ -265,8 +273,9 @@ func (t *Table) Withdraw(name string) error {
 		return nil
 	}
 	e.Removed, e.Version, e.Expires = true, t.version(key), t.now().Add(TTL)
-	t.entries[key] = e
-	return t.save()
+	next := maps.Clone(t.entries)
+	next[key] = e
+	return t.commit(next, t.direct)
 }
 
 // Own returns the names this agent advertises.
@@ -295,18 +304,19 @@ func (t *Table) Renew() error {
 	defer t.mu.Unlock()
 	changed := false
 	now := t.now()
+	next := maps.Clone(t.entries)
 	for k, e := range t.entries {
 		if e.Host != t.self || e.Removed || now.Sub(time.Unix(0, e.Version)) < Refresh {
 			continue
 		}
 		e.Version, e.Expires = t.version(k), now.Add(TTL)
-		t.entries[k] = e
+		next[k] = e
 		changed = true
 	}
 	if !changed {
 		return nil
 	}
-	return t.save()
+	return t.commit(next, t.direct)
 }
 
 // Expire drops the entries nobody refreshed within TTL.
@@ -314,17 +324,18 @@ func (t *Table) Expire() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	changed := false
+	entries, direct := maps.Clone(t.entries), maps.Clone(t.direct)
 	for k, e := range t.entries {
 		if t.now().After(e.Expires) {
-			delete(t.entries, k)
-			delete(t.direct, k)
+			delete(entries, k)
+			delete(direct, k)
 			changed = true
 		}
 	}
 	if !changed {
 		return nil
 	}
-	return t.save()
+	return t.commit(entries, direct)
 }
 
 // Live returns the entries of other agents which are advertised, by key.

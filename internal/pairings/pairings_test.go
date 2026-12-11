@@ -705,6 +705,41 @@ func TestUpdateNodeRestoresAdvertisementWhenNodeChangedMeanwhile(t *testing.T) {
 	}
 }
 
+func TestUpdateNodeRotateOfNodeChangedMeanwhileKeepsPendingCode(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ads := &flakyAds{Advertiser: fakeAds{}}
+	s := newService(t, withAds(ads))
+	inv := invite(t, s, InviteRequest{Name: "grok", Webhook: "https://example.com/hook"})
+	ads.onAdvertise = func() {
+		ads.onAdvertise = nil
+		node, err := s.deps.Store.Node(ctx, "grok")
+		if err != nil {
+			t.Errorf("Node() error = %v", err)
+			return
+		}
+		next := node
+		next.Webhook = "https://example.com/other"
+		if err := s.deps.Store.UpdateNode(ctx, node, next); err != nil {
+			t.Errorf("UpdateNode() error = %v", err)
+		}
+	}
+	on := true
+
+	_, err := s.Update(ctx, "grok", UpdateRequest{Rotate: true, Advertised: &on})
+
+	if kindOf(err) != Conflict {
+		t.Fatalf("s.Update() of a node changed meanwhile error = %v, want conflict", err)
+	}
+	codes, err := s.deps.Store.PendingCodes(ctx)
+	if err != nil {
+		t.Fatalf("PendingCodes() error = %v", err)
+	}
+	if got := codes["grok"]; len(got) != 1 || !got[0].Expires.Equal(inv.Expires) {
+		t.Fatalf("PendingCodes()[grok] after the failed rotation = %+v, want only the invitation's code expiring at %v", got, inv.Expires)
+	}
+}
+
 func TestUpdateNodeNotifiesChange(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -723,7 +758,7 @@ func TestUpdateNodeNotifiesChange(t *testing.T) {
 	}
 }
 
-func TestRemoveNodeNotifiesChangeWhenWithdrawFails(t *testing.T) {
+func TestRemoveNodeWarnsWhenWithdrawFails(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	ads := &flakyAds{Advertiser: fakeAds{}}
@@ -734,13 +769,37 @@ func TestRemoveNodeNotifiesChangeWhenWithdrawFails(t *testing.T) {
 	ads.withdrawErr = errors.New("saving the table")
 	*changes = 0
 
-	_, err := s.Remove(ctx, "grok")
+	got, err := s.Remove(ctx, "grok")
 
-	if err == nil {
-		t.Fatalf("s.Remove() with a failing withdrawal error = nil, want error")
+	if err != nil {
+		t.Fatalf("s.Remove() with a failing withdrawal error = %v, want nil", err)
+	}
+	if len(got.Warnings) != 1 {
+		t.Fatalf("s.Remove() warnings = %q, want one for the withdrawal", got.Warnings)
 	}
 	if *changes != 1 {
 		t.Fatalf("Changed called %d times after the removal, want 1", *changes)
+	}
+}
+
+func TestInviteRefusesNodeBeingRemoved(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	var s *Service
+	var inviteErr error
+	s = newService(t, func(d *Deps) {
+		d.Forget = func(id string) {
+			_, inviteErr = s.Invite(ctx, InviteRequest{Name: id, Webhook: "https://example.com/new"})
+		}
+	})
+	invite(t, s, InviteRequest{Name: "grok", Webhook: "https://example.com/hook"})
+
+	if _, err := s.Remove(ctx, "grok"); err != nil {
+		t.Fatalf("s.Remove() error = %v", err)
+	}
+
+	if kindOf(inviteErr) != Conflict {
+		t.Fatalf("s.Invite() during the removal error = %v, want conflict", inviteErr)
 	}
 }
 

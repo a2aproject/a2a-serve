@@ -619,6 +619,41 @@ model: m
 	}
 }
 
+func TestMergeConfigDropsRemovedMessengerWithUnknownKeys(t *testing.T) {
+	t.Parallel()
+	const old = `name: coder
+agent: opencode
+messengers:
+    email:
+        address: agent@example.com
+        future: true
+    telegram:
+        token: secret:TG
+`
+	cfg, err := ParseConfig([]byte(old))
+	if err != nil {
+		t.Fatalf("ParseConfig() error = %v", err)
+	}
+	if err := cfg.SetMessenger(MessengerEmail, "", nil); err != nil {
+		t.Fatalf("SetMessenger() error = %v", err)
+	}
+
+	merged, err := MergeConfig([]byte(old), cfg)
+	if err != nil {
+		t.Fatalf("MergeConfig() error = %v", err)
+	}
+
+	const want = `name: coder
+agent: opencode
+messengers:
+    telegram:
+        token: secret:TG
+`
+	if diff := cmp.Diff(want, string(merged)); diff != "" {
+		t.Fatalf("MergeConfig() wrong file (-want +got) diff = %s", diff)
+	}
+}
+
 func TestParseConfigSnakeCaseKeys(t *testing.T) {
 	t.Parallel()
 	data := `agent: opencode

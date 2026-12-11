@@ -75,6 +75,7 @@ Each entry gives the finding and the reason it was dropped. Locations refer to c
 - **The retry state of a refused recurring schedule lives in memory, so a restart drops it** (from the review at `cb010cd`). The failure stays recorded as the schedule's last error, and the next run retries.
 - **The SLIM node readiness check passes if another process already listens on its port** (from the review at `cb010cd`: `internal/relay/slimbackend/backend.go`). It needs a port race right at start.
 - **`stop` during the restart gap of a crash-looping service prints "not running"** (from the review at `cb010cd`). It's rare, and the fix of #565 that stops through the service manager covers it.
+- **The gossip table writes its file, with `fsync`, while it holds its lock** (from #712: `internal/gossip/gossip.go`, `Table.commit`). Readers wait for one atomic write of a small file. Since #712 a failed write leaves the table unchanged; writing outside the lock needs the writes ordered against merges that change the table meanwhile.
 
 - **A running agent on a network provider sends a new description to the network only at its next start** (from #564). `config set --description` reports the description as waiting for a restart. A provider protocol method that updates the description is deferred.
 

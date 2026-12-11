@@ -56,12 +56,17 @@ func FileArtifact(path string) (*a2a.Artifact, error) {
 func ContentKey(taskID string, ev Event) string {
 	h := sha256.New()
 	h.Write(fmt.Appendf(nil, "%s\x00%s\x00%s", taskID, ev.State, ev.Text))
-	for _, a := range ev.Artifacts {
-		h.Write(fmt.Appendf(nil, "\x00%s", a.Name))
-		for _, p := range a.Parts {
-			h.Write(fmt.Appendf(nil, "\x00%s\x00%s\x00", p.Filename, p.Text()))
-			h.Write(p.Raw())
+	hashParts := func(parts []*a2a.Part) {
+		for _, p := range parts {
+			raw := p.Raw()
+			h.Write(fmt.Appendf(nil, "\x00%q\x00%q\x00%q\x00%q\x00%v\x00%d\x00", p.Filename, p.MediaType, p.Text(), p.URL(), p.Data(), len(raw)))
+			h.Write(raw)
 		}
+	}
+	hashParts(ev.Parts)
+	for _, a := range ev.Artifacts {
+		h.Write(fmt.Appendf(nil, "\x01%s", a.Name))
+		hashParts(a.Parts)
 	}
 	return "auto-" + hex.EncodeToString(h.Sum(nil))[:32]
 }

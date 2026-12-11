@@ -316,6 +316,7 @@ func (s *Server) forgetStorageNote(home string) {
 	s.instructionsMu.Lock()
 	defer s.instructionsMu.Unlock()
 	delete(s.storageNotes, home)
+	delete(s.instructionsWritten, home)
 }
 
 // unusedWorkspaceTTL is how long the private workspace of a user without

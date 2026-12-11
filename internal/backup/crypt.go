@@ -179,9 +179,11 @@ func (d *decryptReader) next() error {
 	}
 	last := n < len(chunk)
 	if !last {
-		if _, err := d.r.Peek(1); errors.Is(err, io.EOF) {
-			last = true
+		_, err := d.r.Peek(1)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
 		}
+		last = errors.Is(err, io.EOF)
 	}
 	out, err := d.aead.Open(chunk[:0], nonce(d.prefix, d.i, last), chunk[:n], nil)
 	if err != nil {

@@ -958,6 +958,11 @@ func mergeMapping(dst, src *yaml.Node, t reflect.Type) {
 			continue
 		}
 		next, set := values[k.Value]
+		if !set && ft.Kind() == reflect.Pointer {
+			// A nil pointer is removed with its unknown keys, which would
+			// otherwise decode as a new empty struct.
+			continue
+		}
 		if !set {
 			// An empty struct is omitted, but its unknown keys stay.
 			next = &yaml.Node{Kind: yaml.MappingNode}
@@ -1029,6 +1034,7 @@ func (c *Config) Clone() *Config {
 	out.Env = slices.Clone(c.Env)
 	out.Approvals.Allow = slices.Clone(c.Approvals.Allow)
 	out.Approvals.Deny = slices.Clone(c.Approvals.Deny)
+	out.Approvals.RemovedApprovers = slices.Clone(c.Approvals.RemovedApprovers)
 	out.Policy = c.Policy.clone()
 	out.MCP.Disabled = slices.Clone(c.MCP.Disabled)
 	out.Card = c.Card.clone()

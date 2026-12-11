@@ -97,3 +97,23 @@ func TestDecryptFails(t *testing.T) {
 		t.Fatalf("Decrypt() with the wrong key error = %v, want %v", err, ErrWrongKey)
 	}
 }
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestDecryptReportsReadErrorAfterFullChunk(t *testing.T) {
+	t.Parallel()
+	errRead := errors.New("connection reset")
+	enc := encrypt(t, bytes.Repeat([]byte("a"), chunkSize), "passphrase")
+	r, err := Decrypt(io.MultiReader(bytes.NewReader(enc), failingReader{errRead}), "passphrase")
+	if err != nil {
+		t.Fatalf("Decrypt() error = %v", err)
+	}
+
+	_, err = io.ReadAll(r)
+
+	if !errors.Is(err, errRead) {
+		t.Fatalf("Read() of a snapshot whose source fails error = %v, want %v", err, errRead)
+	}
+}
