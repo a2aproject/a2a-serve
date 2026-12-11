@@ -256,6 +256,10 @@ func TestOutbound(t *testing.T) {
 			http.Error(w, "Service listener closed", http.StatusServiceUnavailable)
 			return
 		}
+		if loc := r.URL.Query().Get("redirect"); loc != "" {
+			http.Redirect(w, r, loc, http.StatusTemporaryRedirect)
+			return
+		}
 		if _, err := io.WriteString(w, "hello"); err != nil {
 			t.Errorf("writing: %v", err)
 		}
@@ -280,6 +284,10 @@ func TestOutbound(t *testing.T) {
 		{name: "request goes unchanged", url: "http://agentmesh.local/mesh/p2/a2a/anna/hello?x=1", wantStatus: http.StatusOK, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p2/a2a/anna/hello", Query: "x=1", Header: "kept"}},
 		{name: "unavailable agent passes", url: "http://agentmesh.local/mesh/p3/a2a/gone", wantStatus: http.StatusServiceUnavailable, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p3/a2a/gone", Header: "kept"}},
 		{name: "other host", url: "http://example.com/", wantStatus: http.StatusBadGateway},
+		{name: "redirect on the relay passes", url: "http://agentmesh.local/mesh/p2/a2a/anna?redirect=/mesh/p2/a2a/anna/v2", wantStatus: http.StatusTemporaryRedirect, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p2/a2a/anna", Query: "redirect=/mesh/p2/a2a/anna/v2", Header: "kept"}},
+		{name: "redirect to loopback", url: "http://agentmesh.local/mesh/p2/a2a/anna?redirect=http://127.0.0.1:8080/", wantStatus: http.StatusBadGateway, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p2/a2a/anna", Query: "redirect=http://127.0.0.1:8080/", Header: "kept"}},
+		{name: "redirect to metadata", url: "http://agentmesh.local/mesh/p2/a2a/anna?redirect=http://169.254.169.254/", wantStatus: http.StatusBadGateway, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p2/a2a/anna", Query: "redirect=http://169.254.169.254/", Header: "kept"}},
+		{name: "redirect to https", url: "http://agentmesh.local/mesh/p2/a2a/anna?redirect=https://agentmesh.local/", wantStatus: http.StatusBadGateway, wantSeen: &seen{Host: "agentmesh.local", Path: "/mesh/p2/a2a/anna", Query: "redirect=https://agentmesh.local/", Header: "kept"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -289,19 +297,18 @@ func TestOutbound(t *testing.T) {
 
 			a.Outbound().ServeHTTP(rec, req)
 
+			if tc.wantSeen != nil {
+				select {
+				case s := <-got:
+					if diff := cmp.Diff(*tc.wantSeen, s); diff != "" {
+						t.Fatalf("Outbound() request at the agent wrong result (-want +got) diff = %s", diff)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("Outbound() sent nothing to the agent")
+				}
+			}
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("Outbound() status = %d, want %d", rec.Code, tc.wantStatus)
-			}
-			if tc.wantSeen == nil {
-				return
-			}
-			select {
-			case s := <-got:
-				if diff := cmp.Diff(*tc.wantSeen, s); diff != "" {
-					t.Fatalf("Outbound() request at the agent wrong result (-want +got) diff = %s", diff)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("Outbound() sent nothing to the agent")
 			}
 		})
 	}

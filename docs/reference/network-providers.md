@@ -66,7 +66,9 @@ Each value is printable UTF-8 of at most 512 bytes, and the header is at most 40
 
 ## Outbound connections
 
-The provider serves HTTP on `connect_socket`. The server sends `CONNECT <host>:<port> HTTP/1.1` with `Proxy-Authorization: Bearer <connect_token>`. Answer `407` to a wrong token. Otherwise answer `200`, and the tunnel then carries the server's HTTP/1.1 requests for `http://<host>/...`, one of the `hosts` of `describe`. A plain `502` or `503` response tells the server the agent doesn't answer. A provider that forwards the requests unchanged has nothing more to do. One that turns them into another binding answers `GET` on an agent's URL, and on `/.well-known/agent-card.json` under it, with the agent's card.
+The provider serves HTTP on `connect_socket`. The server sends `CONNECT <host>:<port> HTTP/1.1` with `Proxy-Authorization: Bearer <connect_token>`. Answer `407` to a wrong token. Otherwise answer `200`, and the tunnel then carries the server's HTTP/1.1 requests for `http://<host>/...`, one of the `hosts` of `describe`. A plain `502` or `503` response tells the server the agent doesn't answer. A provider that forwards the requests unchanged has nothing more to do. One that turns them into another binding answers `GET` on an agent's URL, and on `/.well-known/agent-card.json` under it, with the agent's card. The card's interfaces have to be URLs on the provider's hosts. The binding carries the `Authorization`, `X-A2A-Serve-Hops` and `X-A2A-Serve-Caller` headers to the agent called, whose provider passes them on to its server.
+
+The server sends requests only to the provider's hosts. It refuses other URLs, also in redirects and card interfaces.
 
 ## Conformance
 

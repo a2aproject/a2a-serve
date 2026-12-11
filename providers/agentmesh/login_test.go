@@ -234,6 +234,56 @@ func TestRelayLoginErrors(t *testing.T) {
 	}
 }
 
+func TestRelayLoginRefusesALoopbackIdentityProviderOfAnHTTPSRelay(t *testing.T) {
+	t.Parallel()
+	var idpHits atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idpHits.Add(1)
+	}))
+	t.Cleanup(idp.Close)
+	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-protobuf")
+		if _, err := w.Write(encodeControlPlaneInfo(idp.URL, "mesh-client", "mesh")); err != nil {
+			t.Errorf("writing /info: %v", err)
+		}
+	}))
+	t.Cleanup(relay.Close)
+	l := &relayLogin{RelayURL: relay.URL, StateDir: t.TempDir(), HTTP: relay.Client(), Poll: time.Millisecond}
+
+	if _, err := l.Token(t.Context()); err == nil {
+		t.Fatal("relayLogin.Token() error = nil, want an error for an identity provider over http")
+	}
+	if n := idpHits.Load(); n != 0 {
+		t.Fatalf("requests at the identity provider = %d, want 0", n)
+	}
+}
+
+func TestRelayClientRefusesARedirectToHTTP(t *testing.T) {
+	t.Parallel()
+	var plainHits atomic.Int32
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits.Add(1)
+	}))
+	t.Cleanup(plain.Close)
+	relay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/token", http.StatusPermanentRedirect)
+	}))
+	t.Cleanup(relay.Close)
+	c := relayClient(relay.URL, 10*time.Second)
+	c.Transport.(*http.Transport).TLSClientConfig = relay.Client().Transport.(*http.Transport).TLSClientConfig
+
+	resp, err := c.Post(relay.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("refresh_token=rt"))
+	if err == nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Errorf("closing: %v", cerr)
+		}
+		t.Fatal("Post() error = nil, want the redirect to http refused")
+	}
+	if n := plainHits.Load(); n != 0 {
+		t.Fatalf("requests over http = %d, want 0", n)
+	}
+}
+
 func TestRelayLoginRenewsWithTheRefreshToken(t *testing.T) {
 	t.Parallel()
 	token := fakeIDToken(t, map[string]any{"email": "ben@example.com", "email_verified": true})

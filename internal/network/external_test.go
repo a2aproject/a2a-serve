@@ -20,9 +20,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -389,5 +392,61 @@ func TestSanitize(t *testing.T) {
 	}
 	if got := Sanitize("abcdef", 3); got != "abc…" {
 		t.Fatalf("Sanitize() = %q, want abc…", got)
+	}
+}
+
+func TestExternalKeepsRequestsOnTheNetwork(t *testing.T) {
+	t.Parallel()
+	var hostHits atomic.Int32
+	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hostHits.Add(1)
+	}))
+	t.Cleanup(host.Close)
+	dir := testutil.ShortTempDir(t)
+	coder := startLoopnet(t, "loopnet://"+dir, "coder", false)
+	reviewer := startLoopnet(t, "loopnet://"+dir, "reviewer", false)
+	serveWhoAmI(t, reviewer)
+	ln, _, err := coder.ListenPrivate(t.Context())
+	if err != nil {
+		t.Fatalf("ListenPrivate() error = %v", err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, host.URL+"/metadata", http.StatusTemporaryRedirect)
+	})}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve() error = %v", err)
+		}
+	}()
+	t.Cleanup(func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("Server.Close() error = %v", err)
+		}
+	})
+
+	tests := []struct {
+		name string
+		url  string
+	}{
+		{name: "host off the network", url: host.URL + "/metadata"},
+		{name: "redirect off the network", url: "http://loopnet.local/coder/redirect"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := reviewer.HTTPClient()
+			c.Timeout = 10 * time.Second
+			resp, err := c.Post(tc.url, "application/json", strings.NewReader("{}"))
+			if err == nil {
+				if cerr := resp.Body.Close(); cerr != nil {
+					t.Errorf("closing: %v", cerr)
+				}
+			}
+			if !errors.Is(err, ErrOffNetwork) {
+				t.Fatalf("Post(%s) error = %v, want %v", tc.url, err, ErrOffNetwork)
+			}
+		})
+	}
+	if n := hostHits.Load(); n != 0 {
+		t.Fatalf("requests at the host off the network = %d, want 0", n)
 	}
 }

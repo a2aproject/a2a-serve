@@ -126,6 +126,10 @@ func TokenProblem(stateDir string) (problem, fix string, err error) {
 // network which doesn't answer, such as one that is stopped or restarting.
 var ErrPeerUnavailable = errors.New("the agent doesn't answer on the network: it is stopped or restarting; try again later, or check `a2a-serve peers`")
 
+// ErrOffNetwork is the error of a request through a network provider's
+// client to a URL that isn't on its network.
+var ErrOffNetwork = errors.New("the network provider reaches only agents on its network")
+
 // checkPeerResponse turns the plain 502 and 503 responses with which a
 // network reports an agent that doesn't answer into [ErrPeerUnavailable].
 // Agent servers answer errors in JSON, which pass.

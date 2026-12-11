@@ -16,3 +16,7 @@ release supports a2a-go v2.7.
 The generated client stubs in `a2apb/v1` passed a negative timeout to the
 bindings when the context's deadline had already passed, which panics. They
 return `context.DeadlineExceeded` instead.
+
+The client in `a2aslimrpc/v1` ignored the service params of each call. It
+sends them as SLIMRPC metadata, with lowercase keys, so that headers such as
+`Authorization` reach the server.

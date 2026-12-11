@@ -17,18 +17,58 @@ package main
 import (
 	"context"
 	"iter"
+	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	slim_rpc "github.com/agntcy/slim-bindings-go/v3/slim_rpc"
+
+	"github.com/a2aproject/a2a-serve/internal/hops"
 )
 
-// forwarder serves A2A requests by sending them on, with params, with a
-// transport that open returns for each request. release is called once the
-// request is done, after the last event of a stream.
+// forwarder serves A2A requests by sending them on, with the params that
+// params returns for the request, with a transport that open returns for
+// each request. release is called once the request is done, after the last
+// event of a stream.
 type forwarder struct {
 	open   func(ctx context.Context) (t a2aclient.Transport, release func(), err error)
-	params a2aclient.ServiceParams
+	params func(ctx context.Context) a2aclient.ServiceParams
+}
+
+// callHeaders are the headers of a2a-serve agents calling each other that
+// the provider carries over SLIM: the caller's token, the hop count that
+// ends loops of agents, and the person a call is for.
+var callHeaders = []string{"Authorization", hops.Header, "X-A2A-Serve-Caller"}
+
+// outboundParams returns the call headers of the server's request.
+func outboundParams(ctx context.Context) a2aclient.ServiceParams {
+	cc, ok := a2asrv.CallContextFrom(ctx)
+	if !ok {
+		return nil
+	}
+	params := a2aclient.ServiceParams{}
+	for _, k := range callHeaders {
+		if v, ok := cc.ServiceParams().Get(k); ok {
+			params[k] = v
+		}
+	}
+	return params
+}
+
+// inboundParams returns the params of a SLIMRPC call for the server: the
+// A2A version SLIM callers speak, and the call headers in its metadata.
+func inboundParams(ctx context.Context) a2aclient.ServiceParams {
+	params := a2aclient.ServiceParams{a2a.SvcParamVersion: {string(a2a.Version)}}
+	md, _ := slim_rpc.MetadataFromContext(ctx)
+	for mk, v := range md {
+		for _, k := range callHeaders {
+			if strings.EqualFold(mk, k) {
+				params[k] = []string{v}
+			}
+		}
+	}
+	return params
 }
 
 var _ a2asrv.RequestHandler = (*forwarder)(nil)
@@ -40,7 +80,7 @@ func unary[Req, Resp any](ctx context.Context, f *forwarder, req Req, call func(
 		return zero, err
 	}
 	defer release()
-	return call(t, ctx, f.params, req)
+	return call(t, ctx, f.params(ctx), req)
 }
 
 func stream[Req any](ctx context.Context, f *forwarder, req Req, call func(a2aclient.Transport, context.Context, a2aclient.ServiceParams, Req) iter.Seq2[a2a.Event, error]) iter.Seq2[a2a.Event, error] {
@@ -51,7 +91,7 @@ func stream[Req any](ctx context.Context, f *forwarder, req Req, call func(a2acl
 			return
 		}
 		defer release()
-		for ev, err := range call(t, ctx, f.params, req) {
+		for ev, err := range call(t, ctx, f.params(ctx), req) {
 			if !yield(ev, err) || err != nil {
 				return
 			}

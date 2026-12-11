@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -303,6 +304,7 @@ func (a *agentMesh) Outbound() http.Handler {
 			}
 			return srv.HTTPClient().Transport.RoundTrip(r)
 		}),
+		ModifyResponse: checkRedirect,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(hostname(r.Host), agentMeshHost) {
@@ -318,6 +320,24 @@ func (a *agentMesh) Outbound() http.Handler {
 }
 
 var errNotJoined = errors.New("not connected to the relay")
+
+// checkRedirect refuses a redirect off the relay. The peer picks it, and
+// the server would follow it from the host.
+func checkRedirect(resp *http.Response) error {
+	raw := resp.Header.Get("Location")
+	if raw == "" {
+		return nil
+	}
+	ref, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("the agent sent an invalid redirect: %w", err)
+	}
+	loc := (&url.URL{Scheme: "http", Host: agentMeshHost, Path: "/"}).ResolveReference(ref)
+	if loc.Scheme != "http" || !strings.EqualFold(loc.Host, agentMeshHost) {
+		return errors.New("the agent sent a redirect off the relay")
+	}
+	return nil
+}
 
 func hostname(hostport string) string {
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
