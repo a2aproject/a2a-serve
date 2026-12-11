@@ -21,6 +21,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -245,5 +246,23 @@ func TestRelayStatePermissionsFix(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o700 {
 		t.Fatalf("state directory mode after the fix = %v, want 0700", info.Mode().Perm())
+	}
+}
+
+func TestRelayConfigShowsRedirectURI(t *testing.T) {
+	t.Parallel()
+	d := newTestRelayDir(t, "https://relay.example.com")
+	if _, err := d.SaveSettings(relaydir.Settings{AllowEmails: []string{"*@example.com"}, GoogleClientID: "app", GoogleClientSecret: "gsecret"}); err != nil {
+		t.Fatal(err)
+	}
+	env := newFakeMachine(t).Env()
+
+	var out strings.Builder
+	if err := Render(&out, relayChecks(context.Background(), env, RelayOptions{Dir: d})); err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+
+	if want := "https://relay.example.com/a2a-serve/signin/callback"; !strings.Contains(out.String(), want) {
+		t.Fatalf("Render() = %q, want it to contain %q", out.String(), want)
 	}
 }

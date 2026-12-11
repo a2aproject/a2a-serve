@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -26,6 +27,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/a2aproject/a2a-serve/internal/agenterr"
 )
 
 // FetchTimeout bounds a fetch of a git source.
@@ -133,11 +136,14 @@ func (f Fetcher) Fetch(ctx context.Context, src Source, workDir string) (*Fetche
 
 func checkDir(dir, name string) error {
 	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return agenterr.Invalidf("recipe %s doesn't exist", name)
+	}
 	if err != nil {
 		return fmt.Errorf("recipe %s: %w", name, err)
 	}
 	if !fi.IsDir() {
-		return fmt.Errorf("recipe %s is not a directory", name)
+		return agenterr.Invalidf("recipe %s is not a directory", name)
 	}
 	return nil
 }

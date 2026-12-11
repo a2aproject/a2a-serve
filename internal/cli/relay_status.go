@@ -99,14 +99,14 @@ func localRelayStatus(d relaydir.Dir, st *relayStatus) error {
 	}
 	b := relayBackendOf(conf)
 	st.Pinned = b.pinned()
-	if b.id != relaydir.BackendAgentMesh {
-		return nil
-	}
 	if st.URL == "" {
 		st.URL = conf.URL
 		if conf.Tunnel != "" {
 			st.URL = "(a new " + conf.Tunnel + " quick tunnel URL on every start)"
 		}
+	}
+	if b.id != relaydir.BackendAgentMesh {
+		return nil
 	}
 	if st.DataVersion, err = d.RecordedVersion(); err != nil {
 		return err

@@ -17,6 +17,7 @@ package agentsrv
 import (
 	"fmt"
 	"iter"
+	"maps"
 	"slices"
 	"strings"
 
@@ -28,8 +29,8 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/question"
 )
 
-// refusedReplyKey is the part metadata which marks the note of a status
-// message that refuses a reply to its question.
+// refusedReplyKey is the part metadata which holds the note that leads the
+// text of a status message that refuses a reply to its question.
 const refusedReplyKey = "a2a-serve/refused-reply"
 
 // maxQuotedReply limits how much of a refused reply its note repeats.
@@ -75,21 +76,21 @@ func askAgain(ev *a2a.TaskStatusUpdateEvent) iter.Seq2[a2a.Event, error] {
 
 // refusal is the status update of refuseReply.
 func refusal(execCtx *a2asrv.ExecutorContext, q *question.Question) *a2a.TaskStatusUpdateEvent {
-	ids := optionIDs(q)
+	replies := q.Replies()
 	// A misheard transcript could approve a tool call, so voice notes aren't
 	// transcribed for these questions.
 	if audioParts(execCtx.Message) > 0 {
-		return reask(execCtx, fmt.Sprintf("A voice note can't answer this question, so it still waits for an answer. Reply with one of: %s.\n", strings.Join(ids, ", ")))
+		return reask(execCtx, fmt.Sprintf("A voice note can't answer this question, so it still waits for an answer. Reply with one of: %s.\n", replies))
 	}
 	reply, ok := replyText(execCtx.Message)
 	if !ok {
-		return reask(execCtx, fmt.Sprintf("I couldn't use the reply: its data has no \"option\" field, so the question still waits for an answer. Reply with one of: %s.\n", strings.Join(ids, ", ")))
+		return reask(execCtx, fmt.Sprintf("I couldn't use the reply: its data has no \"option\" field, so the question still waits for an answer. Reply with one of: %s.\n", replies))
 	}
 	quoted := []rune(reply)
 	if len(quoted) > maxQuotedReply {
 		quoted = append(quoted[:maxQuotedReply], '…')
 	}
-	return reask(execCtx, fmt.Sprintf("I couldn't use the reply %q: it isn't one of the options, so the question still waits for an answer. Reply with one of: %s.\n", string(quoted), strings.Join(ids, ", ")))
+	return reask(execCtx, fmt.Sprintf("I couldn't use the reply %q: it isn't one of the options, so the question still waits for an answer. Reply with one of: %s.\n", string(quoted), replies))
 }
 
 // otherQuestionNote returns the note that refuses a reply to the question
@@ -104,7 +105,7 @@ func otherQuestionNote(execCtx *a2asrv.ExecutorContext) (string, bool) {
 		return "", false
 	}
 	ref := question.ReplyRef(execCtx.Message)
-	replies := "Reply with one of: " + strings.Join(optionIDs(q), ", ") + ".\n"
+	replies := "Reply with one of: " + q.Replies() + ".\n"
 	switch q.Check(ref) {
 	case question.Earlier:
 		return fmt.Sprintf("I couldn't use the reply: it answers question %d of this task, which was already answered. This is question %d, and it still waits for an answer. %s", ref.Seq, q.Seq, replies), true
@@ -116,14 +117,6 @@ func otherQuestionNote(execCtx *a2asrv.ExecutorContext) (string, bool) {
 		return "I couldn't use the reply: its \"seq\" isn't a question number, so the question still waits for an answer. " + replies, true
 	}
 	return "", false
-}
-
-func optionIDs(q *question.Question) []string {
-	ids := make([]string, len(q.Options))
-	for i, o := range q.Options {
-		ids[i] = o.ID
-	}
-	return ids
 }
 
 // replyText is what a refusal quotes of a reply: its text, or else the
@@ -150,14 +143,37 @@ func replyText(msg *a2a.Message) (string, bool) {
 // reask is the status update that asks the question of the stored task
 // again, after a note.
 func reask(execCtx *a2asrv.ExecutorContext, text string) *a2a.TaskStatusUpdateEvent {
-	note := a2a.NewTextPart(text)
-	note.Metadata = map[string]any{refusedReplyKey: true}
 	asked := execCtx.StoredTask.Status.Message
-	parts := []*a2a.Part{note}
+	var parts []*a2a.Part
+	noted := false
 	for _, p := range asked.Parts {
-		if refused, _ := p.Metadata[refusedReplyKey].(bool); !refused {
-			parts = append(parts, p)
+		// A note in a part of its own, as for a question without text.
+		if refused, _ := p.Metadata[refusedReplyKey].(bool); refused {
+			continue
 		}
+		t := p.Text()
+		if t == "" || noted {
+			parts = append(parts, p)
+			continue
+		}
+		// The note leads the first text part, so that clients which join
+		// parts with spaces don't start the question with one.
+		if prev, ok := p.Metadata[refusedReplyKey].(string); ok {
+			t = strings.TrimPrefix(t, prev)
+		}
+		c := *p
+		c.Content = a2a.Text(text + t)
+		c.Metadata = maps.Clone(p.Metadata)
+		if c.Metadata == nil {
+			c.Metadata = map[string]any{}
+		}
+		c.Metadata[refusedReplyKey] = text
+		parts, noted = append(parts, &c), true
+	}
+	if !noted {
+		note := a2a.NewTextPart(text)
+		note.Metadata = map[string]any{refusedReplyKey: true}
+		parts = append([]*a2a.Part{note}, parts...)
 	}
 	ask := a2a.NewMessage(a2a.MessageRoleAgent, parts...)
 	ask.TaskID, ask.ContextID, ask.Metadata, ask.Extensions = execCtx.TaskID, execCtx.ContextID, asked.Metadata, asked.Extensions

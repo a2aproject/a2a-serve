@@ -17,6 +17,7 @@ package cli
 import (
 	"github.com/spf13/cobra"
 
+	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/localsrv"
 )
 
@@ -41,8 +42,12 @@ func (t *testServerFlags) register(cmd *cobra.Command) {
 	must(cmd.RegisterFlagCompletionFunc("transport", fixedCompletions("rest", "jsonrpc", "grpc")))
 }
 
-func (t *testServerFlags) options(cfg *globalConfig) localsrv.Options {
+// options returns the options of the flags, or a usage error for invalid ones.
+func (t *testServerFlags) options(cfg *globalConfig) (localsrv.Options, error) {
+	if err := t.o.Validate(); err != nil {
+		return localsrv.Options{}, clierr.Usage(err.Error())
+	}
 	o := t.o
 	o.Logger = cfg.logf
-	return o
+	return o, nil
 }

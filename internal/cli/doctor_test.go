@@ -56,3 +56,26 @@ func TestDoctorDirWithoutAgent(t *testing.T) {
 		t.Fatalf("a2a-serve doctor --dir <empty> error = %v, want %v", err, agentdir.ErrNotFound)
 	}
 }
+
+func TestDoctorDeletedConfig(t *testing.T) {
+	t.Parallel()
+	d := newTestAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: agentdir.SandboxLocal})
+	breakConfig(t, d, nil)
+
+	out, err := runCMD(t, "-o", "json", "doctor", "--dir", d.Root)
+
+	var ce *clierr.Error
+	if !errors.As(err, &ce) || ce.Exit != 1 {
+		t.Fatalf("a2a-serve doctor in an agent without config.yaml error = %v, want exit 1", err)
+	}
+	var results []struct {
+		ID, Status, Message, Fix string
+	}
+	if err := json.Unmarshal([]byte(out), &results); err != nil {
+		t.Fatalf("parsing %q error = %v", out, err)
+	}
+	i := slices.IndexFunc(results, func(r struct{ ID, Status, Message, Fix string }) bool { return r.ID == "config" })
+	if i < 0 || results[i].Status != "fail" || results[i].Fix != "a2a-serve start <agent>" {
+		t.Fatalf("a2a-serve doctor -o json = %+v, want the config check failed with a fix that creates config.yaml", results)
+	}
+}

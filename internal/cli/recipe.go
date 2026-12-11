@@ -32,6 +32,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/flagparse"
 	"github.com/a2aproject/a2a-serve/internal/recipe"
+	"github.com/a2aproject/a2a-serve/internal/shellquote"
 	"github.com/a2aproject/a2a-serve/internal/wizard"
 )
 
@@ -305,7 +306,7 @@ func (r *recipeRun) create(ctx context.Context, fetched *recipe.Fetched, rec *re
 	if len(off) > 0 {
 		done += ", with " + strings.Join(off, ", ") + " off"
 	}
-	return r.printf("%s\n  start it with `cd %s && a2a-serve start`\n", done, strings.TrimPrefix(displayPath(target), "."+string(filepath.Separator)))
+	return r.printf("%s\n  start it with `cd %s && a2a-serve start`\n", done, shellquote.Quote(strings.TrimPrefix(displayPath(target), "."+string(filepath.Separator))))
 }
 
 // parent is the directory that holds the new agent.

@@ -96,16 +96,33 @@ func RunScript(ctx context.Context, o Options, s ScriptOptions) error {
 	return ServeScript(ctx, sc, s)
 }
 
-func listen(o Options) (Config, error) {
+// Validate checks the options a test server takes from its flags.
+func (o Options) Validate() error {
+	_, err := o.transport()
+	return err
+}
+
+func (o Options) transport() (a2a.TransportProtocol, error) {
 	if o.Protocol != "latest" && o.Protocol != "0.3" {
-		return Config{}, fmt.Errorf("--protocol must be %q or %q", "latest", "0.3")
+		return "", fmt.Errorf("--protocol must be %q or %q", "latest", "0.3")
+	}
+	if o.Port < 0 || o.Port > 65535 {
+		return "", fmt.Errorf("--port must be between 0 and 65535")
 	}
 	transport, err := flagparse.SingleTransport([]string{o.Transport})
 	if err != nil {
-		return Config{}, err
+		return "", err
 	}
 	if !isBuiltinTransport(transport) {
-		return Config{}, fmt.Errorf("serve %q transport not supported", transport)
+		return "", fmt.Errorf("--transport %q isn't supported; want rest, jsonrpc or grpc", transport)
+	}
+	return transport, nil
+}
+
+func listen(o Options) (Config, error) {
+	transport, err := o.transport()
+	if err != nil {
+		return Config{}, err
 	}
 	listener, err := net.Listen("tcp", net.JoinHostPort(o.Host, fmt.Sprint(o.Port)))
 	if err != nil {

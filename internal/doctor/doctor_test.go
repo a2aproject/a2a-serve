@@ -1149,6 +1149,41 @@ func TestAgentChecks(t *testing.T) {
 	}
 }
 
+func TestEmailMessengerFix(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name  string
+		email agentdir.EmailConfig
+		want  string
+	}{
+		{
+			name:  "password",
+			email: agentdir.EmailConfig{Address: "a@x", IMAP: "imap:993", SMTP: "smtp:465", Password: "pw", TrustedAuthServ: "x"},
+			want:  "a2a-serve messenger add email --email-password -",
+		},
+		{
+			name:  "OAuth",
+			email: agentdir.EmailConfig{Address: "a@x", IMAP: "imap:993", SMTP: "smtp:465", TrustedAuthServ: "x", OAuthTokenURL: "https://login.example.com/token", OAuthClientID: "app", OAuthRefreshToken: "rt"},
+			want:  "a2a-serve messenger add email --email-oauth-refresh-token -",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := newFakeMachine(t)
+			m.messenger = errors.New("authentication failed")
+			cfg := &agentdir.Config{Name: "coder", Harness: "opencode", Sandbox: agentdir.SandboxLocal, Messengers: agentdir.MessengersConfig{Email: &tc.email}}
+			d := newAgent(t, cfg)
+
+			got := messengerChecks(t.Context(), m.Env(), d, cfg)
+
+			if len(got) != 1 || got[0].Fix != tc.want {
+				t.Fatalf("messengerChecks() = %+v, want one result with the fix %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestLeftoverRestoreFix(t *testing.T) {
 	t.Parallel()
 	m := newFakeMachine(t)

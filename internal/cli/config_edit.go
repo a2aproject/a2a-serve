@@ -98,18 +98,18 @@ func editorCommand(getenv func(string) string, terminal bool) ([]string, error) 
 	return argv, nil
 }
 
-// askEditAgain prints why the edit was rejected and, on a terminal, asks
-// whether to edit again.
+// askEditAgain prints why the edit was rejected and asks whether to edit
+// again. Without a terminal it doesn't ask, and the command's error says why.
 func askEditAgain(cfg *globalConfig, invalid error) (bool, error) {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return false, nil
+	}
 	format := "✗ invalid config:\n  %s\n"
 	if errors.Is(invalid, agentctl.ErrConfigChanged) {
 		format = "✗ %s\n"
 	}
 	if _, err := fmt.Fprintf(cfg.stderr(), format, strings.ReplaceAll(invalid.Error(), "\n", "\n  ")); err != nil {
 		return false, err
-	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		return false, nil
 	}
 	if _, err := fmt.Fprint(cfg.stderr(), "Edit again? [Y/n] "); err != nil {
 		return false, err

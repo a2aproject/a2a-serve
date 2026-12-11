@@ -25,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
+	"github.com/a2aproject/a2a-serve/internal/clierr"
 	"github.com/a2aproject/a2a-serve/internal/credstore"
 	"github.com/a2aproject/a2a-serve/internal/recipe"
 	"github.com/a2aproject/a2a-serve/internal/wizard"
@@ -316,16 +317,32 @@ func TestRecipeNotesNormalizedName(t *testing.T) {
 	}
 }
 
+func TestRecipeQuotesStartHint(t *testing.T) {
+	t.Parallel()
+	target := filepath.Join(t.TempDir(), "my agents", "obs")
+	env := map[string]string{"OPENROUTER_API_KEY": "sk-env", "GRAFANA_URL": "https://g.example.com"}
+
+	out, err := runCMDWith(t, recipeConfig(false, nil, env), "recipe", newTestRecipe(t), "--dir", target, "--yes", "--secret", "GRAFANA_TOKEN=tok")
+	if err != nil {
+		t.Fatalf("a2a-serve recipe error = %v\n%s", err, out)
+	}
+
+	if want := "start it with `cd '" + target + "' && a2a-serve start`"; !strings.Contains(out, want) {
+		t.Fatalf("a2a-serve recipe output = %q, want %q", out, want)
+	}
+}
+
 func TestRecipeWithoutTerminalReadsLocalSourceFirst(t *testing.T) {
 	t.Parallel()
 	missing := filepath.Join(t.TempDir(), "missing")
 	tests := []struct {
-		name    string
-		src     string
-		wantErr string
+		name     string
+		src      string
+		wantErr  string
+		wantCode string
 	}{
-		{name: "missing directory", src: missing, wantErr: "recipe " + missing + ": "},
-		{name: "git source", src: "https://127.0.0.1:1/acme/agents.git", wantErr: "without a terminal, pass --yes or --dry-run"},
+		{name: "missing directory", src: missing, wantErr: "recipe " + missing + " doesn't exist", wantCode: clierr.CodeUsage},
+		{name: "git source", src: "https://127.0.0.1:1/acme/agents.git", wantErr: "without a terminal, pass --yes or --dry-run", wantCode: clierr.CodeUsage},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,6 +350,9 @@ func TestRecipeWithoutTerminalReadsLocalSourceFirst(t *testing.T) {
 			_, err := runCMDWith(t, recipeConfig(false, nil, nil), "recipe", tc.src, "--dir", filepath.Join(t.TempDir(), "obs"))
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("a2a-serve recipe error = %v, want %q", err, tc.wantErr)
+			}
+			if got := clierr.Classify(err).Code; got != tc.wantCode {
+				t.Fatalf("a2a-serve recipe error code = %v, want %v", got, tc.wantCode)
 			}
 		})
 	}

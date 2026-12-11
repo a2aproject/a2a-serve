@@ -45,10 +45,14 @@ func newExecCmd(cfg *globalConfig) *cobra.Command {
 			if s.Stream && s.Chunk != "" {
 				return clierr.Usage("--stream and --chunk are mutually exclusive")
 			}
+			o, err := tf.options(cfg)
+			if err != nil {
+				return err
+			}
 			s.Command = args[0]
 			ctx, stop := signalContext(cmd.Context())
 			defer stop()
-			return localsrv.RunScript(ctx, tf.options(cfg), s)
+			return localsrv.RunScript(ctx, o, s)
 		},
 	}
 	tf.register(cmd)

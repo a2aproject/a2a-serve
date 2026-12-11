@@ -72,6 +72,9 @@ relay elsewhere upgrades when it runs the new a2a-serve.`,
 func restartRelay(cmd *cobra.Command, cfg *globalConfig, c *control.Client, before *control.Status, b relayBackend, timeout time.Duration) error {
 	want := b.pinned()
 	if before.Versions == want {
+		if cfg.IsJSON() {
+			return cfg.PrintJSON(before.Versions)
+		}
 		_, err := fmt.Fprintf(cfg.Out, "✓ the relay already runs a2a-serve %s with %s %s\n", want.A2AServe, b.name, b.version)
 		return err
 	}

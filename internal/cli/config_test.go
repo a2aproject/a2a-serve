@@ -22,6 +22,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -978,5 +979,23 @@ func TestPrintStartRunning(t *testing.T) {
 				t.Fatalf("printStartRunning() wrong output (-want +got) diff = %s", diff)
 			}
 		})
+	}
+}
+
+func TestConfigSetRestartJSONFailure(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix sockets are not used on this platform")
+	}
+	d := newTestAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode"})
+	serveFakeControl(t, d)
+
+	out, err := runCMD(t, "-o", "json", "config", "set", "--env", "TRACE=1", "--restart", "--dir", d.Root)
+
+	if err == nil {
+		t.Fatalf("a2a-serve config set --restart error = nil, want the failed restart; output %q", out)
+	}
+	if out != "" {
+		t.Fatalf("a2a-serve -o json config set --restart output = %q, want none besides the error", out)
 	}
 }

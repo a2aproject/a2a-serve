@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -155,6 +156,9 @@ func (s *Server) status(ctx context.Context) (*controlapi.Status, error) {
 		st.ProjectError = err.Error()
 	}
 	st.AllowTools, st.DenyTools = cfg.Approvals.Allow, cfg.Approvals.Deny
+	if st.PendingSecrets, err = s.rt.PendingSecrets(); err != nil {
+		slog.Warn("reading the stored secrets", "error", err)
+	}
 	st.Backup = s.backups.get()
 	a, err := s.ops.Access(ctx)
 	if err != nil {

@@ -402,10 +402,14 @@ func markUsageErrors(cmd *cobra.Command) {
 	}
 	if validate := cmd.Args; validate != nil {
 		cmd.Args = func(c *cobra.Command, args []string) error {
-			if err := validate(c, args); err != nil {
-				return clierr.Usage(withSuggestions(c, args, err.Error()))
+			err := validate(c, args)
+			if err == nil {
+				return nil
 			}
-			return nil
+			if ce, ok := errors.AsType[*clierr.Error](err); ok {
+				return ce
+			}
+			return clierr.Usage(withSuggestions(c, args, err.Error()))
 		}
 	}
 	for _, sub := range cmd.Commands() {

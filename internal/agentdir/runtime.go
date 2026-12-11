@@ -26,6 +26,8 @@ import (
 // whole, so readers never see a partial update.
 type Runtime struct {
 	dir Dir
+	// started are the secrets the agent started with.
+	started Secrets
 	// mu serializes changes of cur.
 	mu  sync.Mutex
 	cur atomic.Pointer[runtimeState]
@@ -39,7 +41,7 @@ type runtimeState struct {
 // NewRuntime returns the runtime of the agent in d, which runs with cfg and
 // secrets.
 func NewRuntime(d Dir, cfg *Config, secrets Secrets) *Runtime {
-	r := &Runtime{dir: d}
+	r := &Runtime{dir: d, started: maps.Clone(secrets)}
 	r.cur.Store(&runtimeState{cfg: cfg, secrets: secrets})
 	return r
 }
@@ -117,6 +119,23 @@ func (r *Runtime) SavedConfig() (*Config, error) { return r.dir.ReadConfig() }
 // SavedSecrets reads the secrets file, which can hold secrets saved since
 // the agent started.
 func (r *Runtime) SavedSecrets() (Secrets, error) { return r.dir.LoadSecrets() }
+
+// PendingSecrets returns the secrets of [Config.RestartSecrets] whose saved
+// value differs from the one the agent started with, which waits for a
+// restart.
+func (r *Runtime) PendingSecrets() ([]string, error) {
+	saved, err := r.SavedSecrets()
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, name := range r.Config().RestartSecrets() {
+		if saved[name] != r.started[name] {
+			out = append(out, name)
+		}
+	}
+	return out, nil
+}
 
 // SaveSecrets merges s into the secrets file, and uses all the secrets it
 // holds then.

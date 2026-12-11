@@ -309,6 +309,26 @@ func TestStoppedRelay(t *testing.T) {
 	}
 }
 
+func TestStoppedSLIMRelayStatus(t *testing.T) {
+	t.Parallel()
+	d, err := relaydir.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SaveSettings(relaydir.Settings{URL: "https://relay.example.com", Backend: relaydir.BackendSLIM}); err != nil {
+		t.Fatalf("SaveSettings() error = %v", err)
+	}
+
+	out, err := runRelayCMD(t, "relay", "status", "--dir", d.Root)
+
+	if err != nil {
+		t.Fatalf("relay status of a stopped SLIM relay error = %v", err)
+	}
+	if want := "relay https://relay.example.com is not running"; !strings.Contains(out, want) {
+		t.Fatalf("relay status = %q, want it to contain %q", out, want)
+	}
+}
+
 func TestRelayRunRefusesAnAgentDirectory(t *testing.T) {
 	t.Parallel()
 	d := newTestAgent(t, &agentdir.Config{Name: "coder", Harness: "opencode"})

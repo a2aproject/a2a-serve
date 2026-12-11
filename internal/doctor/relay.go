@@ -190,8 +190,7 @@ func checkRelayConfig(d relaydir.Dir, conf *relaydir.Config) Result {
 	}
 	r := Result{ID: "relay-config", Status: StatusOK, Message: fmt.Sprintf("relay at %s, serving HTTP on %s, %s", where, conf.ListenAddr(), data)}
 	if conf.SignIn() {
-		r.Message += "; " + strings.Join(conf.AllowEmails, ", ") + " sign in with Google"
-		r.Detail = "the Google app's redirect URI is " + signin.CallbackURL(conf.URL)
+		r.Message += "; " + strings.Join(conf.AllowEmails, ", ") + " sign in with Google; the Google app's redirect URI is " + signin.CallbackURL(conf.URL)
 	}
 	return r
 }

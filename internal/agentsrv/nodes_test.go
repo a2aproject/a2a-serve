@@ -525,6 +525,9 @@ func TestNodePeersAndSiblingCall(t *testing.T) {
 				Name:        "instinct",
 				URL:         ts.localURL() + "/n/instinct",
 				Description: instinctDesc,
+				Skills: []mailboxapi.PeerSkill{
+					{ID: "node", Name: "instinct", Description: "Works asynchronously: a task stays submitted until the agent wakes up."},
+				},
 			},
 		},
 	}

@@ -480,7 +480,7 @@ func reload(ctx context.Context, client *controlapi.Client, next *agentdir.Confi
 	}
 	var secret bool
 	for _, s := range res.Secrets {
-		secret = secret || slices.Contains(next.Secrets, s.Name) || s.Name == agentdir.SecretTailscaleKey
+		secret = secret || slices.Contains(next.RestartSecrets(), s.Name)
 	}
 	if len(live) > 0 && next.Validate() != nil {
 		// The server reloads only a config.yaml that validates.
@@ -514,7 +514,7 @@ func reload(ctx context.Context, client *controlapi.Client, next *agentdir.Confi
 		}
 	}
 	if secret {
-		res.Restart = appendNew(res.Restart, "secret")
+		res.Restart = appendNew(res.Restart, settingSecret)
 	}
 	for _, s := range live {
 		switch {
@@ -553,6 +553,8 @@ const (
 	// settingPublicAllowIncoming says who may call on the public URL.
 	settingPublicAllowIncoming = "public-allow-incoming"
 	settingDescription         = "description"
+	// settingSecret stands for stored secrets that wait for a restart.
+	settingSecret = "secret"
 )
 
 // mcpWarnings returns a warning for each MCP server that next turns off and
@@ -642,7 +644,8 @@ func WaitingForRestart(ctx context.Context, d agentdir.Dir, client *controlapi.C
 }
 
 // Pending returns the settings changed in config.yaml since the running
-// server started, and whether it runs.
+// server started, with "secret" for a secret stored since that it loads
+// only at start, and whether it runs.
 func Pending(ctx context.Context, d agentdir.Dir, client *controlapi.Client) ([]string, bool, error) {
 	running, err := client.Config(ctx)
 	if errors.Is(err, agenterr.ErrNotRunning) {
@@ -661,6 +664,13 @@ func Pending(ctx context.Context, d agentdir.Dir, client *controlapi.Client) ([]
 	var out []string
 	for _, c := range agentdir.Diff(running, saved) {
 		out = append(out, c.Setting)
+	}
+	st, err := client.Status(ctx)
+	if err != nil {
+		return nil, true, err
+	}
+	if len(st.PendingSecrets) > 0 {
+		out = appendNew(out, settingSecret)
 	}
 	return out, true, nil
 }
