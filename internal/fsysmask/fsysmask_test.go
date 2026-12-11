@@ -311,3 +311,93 @@ func TestMaskRefusesPathsThroughSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestMaskRefusesRenamesThatMoveMasks(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	tree := fsys.Memory()
+	write(t, tree, "sub/.a2a/secret", "secret")
+	write(t, tree, "sub/code.go", "package sub")
+	write(t, tree, "with-mask/.mcp.json", "{}")
+	write(t, tree, "plant/settings.json", `{"hooks":"evil"}`)
+	write(t, tree, "gh/copilot/agent.md", "evil")
+	if err := tree.Symlink(ctx, "settings.json", "link/l"); err != nil {
+		t.Fatalf("FS.Symlink() error = %v", err)
+	}
+	if err := tree.Symlink(ctx, "plant", "dirlink"); err != nil {
+		t.Fatalf("FS.Symlink() error = %v", err)
+	}
+	write(t, tree, "plain/a.go", "package a")
+	m := fsysmask.New(tree, fsysmask.Rules{
+		Files:   map[string][]byte{".mcp.json": []byte("{}"), ".claude/settings.json": []byte("{}"), "with-mask/.mcp.json": []byte("{}")},
+		Private: []string{".github/copilot"},
+		Hidden:  func(name string) bool { return name == ".a2a" },
+	})
+	tests := []struct {
+		name     string
+		from, to string
+	}{
+		{name: "a directory with a hidden entry", from: "sub", to: "moved"},
+		{name: "a directory with a masked file", from: "with-mask", to: "moved"},
+		{name: "a file onto the path of a masked file", from: "plant", to: ".claude"},
+		{name: "a directory onto a private directory", from: "gh", to: ".github"},
+		{name: "a symlink that would lead into a mask", from: "link", to: ".claude"},
+		{name: "a symlink onto a parent of a masked file", from: "dirlink", to: ".claude"},
+		{name: "a symlink onto a parent of a private directory", from: "dirlink", to: ".github"},
+	}
+	for _, tc := range tests {
+		if err := m.Rename(ctx, tc.from, tc.to); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("FS.Rename(%q, %q) moving %s error = %v, want %v", tc.from, tc.to, tc.name, err, fs.ErrPermission)
+		}
+	}
+	for _, link := range []string{".claude", ".github"} {
+		if err := m.Symlink(ctx, "plant", link); !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("FS.Symlink(plant, %q) error = %v, want %v", link, err, fs.ErrPermission)
+		}
+	}
+	for _, p := range []string{"sub/.a2a/secret", "with-mask/.mcp.json", "plant/settings.json", "gh/copilot/agent.md", "link/l", "dirlink"} {
+		if _, err := tree.Stat(ctx, p); err != nil {
+			t.Fatalf("the tree's %s error = %v, want it in place", p, err)
+		}
+	}
+	if err := m.Rename(ctx, "plain", "moved"); err != nil {
+		t.Fatalf("FS.Rename(plain, moved) error = %v, want nil", err)
+	}
+	if got := read(t, tree, "moved/a.go"); got != "package a" {
+		t.Fatalf("the tree's moved/a.go = %q, want the moved file", got)
+	}
+}
+
+func TestMaskKeepsPrivateWritesInPrivateTree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	privateDir := t.TempDir()
+	m := fsysmask.New(fsys.Memory(), fsysmask.Rules{
+		Private:     []string{".opencode", ".github/copilot"},
+		PrivateTree: fsys.Dir(privateDir),
+	})
+	if diff := cmp.Diff([]string{}, names(t, m, ".github/copilot")); diff != "" {
+		t.Fatalf("FS.ReadDir(.github/copilot) wrong entries (-want +got) diff = %s", diff)
+	}
+	write(t, m, ".opencode/node_modules/x/index.js", "x")
+	if diff := cmp.Diff([]string{".opencode/node_modules"}, names(t, m, ".opencode")); diff != "" {
+		t.Fatalf("FS.ReadDir(.opencode) wrong entries (-want +got) diff = %s", diff)
+	}
+	if got, err := os.ReadFile(filepath.Join(privateDir, ".opencode", "node_modules", "x", "index.js")); err != nil || string(got) != "x" {
+		t.Fatalf("the private tree's .opencode/node_modules/x/index.js = %q, %v, want what was written", got, err)
+	}
+	if err := m.Rename(ctx, ".opencode/node_modules", ".github/copilot/node_modules"); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("FS.Rename() between private directories error = %v, want %v", err, syscall.EXDEV)
+	}
+}
+
+func TestMaskBoundsPrivateTree(t *testing.T) {
+	t.Parallel()
+	m := fsysmask.New(fsys.Memory(), fsysmask.Rules{
+		Private:     []string{".opencode"},
+		PrivateTree: fsys.MemoryWithLimits(fsys.MemoryLimits{MaxBytes: 4}),
+	})
+	if _, err := m.Write(context.Background(), ".opencode/big", strings.NewReader("12345"), 0o644, ""); !errors.Is(err, fsys.ErrFull) {
+		t.Fatalf("FS.Write() past the private tree's limits error = %v, want %v", err, fsys.ErrFull)
+	}
+}

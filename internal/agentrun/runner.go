@@ -100,13 +100,16 @@ type Workspace func(ctx context.Context, key, stateDir string) (Attachment, erro
 // the final status message. With either set, the turns of the process run
 // one at a time, from BeforeTurn to AfterTurn. Served, if set, is the tree
 // that the process sees at Path, live, over the empty directory Dir.
+// PrivateOnDisk keeps the private folders of the agent in Served on disk,
+// in the state directory, until the process stops; in memory otherwise.
 type Attachment struct {
-	Dir, Path  string
-	ReadOnly   bool
-	Served     fsys.FS
-	Release    func() error
-	BeforeTurn func(ctx context.Context) error
-	AfterTurn  func(ctx context.Context) error
+	Dir, Path     string
+	ReadOnly      bool
+	Served        fsys.FS
+	PrivateOnDisk bool
+	Release       func() error
+	BeforeTurn    func(ctx context.Context) error
+	AfterTurn     func(ctx context.Context) error
 }
 
 // TurnError is an error of AfterTurn with the metadata of the final status

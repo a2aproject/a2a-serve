@@ -791,7 +791,7 @@ func TestPrepareDockerRefusesServedWithoutBoundary(t *testing.T) {
 		Profile: claude{},
 		Base:    sandboxrt.Spec{Name: "a2a-test"},
 		Mounts:  []Mount{{Src: ws, Dst: ws}},
-		Served:  []sandboxrt.ServedMount{{Dst: ws, Tree: MaskServed(claude{}, fsys.Memory())}},
+		Served:  []sandboxrt.ServedMount{{Dst: ws, Tree: MaskServed(claude{}, fsys.Memory(), nil)}},
 		Home:    t.TempDir(),
 		Backend: sandboxrt.NewDocker(sandboxrt.DockerConfig{EnvDir: t.TempDir()}),
 	})

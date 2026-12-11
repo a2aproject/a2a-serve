@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -30,6 +31,7 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/integrations/executor/a2aacp"
 
+	"github.com/a2aproject/a2a-serve/core/fsys"
 	"github.com/a2aproject/a2a-serve/core/sandbox"
 	"github.com/a2aproject/a2a-serve/internal/agentprofile"
 	"github.com/a2aproject/a2a-serve/internal/boundary"
@@ -59,6 +61,7 @@ func (r *Runner) startMain(ctx context.Context) (exec a2asrv.AgentExecutor, clos
 	}
 	r.pruneEnvFiles()
 	r.pruneBwrapFiles()
+	r.prunePrivateDirs()
 	h, err := r.prepare(ctx, r.rt.imageProgress(r.cfg.Stderr), r.cfg.Stderr, "", r.cfg.Main)
 	if err != nil {
 		return nil, nil, err
@@ -373,10 +376,18 @@ func (r *Runner) prepare(ctx context.Context, imageProgress, stderr io.Writer, k
 			return nil, err
 		}
 	}
+	// releasePrivate removes the private folders once the sandbox that
+	// writes them is gone.
+	releasePrivate := func() error { return nil }
 	if att.Served != nil {
-		if err := r.servedWorkspace(&spec, &pm, att); err != nil {
+		if releasePrivate, err = r.servedWorkspace(&spec, &pm, att, key); err != nil {
 			return nil, err
 		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, releasePrivate())
+			}
+		}()
 	}
 	if key == "" {
 		state := proc.State
@@ -441,7 +452,12 @@ func (r *Runner) prepare(ctx context.Context, imageProgress, stderr io.Writer, k
 		if cerr != nil {
 			r.log().Warn("releasing the workspace of a stopped agent process", "key", key, "error", cerr)
 		}
-		return errors.Join(p.Close(ctx), cerr)
+		closeErr := p.Close(ctx)
+		perr := releasePrivate()
+		if perr != nil {
+			r.log().Warn("removing the private folders of a stopped agent process", "key", key, "error", perr)
+		}
+		return errors.Join(closeErr, cerr, perr)
 	}
 	return &prepared{prepared: p, stop: stop, maxMessage: r.cfg.Options.MaxAgentMessage}, nil
 }
@@ -499,19 +515,55 @@ func workspaceMounts(att Attachment, extra []sandbox.Mount) processMounts {
 
 // servedWorkspace shows the tree of att in the sandbox of spec, or in the
 // custom mounts of pm, at the workspace's path, with the masks of the
-// agent's profile. The local sandbox can't.
-func (r *Runner) servedWorkspace(spec *agentprofile.Spec, pm *processMounts, att Attachment) error {
+// agent's profile, and returns the function that removes the private
+// folders of the process of key. The local sandbox can't.
+func (r *Runner) servedWorkspace(spec *agentprofile.Spec, pm *processMounts, att Attachment, key string) (func() error, error) {
 	seen := cmp.Or(att.Path, att.Dir)
 	if r.rt.kind == agentprofile.SandboxLocal {
-		return &sandbox.UnsupportedMountError{Backend: "local", Dst: seen, Kind: sandbox.MountServed, Reason: "the command runs on the host, with no mount namespace"}
+		return nil, &sandbox.UnsupportedMountError{Backend: "local", Dst: seen, Kind: sandbox.MountServed, Reason: "the command runs on the host, with no mount namespace"}
 	}
-	tree := agentprofile.MaskServed(r.cfg.Profile, att.Served)
+	var private fsys.FS
+	release := func() error { return nil }
+	if att.PrivateOnDisk {
+		dir, err := r.privateDir(key)
+		if err != nil {
+			return nil, err
+		}
+		private, release = fsys.Dir(dir), func() error { return fsutil.RemoveAll(dir) }
+	}
+	tree := agentprofile.MaskServed(r.cfg.Profile, att.Served, private)
 	if r.rt.custom != nil {
 		pm.custom[0] = sandbox.Mount{Dst: seen, Src: sandbox.Served(tree), ReadOnly: att.ReadOnly}
-		return nil
+		return release, nil
 	}
 	spec.Served = []sandboxrt.ServedMount{{Dst: seen, Tree: tree, ReadOnly: att.ReadOnly}}
-	return nil
+	return release, nil
+}
+
+// privateDirsRoot holds the private folders of live workspaces that stay
+// on disk.
+func (r *Runner) privateDirsRoot() string { return filepath.Join(r.stateDir, "run", "private") }
+
+// privateDir creates the directory of the private folders of the process
+// of key.
+func (r *Runner) privateDir(key string) (string, error) {
+	root := r.privateDirsRoot()
+	if err := fsutil.MkdirPrivate(root); err != nil {
+		return "", fmt.Errorf("creating the directory of private folders: %w", err)
+	}
+	dir, err := os.MkdirTemp(root, "p-")
+	if err != nil {
+		return "", fmt.Errorf("creating the private folders of the process of key %q: %w", key, err)
+	}
+	return dir, nil
+}
+
+// prunePrivateDirs removes the private folders of live workspaces that an
+// earlier run left behind, before any process starts.
+func (r *Runner) prunePrivateDirs() {
+	if err := fsutil.RemoveAll(r.privateDirsRoot()); err != nil {
+		r.log().Warn("removing the private folders of live workspaces left by an earlier run", "error", err)
+	}
 }
 
 // tmpfsMounts gives the sandbox of spec the mounts in memory: a writable

@@ -56,9 +56,10 @@ type Attachment struct {
 }
 
 // servedWorkspace is a workspace whose tree the process sees live, at the
-// Path of its attachment over the empty directory Dir.
+// Path of its attachment over the empty directory Dir, and whether the
+// private folders of the agent stay on disk.
 type servedWorkspace interface {
-	served() fsys.FS
+	served() (tree fsys.FS, privateOnDisk bool)
 }
 
 // stateWorkspace is a workspace that keeps its directories in the state
@@ -89,11 +90,11 @@ func (r readOnly) Attach(ctx context.Context, key string) (Attachment, error) {
 	return r.attachIn(ctx, key, "")
 }
 
-func (r readOnly) served() fsys.FS {
+func (r readOnly) served() (fsys.FS, bool) {
 	if sw, ok := r.w.(servedWorkspace); ok {
 		return sw.served()
 	}
-	return nil
+	return nil, false
 }
 
 func (r readOnly) attachIn(ctx context.Context, key, stateDir string) (Attachment, error) {

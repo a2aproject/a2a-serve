@@ -47,29 +47,36 @@ type Rules struct {
 	// Private are the paths of directories that start empty and keep
 	// what the sandbox writes there to themselves. They always appear.
 	Private []string
+	// PrivateTree keeps the Private directories, each at its own path. A
+	// tree in memory that holds 1 GiB in 200,000 entries if nil.
+	PrivateTree fsys.FS
 	// Hidden reports the names hidden at any depth: they don't appear,
 	// can't be created, and a directory that holds one can't be removed.
 	Hidden func(name string) bool
 }
 
-// maxRemoveScan bounds the entries that a removal of a directory looks
-// through for hidden ones.
-const maxRemoveScan = 200_000
+// maxScan bounds the entries that a removal or a rename of a directory
+// looks through for masked ones.
+const maxScan = 200_000
+
+// defaultPrivateLimits bound the default PrivateTree.
+var defaultPrivateLimits = fsys.MemoryLimits{MaxBytes: 1 << 30, MaxEntries: 200_000}
 
 // New returns tree with the masks of r.
 func New(tree fsys.FS, r Rules) fsys.FS {
-	m := &masked{tree: tree, rules: r, private: map[string]fsys.FS{}, created: time.Now()}
-	for _, p := range r.Private {
-		m.private[p] = fsys.Memory()
+	m := &masked{tree: tree, rules: r, private: r.Private, privateTree: r.PrivateTree, created: time.Now()}
+	if m.privateTree == nil && len(m.private) > 0 {
+		m.privateTree = fsys.MemoryWithLimits(defaultPrivateLimits)
 	}
 	return m
 }
 
 type masked struct {
-	tree    fsys.FS
-	rules   Rules
-	private map[string]fsys.FS
-	created time.Time
+	tree        fsys.FS
+	rules       Rules
+	private     []string
+	privateTree fsys.FS
+	created     time.Time
 }
 
 var (
@@ -89,24 +96,10 @@ const (
 )
 
 // place is where a path of the tree is under the masks: its kind and, in
-// a Private directory, the tree that keeps it, the directory and its path
-// there.
+// a Private directory, the directory.
 type place struct {
 	kind kind
-	tree fsys.FS
 	root string
-	rel  string
-}
-
-// rebase returns info, which the tree of pl describes, with its path in
-// the masked tree.
-func (pl place) rebase(info fsys.Info) fsys.Info {
-	if info.Path == "." {
-		info.Path = pl.root
-	} else {
-		info.Path = pl.root + "/" + info.Path
-	}
-	return info
 }
 
 func (m *masked) classify(p string) place {
@@ -117,12 +110,12 @@ func (m *masked) classify(p string) place {
 			}
 		}
 	}
-	for root, tree := range m.private {
+	for _, root := range m.private {
 		if p == root {
-			return place{kind: privateRoot, tree: tree, root: root, rel: "."}
+			return place{kind: privateRoot, root: root}
 		}
-		if rel, ok := strings.CutPrefix(p, root+"/"); ok {
-			return place{kind: private, tree: tree, root: root, rel: rel}
+		if strings.HasPrefix(p, root+"/") {
+			return place{kind: private, root: root}
 		}
 	}
 	if _, ok := m.rules.Files[p]; ok {
@@ -195,6 +188,22 @@ func (m *masked) checkTarget(op, p, target string) error {
 	return nil
 }
 
+// checkLinkAt refuses a symlink at p when p is a parent of a masked file
+// or a Private directory, which would then lead where the symlink does.
+func (m *masked) checkLinkAt(op, p string) error {
+	for _, q := range m.private {
+		if strings.HasPrefix(q, p+"/") {
+			return denied(op, p, "the sandbox masks "+q+", under this path")
+		}
+	}
+	for q := range m.rules.Files {
+		if strings.HasPrefix(q, p+"/") {
+			return denied(op, p, "the sandbox masks "+q+", under this path")
+		}
+	}
+	return nil
+}
+
 func (m *masked) rootInfo(p string) fsys.Info {
 	return fsys.Info{Path: p, Mode: fs.ModeDir | 0o755, ModTime: m.created, Version: "private"}
 }
@@ -216,11 +225,7 @@ func (m *masked) Stat(ctx context.Context, p string) (fsys.Info, error) {
 	case privateRoot:
 		return m.rootInfo(p), nil
 	case private:
-		info, err := pl.tree.Stat(ctx, pl.rel)
-		if err != nil {
-			return fsys.Info{}, err
-		}
-		return pl.rebase(info), nil
+		return m.privateTree.Stat(ctx, p)
 	}
 	info, err := m.tree.Stat(ctx, p)
 	if err != nil || pl.kind != fixed {
@@ -237,15 +242,14 @@ func (m *masked) ReadDir(ctx context.Context, p string) ([]fsys.Info, error) {
 	switch pl.kind {
 	case hidden:
 		return nil, notExist("readdir", p)
-	case privateRoot, private:
-		infos, err := pl.tree.ReadDir(ctx, pl.rel)
-		if err != nil {
-			return nil, err
+	case privateRoot:
+		infos, err := m.privateTree.ReadDir(ctx, p)
+		if errors.Is(err, fs.ErrNotExist) {
+			return []fsys.Info{}, nil
 		}
-		for i := range infos {
-			infos[i] = pl.rebase(infos[i])
-		}
-		return infos, nil
+		return infos, err
+	case private:
+		return m.privateTree.ReadDir(ctx, p)
 	case fixed:
 		return nil, &fs.PathError{Op: "readdir", Path: p, Err: syscall.ENOTDIR}
 	}
@@ -263,7 +267,7 @@ func (m *masked) ReadDir(ctx context.Context, p string) ([]fsys.Info, error) {
 		}
 		out = append(out, info)
 	}
-	for root := range m.private {
+	for _, root := range m.private {
 		if path.Dir(root) == p {
 			out = append(out, m.rootInfo(root))
 		}
@@ -288,7 +292,7 @@ func (m *masked) OpenRange(ctx context.Context, p string, offset, length int64) 
 	case privateRoot:
 		return nil, &fs.PathError{Op: "open", Path: p, Err: syscall.EISDIR}
 	case private:
-		return fsys.OpenRange(ctx, pl.tree, pl.rel, offset, length)
+		return fsys.OpenRange(ctx, m.privateTree, p, offset, length)
 	case fixed:
 		if _, err := m.tree.Stat(ctx, p); err != nil {
 			return nil, err
@@ -311,14 +315,10 @@ func (m *masked) Write(ctx context.Context, p string, r io.Reader, mode fs.FileM
 	if err := m.checkParents(ctx, "write", p, pl.kind); err != nil {
 		return fsys.Info{}, err
 	}
-	if pl.kind != private {
-		return m.tree.Write(ctx, p, r, mode, ifVersion)
+	if pl.kind == private {
+		return m.privateTree.Write(ctx, p, r, mode, ifVersion)
 	}
-	info, err := pl.tree.Write(ctx, pl.rel, r, mode, ifVersion)
-	if err != nil {
-		return fsys.Info{}, err
-	}
-	return pl.rebase(info), nil
+	return m.tree.Write(ctx, p, r, mode, ifVersion)
 }
 
 func (m *masked) Mkdir(ctx context.Context, p string, mode fs.FileMode) error {
@@ -333,7 +333,7 @@ func (m *masked) Mkdir(ctx context.Context, p string, mode fs.FileMode) error {
 		return err
 	}
 	if pl.kind == private {
-		return pl.tree.Mkdir(ctx, pl.rel, mode)
+		return m.privateTree.Mkdir(ctx, p, mode)
 	}
 	return m.tree.Mkdir(ctx, p, mode)
 }
@@ -346,11 +346,14 @@ func (m *masked) Symlink(ctx context.Context, target, p string) error {
 	if err := m.checkTarget("symlink", p, target); err != nil {
 		return err
 	}
+	if err := m.checkLinkAt("symlink", p); err != nil {
+		return err
+	}
 	if err := m.checkParents(ctx, "symlink", p, pl.kind); err != nil {
 		return err
 	}
 	if pl.kind == private {
-		return pl.tree.Symlink(ctx, target, pl.rel)
+		return m.privateTree.Symlink(ctx, target, p)
 	}
 	return m.tree.Symlink(ctx, target, p)
 }
@@ -372,25 +375,59 @@ func (m *masked) Rename(ctx context.Context, from, to string) error {
 	if err := m.checkParents(ctx, "rename", to, dst.kind); err != nil {
 		return err
 	}
-	if src.kind == plain {
-		// A relative symlink leads elsewhere from another directory.
-		info, err := m.tree.Stat(ctx, from)
-		if err != nil {
-			return err
-		}
-		if info.Mode&fs.ModeSymlink != 0 {
-			if err := m.checkTarget("rename", to, info.Target); err != nil {
-				return err
-			}
-		}
-	}
 	switch {
 	case src.kind == private && dst.kind == private && src.root == dst.root:
-		return src.tree.Rename(ctx, src.rel, dst.rel)
+		return m.privateTree.Rename(ctx, from, to)
 	case src.kind == private || dst.kind == private:
 		return &fs.PathError{Op: "rename", Path: from, Err: syscall.EXDEV}
 	}
+	if err := m.checkMovable(ctx, from, to); err != nil {
+		return err
+	}
 	return m.tree.Rename(ctx, from, to)
+}
+
+// checkMovable refuses the rename of from to to when an entry under from
+// is hidden or masked, would be at to, or is a symlink that would lead to
+// such an entry from its new directory.
+func (m *masked) checkMovable(ctx context.Context, from, to string) error {
+	info, err := m.tree.Stat(ctx, from)
+	if err != nil {
+		return err
+	}
+	queue, seen := []fsys.Info{info}, 0
+	for len(queue) > 0 {
+		info := queue[0]
+		queue = queue[1:]
+		dst := to + strings.TrimPrefix(info.Path, from)
+		if info.Path != from && m.classify(info.Path).kind != plain {
+			return denied("rename", from, "it holds an entry that the sandbox hides or masks")
+		}
+		if m.classify(dst).kind != plain {
+			return denied("rename", from, "it would move an entry to "+dst+", which the sandbox hides or masks")
+		}
+		if info.Mode&fs.ModeSymlink != 0 {
+			// A relative symlink leads elsewhere from another directory.
+			if err := m.checkTarget("rename", dst, info.Target); err != nil {
+				return err
+			}
+			if err := m.checkLinkAt("rename", dst); err != nil {
+				return err
+			}
+		}
+		if !info.Mode.IsDir() {
+			continue
+		}
+		infos, err := m.tree.ReadDir(ctx, info.Path)
+		if err != nil {
+			return err
+		}
+		if seen += len(infos); seen > maxScan {
+			return denied("rename", from, fmt.Sprintf("it holds more than %d entries to check for masked ones", maxScan))
+		}
+		queue = append(queue, infos...)
+	}
+	return nil
 }
 
 func (m *masked) Remove(ctx context.Context, p string) error {
@@ -405,7 +442,7 @@ func (m *masked) Remove(ctx context.Context, p string) error {
 		return err
 	}
 	if pl.kind == private {
-		return pl.tree.Remove(ctx, pl.rel)
+		return m.privateTree.Remove(ctx, p)
 	}
 	if err := m.checkRemovable(ctx, p); err != nil {
 		return err
@@ -433,8 +470,8 @@ func (m *masked) checkRemovable(ctx context.Context, p string) error {
 			return err
 		}
 		for _, info := range infos {
-			if seen++; seen > maxRemoveScan {
-				return denied("remove", p, fmt.Sprintf("it holds more than %d entries to check for hidden ones", maxRemoveScan))
+			if seen++; seen > maxScan {
+				return denied("remove", p, fmt.Sprintf("it holds more than %d entries to check for hidden ones", maxScan))
 			}
 			switch k := m.classify(info.Path).kind; {
 			case k == hidden || k == fixed || k == privateRoot:

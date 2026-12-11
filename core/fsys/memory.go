@@ -60,8 +60,9 @@ func MemoryWithLimits(limits MemoryLimits) FS {
 
 func newMemory(maxChanges int) *memory {
 	return &memory{
-		nodes: map[string]*memNode{".": {mode: fs.ModeDir | 0o755, mod: time.Now(), children: map[string]bool{}}},
-		log:   newChangeLog(maxChanges),
+		nodes:   map[string]*memNode{".": {mode: fs.ModeDir | 0o755, mod: time.Now(), children: map[string]bool{}}},
+		log:     newChangeLog(maxChanges),
+		credits: map[string]*writeCredit{},
 	}
 }
 
@@ -75,6 +76,27 @@ type memory struct {
 	// bytes and entries are what the tree holds, as limits count them.
 	bytes   int64
 	entries int
+	// reserved are the bytes that writes in flight hold, which count
+	// against MaxBytes, and credits the bytes of the files they replace,
+	// which they don't reserve while the files stay.
+	reserved int64
+	credits  map[string]*writeCredit
+}
+
+// writeCredit is the size of the file that a write in flight replaces,
+// which counts in reserved once the file goes.
+type writeCredit struct {
+	n    int64
+	gone bool
+}
+
+// dropCreditLocked moves the credit of p, whose file goes, to reserved.
+func (m *memory) dropCreditLocked(p string) {
+	if c, ok := m.credits[p]; ok {
+		c.gone = true
+		m.reserved += c.n
+		delete(m.credits, p)
+	}
 }
 
 // memNode is an entry. Its data is never changed in place, so a reader
@@ -103,6 +125,7 @@ func (m *memory) versionLocked() string {
 func (m *memory) putLocked(p string, n *memNode) Info {
 	if old, ok := m.nodes[p]; ok {
 		m.bytes -= int64(len(old.data))
+		m.dropCreditLocked(p)
 	} else {
 		m.entries++
 	}
@@ -144,7 +167,7 @@ func (m *memory) missingLocked(dir string) int {
 // fitLocked fails with an error that wraps ErrFull if the tree can't take
 // size more bytes and entries more entries.
 func (m *memory) fitLocked(op, p string, size int64, entries int) error {
-	if m.limits.MaxBytes > 0 && size > 0 && m.bytes+size > m.limits.MaxBytes ||
+	if m.limits.MaxBytes > 0 && size > 0 && m.bytes+m.reserved+size > m.limits.MaxBytes ||
 		m.limits.MaxEntries > 0 && entries > 0 && m.entries+entries > m.limits.MaxEntries {
 		return &fs.PathError{Op: op, Path: p, Err: fmt.Errorf("%w: %d bytes and %d entries at most", ErrFull, m.limits.MaxBytes, m.limits.MaxEntries)}
 	}
@@ -168,6 +191,7 @@ func (m *memory) removeLocked(p string) []Info {
 	var out []Info
 	for _, q := range slices.Backward(m.treeLocked(p)) {
 		m.bytes -= int64(len(m.nodes[q].data))
+		m.dropCreditLocked(q)
 		m.entries--
 		delete(m.nodes, q)
 		out = append(out, Info{Path: q, Removed: true})
@@ -224,26 +248,107 @@ func (m *memory) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 	return io.NopCloser(bytes.NewReader(n.data)), nil
 }
 
+// checkWriteLocked fails if a write of p with ifVersion can't replace
+// what p holds, and returns its node.
+func (m *memory) checkWriteLocked(p, ifVersion string) (*memNode, error) {
+	n, exists := m.nodes[p]
+	switch {
+	case exists && n.mode.IsDir():
+		return nil, &fs.PathError{Op: "write", Path: p, Err: errIsDir}
+	case ifVersion == IfMissing && exists, ifVersion != "" && ifVersion != IfMissing && (!exists || n.version != ifVersion):
+		return nil, &fs.PathError{Op: "write", Path: p, Err: ErrConflict}
+	}
+	return n, nil
+}
+
+// reservingReader reads a written file and reserves the bytes it reads
+// past its credit against the limit of its tree, so that writes in flight
+// don't hold more than the tree can take.
+type reservingReader struct {
+	m      *memory
+	p      string
+	r      io.Reader
+	credit *writeCredit
+	read   int64
+	held   int64
+}
+
+func (rr *reservingReader) Read(b []byte) (int, error) {
+	n, err := rr.r.Read(b)
+	rr.read += int64(n)
+	var credit int64
+	if rr.credit != nil {
+		credit = rr.credit.n
+	}
+	if need := rr.read - credit; need > rr.held {
+		rr.m.mu.Lock()
+		ferr := rr.m.fitLocked("write", rr.p, need-rr.held, 0)
+		if ferr == nil {
+			rr.m.reserved += need - rr.held
+			rr.held = need
+		}
+		rr.m.mu.Unlock()
+		if ferr != nil {
+			return 0, ferr
+		}
+	}
+	return n, err
+}
+
+// releaseLocked gives back what rr reserved.
+func (rr *reservingReader) releaseLocked() {
+	rr.m.reserved -= rr.held
+	rr.held = 0
+	switch c := rr.credit; {
+	case c == nil:
+	case c.gone:
+		rr.m.reserved -= c.n
+	default:
+		delete(rr.m.credits, rr.p)
+	}
+	rr.credit = nil
+}
+
 func (m *memory) Write(ctx context.Context, p string, r io.Reader, mode fs.FileMode, ifVersion string) (Info, error) {
 	if err := checkEntry("write", p); err != nil {
 		return Info{}, err
 	}
+	m.mu.Lock()
+	n, err := m.checkWriteLocked(p, ifVersion)
+	// One write of p at a time may count on the bytes of the file it
+	// replaces, which the commit checks again.
+	rr := &reservingReader{m: m, p: p, r: r}
 	if m.limits.MaxBytes > 0 {
-		r = io.LimitReader(r, m.limits.MaxBytes+1)
+		rr.r = io.LimitReader(r, m.limits.MaxBytes+1)
+		if _, ok := m.credits[p]; n != nil && !ok {
+			rr.credit = &writeCredit{n: int64(len(n.data))}
+			m.credits[p] = rr.credit
+		}
 	}
-	data, err := io.ReadAll(r)
+	m.mu.Unlock()
 	if err != nil {
-		return Info{}, &fs.PathError{Op: "write", Path: p, Err: err}
+		return Info{}, err
+	}
+	var data []byte
+	if m.limits.MaxBytes > 0 {
+		data, err = io.ReadAll(rr)
+	} else {
+		data, err = io.ReadAll(r)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	n, exists := m.nodes[p]
-	switch {
-	case exists && n.mode.IsDir():
-		return Info{}, &fs.PathError{Op: "write", Path: p, Err: errIsDir}
-	case ifVersion == IfMissing && exists, ifVersion != "" && ifVersion != IfMissing && (!exists || n.version != ifVersion):
-		return Info{}, &fs.PathError{Op: "write", Path: p, Err: ErrConflict}
+	rr.releaseLocked()
+	if errors.Is(err, ErrFull) {
+		return Info{}, err
 	}
+	if err != nil {
+		return Info{}, &fs.PathError{Op: "write", Path: p, Err: err}
+	}
+	n, err = m.checkWriteLocked(p, ifVersion)
+	if err != nil {
+		return Info{}, err
+	}
+	exists := n != nil
 	grow, added := int64(len(data)), m.missingLocked(path.Dir(p))
 	if exists {
 		grow -= int64(len(n.data))
