@@ -304,6 +304,11 @@ func prepareSandbox(ctx context.Context, spec Spec, ws Workspace) (*Prepared, er
 	} else if sb.Image, sb.Build, err = imageOf(spec.Base.Image, spec.Profile); err != nil {
 		return nil, err
 	}
+	if isOpencode(spec.Profile) {
+		if err := seedOpencodeHome(spec.Home, sb.Build != nil); err != nil {
+			return nil, fmt.Errorf("preparing the opencode home: %w", err)
+		}
+	}
 	sb.Command = profileCommand(spec, ws)
 	sb.Command.Env = append(cliEnv(spec.Env), sb.Command.Env...)
 	sb.Mounts = sandboxMounts(spec.Mounts)
@@ -327,6 +332,11 @@ func prepareSandbox(ctx context.Context, spec Spec, ws Workspace) (*Prepared, er
 		sb.Mounts = append(sb.Mounts, cm.mounts...)
 		sb.Masks = append(sb.Masks, cm.masks...)
 		sb.Scratch = append(slices.Clone(spec.Base.Scratch), cm.scratch...)
+		masks, err := opencodeScratchMasks(cm.scratch, filepath.Join(filepath.Dir(spec.ConfigMask), opencodeLockMask))
+		if err != nil {
+			return nil, err
+		}
+		sb.Masks = append(sb.Masks, masks...)
 	}
 	if spec.PolicyDir != "" {
 		dst, err := policyMount(spec)

@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"path"
 	"slices"
 	"strings"
@@ -50,6 +51,10 @@ type Rules struct {
 	// PrivateTree keeps the Private directories, each at its own path. A
 	// tree in memory that holds 1 GiB in 200,000 entries if nil.
 	PrivateTree fsys.FS
+	// PrivateFiles are what New writes into the Private directories, by
+	// their path in the tree: files with their contents, and directories,
+	// whose paths end with a slash.
+	PrivateFiles map[string][]byte
 	// Hidden reports the names hidden at any depth: they don't appear,
 	// can't be created, and a directory that holds one can't be removed.
 	Hidden func(name string) bool
@@ -67,6 +72,21 @@ func New(tree fsys.FS, r Rules) fsys.FS {
 	m := &masked{tree: tree, rules: r, private: r.Private, privateTree: r.PrivateTree, created: time.Now()}
 	if m.privateTree == nil && len(m.private) > 0 {
 		m.privateTree = fsys.MemoryWithLimits(defaultPrivateLimits)
+	}
+	for p, data := range r.PrivateFiles {
+		name, isDir := strings.CutSuffix(p, "/")
+		if m.classify(name).kind != private {
+			continue
+		}
+		var err error
+		if isDir {
+			err = m.privateTree.Mkdir(context.Background(), name, 0o755)
+		} else {
+			_, err = m.privateTree.Write(context.Background(), name, bytes.NewReader(data), 0o644, "")
+		}
+		if err != nil {
+			slog.Warn("writing into a private folder of a live workspace", "path", p, "err", err)
+		}
 	}
 	return m
 }

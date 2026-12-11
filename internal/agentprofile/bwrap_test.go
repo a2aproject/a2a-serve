@@ -301,6 +301,56 @@ test -S "$A2ACLI_UNIX_SOCKET" && echo socket=yes
 	}
 }
 
+func TestPrepareBwrapShowsOpencodePluginLock(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("bubblewrap runs only on Linux")
+	}
+	if err := sandboxrt.CheckBubblewrap(context.Background()); err != nil {
+		t.Skipf("bubblewrap isn't available: %v", err)
+	}
+	ws, home, state := t.TempDir(), t.TempDir(), t.TempDir()
+	script := filepath.Join(t.TempDir(), "show-opencode")
+	testutil.WriteExecutable(t, script, []byte(`#!/bin/sh
+echo "scratch=$(ls -A "$PWD/.opencode" | tr '\n' ' ')"
+echo "modules=$(ls -A "$PWD/.opencode/node_modules")"
+grep -q '"@opencode-ai/plugin"' "$PWD/.opencode/package-lock.json" && echo lock=yes
+touch "$PWD/.opencode/.gitignore" && echo writable=yes
+echo "home=$(ls -A "$HOME/.config/opencode" | tr '\n' ' ')"
+`))
+	profile, err := Lookup("opencode", []string{script})
+	if err != nil {
+		t.Fatalf("Lookup() error = %v", err)
+	}
+	p, err := Prepare(context.Background(), Spec{
+		Profile:    profile,
+		Sandbox:    SandboxBwrap,
+		Backend:    sandboxrt.NewBubblewrap(sandboxrt.BubblewrapConfig{Dir: filepath.Join(state, "bwrap")}),
+		Mounts:     []Mount{{Src: ws, Dst: ws}},
+		Home:       home,
+		ConfigMask: filepath.Join(state, "config-mask.json"),
+		EgressMode: egressrules.ModeUnrestricted,
+	})
+	if err != nil {
+		t.Fatalf("Prepare() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := p.Close(context.Background()); err != nil {
+			t.Errorf("Prepared.Close() error = %v", err)
+		}
+	})
+	want := []string{
+		"scratch=node_modules package-lock.json ",
+		"modules=",
+		"lock=yes",
+		"writable=yes",
+		"home=opencode.json ",
+	}
+	if diff := cmp.Diff(want, output(t, p)); diff != "" {
+		t.Fatalf("Prepare() sandbox wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 func TestPrepareBwrapMountsCopilotPolicy(t *testing.T) {
 	t.Parallel()
 	ws, home, policy := t.TempDir(), t.TempDir(), filepath.Join(t.TempDir(), "policy")

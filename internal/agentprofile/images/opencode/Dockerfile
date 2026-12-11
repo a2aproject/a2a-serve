@@ -12,6 +12,14 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates curl ripgrep openssh-client python3 \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g opencode-ai@latest && npm cache clean --force
+# opencode installs its plugin package into each of its configuration
+# folders at start, which takes minutes of CPU. The server gives the folders
+# a package-lock.json that lists it, so opencode skips the install, and the
+# plugins and tools of the agent home import the package from /node_modules.
+RUN mkdir -p /opt/opencode-plugin \
+ && npm install --prefix /opt/opencode-plugin --ignore-scripts --no-audit --no-fund "@opencode-ai/plugin@$(opencode --version)" \
+ && npm cache clean --force \
+ && ln -s /opt/opencode-plugin/node_modules /node_modules
 RUN mkdir -p /home/agent && chmod 1777 /home/agent
 ENV HOME=/home/agent
 CMD ["opencode", "acp"]
