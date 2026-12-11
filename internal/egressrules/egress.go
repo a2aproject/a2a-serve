@@ -222,8 +222,9 @@ func CheckRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// LimitResponses returns rt with response bodies limited to n bytes. Event
-// streams aren't limited, because they last as long as their task.
+// LimitResponses returns rt with response bodies limited to n bytes. An
+// event stream that the request asked for isn't limited as a whole, because
+// it lasts as long as its task; each of its events is limited to n bytes.
 func LimitResponses(rt http.RoundTripper, n int64) http.RoundTripper {
 	return &limitTransport{base: rt, n: n}
 }
@@ -238,15 +239,73 @@ func (t *limitTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if mt, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && mt == "text/event-stream" {
+	tooLarge := fmt.Errorf("%w: over %d bytes", ErrResponseTooLarge, t.n)
+	if isEventStream(resp.Header.Get("Content-Type")) && acceptsEventStream(r.Header.Values("Accept")) {
+		resp.Body = &eventLimitedBody{ReadCloser: resp.Body, max: t.n, lineStart: true, err: fmt.Errorf("%w: an event over %d bytes", ErrResponseTooLarge, t.n)}
 		return resp, nil
 	}
-	tooLarge := fmt.Errorf("%w: over %d bytes", ErrResponseTooLarge, t.n)
 	if resp.ContentLength > t.n {
 		return nil, errors.Join(tooLarge, resp.Body.Close())
 	}
 	resp.Body = &limitedBody{ReadCloser: resp.Body, left: t.n, err: tooLarge}
 	return resp, nil
+}
+
+func isEventStream(contentType string) bool {
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mt == "text/event-stream"
+}
+
+func acceptsEventStream(accept []string) bool {
+	for _, v := range accept {
+		for part := range strings.SplitSeq(v, ",") {
+			if isEventStream(strings.TrimSpace(part)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// eventLimitedBody limits the bytes of each event of an event stream, which
+// ends at a blank line.
+type eventLimitedBody struct {
+	io.ReadCloser
+	max int64
+	err error
+
+	// size counts the bytes of the current event, line breaks left out.
+	size int64
+	// lineStart is set at the start of a line, and afterCR after a CR, so
+	// that the LF of a CRLF doesn't end another line.
+	lineStart, afterCR bool
+	failed             bool
+}
+
+func (b *eventLimitedBody) Read(p []byte) (int, error) {
+	if b.failed {
+		return 0, b.err
+	}
+	n, err := b.ReadCloser.Read(p)
+	for _, c := range p[:n] {
+		switch {
+		case c == '\n' && b.afterCR:
+			b.afterCR = false
+		case c == '\r' || c == '\n':
+			if b.lineStart {
+				b.size = 0
+			}
+			b.lineStart, b.afterCR = true, c == '\r'
+		default:
+			b.lineStart, b.afterCR = false, false
+			b.size++
+			if b.size > b.max {
+				b.failed = true
+				return 0, b.err
+			}
+		}
+	}
+	return n, err
 }
 
 type limitedBody struct {

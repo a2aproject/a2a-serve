@@ -42,7 +42,8 @@ import (
 const (
 	// MaxContacts bounds the contacts of a Static directory.
 	MaxContacts = 100
-	// maxResponse bounds a response from a contact, except event streams.
+	// maxResponse bounds a response from a contact, and each event of its
+	// event streams.
 	maxResponse = 32 << 20
 	// fetchTimeout bounds a fetch of a card.
 	fetchTimeout = 10 * time.Second
