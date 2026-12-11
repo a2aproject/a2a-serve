@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -145,6 +146,33 @@ func TestClientMapsErrors(t *testing.T) {
 		if err := tc.op(); !errors.Is(err, tc.want) {
 			t.Fatalf("%s: error = %v, want %v", tc.name, err, tc.want)
 		}
+	}
+}
+
+func TestClientChangesBacksOffWhenTheServerDoesntWait(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"changes":[],"cursor":"e.1"}`); err != nil {
+			t.Errorf("writing the response error = %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	c, err := fsys.Client(srv.URL)
+	if err != nil {
+		t.Fatalf("fsys.Client() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(time.Second, cancel)
+
+	if _, _, err := c.Changes(ctx, "e.1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Client.Changes() error = %v, want %v", err, context.Canceled)
+	}
+
+	if got := requests.Load(); got > 20 {
+		t.Fatalf("Client.Changes() sent %d requests in a second to a server that doesn't wait, want at most 20", got)
 	}
 }
 

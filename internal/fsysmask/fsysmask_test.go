@@ -27,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 
@@ -198,6 +199,47 @@ func TestMaskFiltersChanges(t *testing.T) {
 	}
 	if diff := cmp.Diff([]string{"new.go"}, got); diff != "" {
 		t.Fatalf("FS.Changes() wrong paths (-want +got) diff = %s", diff)
+	}
+}
+
+func TestMaskChangesWaitsPastHiddenChanges(t *testing.T) {
+	t.Parallel()
+	tree, m := newMasked(t, false)
+	ctx := context.Background()
+	_, cursor, err := m.Changes(ctx, "")
+	if err != nil {
+		t.Fatalf("FS.Changes() error = %v", err)
+	}
+	write(t, tree, "sub/.a2a/other", "x")
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		write(t, tree, "new.go", "x")
+	}()
+	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	changes, _, err := m.Changes(wait, cursor)
+
+	if err != nil {
+		t.Fatalf("FS.Changes() error = %v", err)
+	}
+	var got []string
+	for _, c := range changes {
+		got = append(got, c.Path)
+	}
+	if diff := cmp.Diff([]string{"new.go"}, got); diff != "" {
+		t.Fatalf("FS.Changes() wrong paths (-want +got) diff = %s", diff)
+	}
+}
+
+func TestMaskOpenRangeRefusesNegativeOffset(t *testing.T) {
+	t.Parallel()
+	_, m := newMasked(t, false)
+
+	_, err := m.(fsys.RangeOpener).OpenRange(context.Background(), ".mcp.json", -1, -1)
+
+	if !errors.Is(err, fs.ErrInvalid) {
+		t.Fatalf("FS.OpenRange(.mcp.json, -1) error = %v, want %v", err, fs.ErrInvalid)
 	}
 }
 

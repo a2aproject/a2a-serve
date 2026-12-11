@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/a2aproject/a2a-serve/core/fsys"
@@ -498,6 +499,9 @@ func (st *syncState) resync(ctx context.Context, cursor string) error {
 		if _, there := remote[p]; there || !ok || version(local[p]) != b.Local {
 			continue
 		}
+		if local[p].Mode.IsDir() && st.changedUnder(ctx, p) {
+			continue
+		}
 		if err := st.removeLocal(p); err != nil {
 			return err
 		}
@@ -513,8 +517,12 @@ func (st *syncState) resync(ctx context.Context, cursor string) error {
 			return err
 		}
 	}
+	// An entry that the tree removed and the agent changed stays, so that
+	// the sync out finds the conflict.
 	for p := range st.base.Entries {
-		if _, ok := remote[p]; !ok {
+		_, inTree := remote[p]
+		_, inDir := local[p]
+		if !inTree && !inDir {
 			delete(st.base.Entries, p)
 		}
 	}
@@ -568,6 +576,11 @@ func (st *syncState) pull(ctx context.Context, info fsys.Info) error {
 	}
 	if errors.Is(err, fs.ErrNotExist) {
 		// The tree removed it since; its removal comes with the next sync.
+		return nil
+	}
+	if errors.Is(err, syscall.ENOTDIR) {
+		// The agent replaced a directory above p with another kind of
+		// entry, which stays; the sync out finds the conflict.
 		return nil
 	}
 	if err != nil {
@@ -632,8 +645,9 @@ func (st *syncState) forget(p string) {
 }
 
 // treeChangedUnder reports whether the tree changed an entry under the
-// directory p since the last sync. The entries it didn't change go with
-// the directory, which the directory of the process no longer has.
+// directory p since the last sync, or holds an agent directory there,
+// which the sync never removes. The entries it didn't change go with the
+// directory, which the directory of the process no longer has.
 func (st *syncState) treeChangedUnder(ctx context.Context, p string) (bool, error) {
 	entries, err := st.tree.ReadDir(ctx, p)
 	if err != nil {
@@ -641,7 +655,7 @@ func (st *syncState) treeChangedUnder(ctx context.Context, p string) (bool, erro
 	}
 	for _, e := range entries {
 		if skipped(e.Path) {
-			continue
+			return true, nil
 		}
 		b, ok := st.base.Entries[e.Path]
 		if !ok || version(e) != b.Tree {
@@ -656,36 +670,45 @@ func (st *syncState) treeChangedUnder(ctx context.Context, p string) (bool, erro
 	return false, nil
 }
 
-// syncOut writes the directory's changes to the tree.
+// syncOut writes the directory's changes to the tree, and stores what it
+// wrote also when it stopped early.
 func (st *syncState) syncOut(ctx context.Context) error {
 	st.written = nil
+	return errors.Join(st.pushAll(ctx), st.save())
+}
+
+func (st *syncState) pushAll(ctx context.Context) error {
 	local, err := st.walkLocal(ctx)
 	if err != nil {
 		return err
 	}
-	lost, err := st.pushChanges(ctx, local)
-	// The removals can make room in a full tree for the rest.
+	lost, err := st.pushChanges(ctx, local, nil)
+	// The removals can make room in a full tree for the rest. The tree's
+	// entries taken for conflicts changed the directory, so each pass
+	// walks it again.
 	if errors.Is(err, fsys.ErrFull) {
-		if rerr := st.pushRemovals(ctx, local, lost); rerr != nil {
-			return errors.Join(err, rerr)
+		if local, err = st.walkLocal(ctx); err != nil {
+			return err
 		}
-		lost, err = st.pushChanges(ctx, local)
+		if err := st.pushRemovals(ctx, local, lost); err != nil {
+			return err
+		}
+		if local, err = st.walkLocal(ctx); err != nil {
+			return err
+		}
+		lost, err = st.pushChanges(ctx, local, lost)
 	}
 	if err != nil {
 		return err
 	}
-	if err := st.pushRemovals(ctx, local, lost); err != nil {
-		return err
-	}
-	return st.save()
+	return st.pushRemovals(ctx, local, lost)
 }
 
 // pushChanges writes the entries of the directory that changed since the
-// last sync to the tree, and returns the paths whose tree entry it took
-// instead.
-func (st *syncState) pushChanges(ctx context.Context, local map[string]fsys.Info) ([]string, error) {
+// last sync to the tree, and returns lost with the paths whose tree entry
+// it took instead.
+func (st *syncState) pushChanges(ctx context.Context, local map[string]fsys.Info, lost []string) ([]string, error) {
 	placeholders := placeholderDirs(local)
-	var lost []string
 	for _, p := range slices.Sorted(maps.Keys(local)) {
 		l := local[p]
 		b, ok := st.base.Entries[p]
@@ -824,8 +847,14 @@ func (st *syncState) push(ctx context.Context, l fsys.Info, b syncEntry, ok bool
 }
 
 // pushRemoved removes from the tree what the directory removed, unless the
-// tree changed it since the last sync.
+// tree changed it since the last sync, or a conflict under it brought it
+// back.
 func (st *syncState) pushRemoved(ctx context.Context, p string) error {
+	if _, err := st.local.Stat(ctx, p); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	cur, err := st.tree.Stat(ctx, p)
 	if errors.Is(err, fs.ErrNotExist) {
 		st.forget(p)

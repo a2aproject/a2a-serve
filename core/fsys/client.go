@@ -111,8 +111,17 @@ func ClientWithOptions(rawURL string, opts ClientOptions) (FS, error) {
 	return c, nil
 }
 
-// pastDeadlineTimeout bounds the request of Changes whose deadline passed.
-const pastDeadlineTimeout = 10 * time.Second
+const (
+	// pastDeadlineTimeout bounds the request of Changes whose deadline
+	// passed.
+	pastDeadlineTimeout = 10 * time.Second
+	// A request for changes that returns none sooner than minChangesWait
+	// is repeated after a backoff from minChangesBackoff to
+	// maxChangesBackoff.
+	minChangesWait    = time.Second
+	minChangesBackoff = 100 * time.Millisecond
+	maxChangesBackoff = 5 * time.Second
+)
 
 func noRedirects(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
@@ -417,11 +426,13 @@ func (c *client) Remove(ctx context.Context, p string) error {
 }
 
 func (c *client) Changes(ctx context.Context, cursor string) ([]Info, string, error) {
+	var backoff time.Duration
 	for {
 		wait := MaxChangesWait
 		if d, ok := ctx.Deadline(); ok {
 			wait = min(wait, max(time.Until(d), 0))
 		}
+		start := time.Now()
 		changes, next, err := c.changesOnce(ctx, cursor, wait)
 		if err != nil {
 			if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
@@ -435,9 +446,30 @@ func (c *client) Changes(ctx context.Context, cursor string) ([]Info, string, er
 		if _, ok := ctx.Deadline(); ok && wait < MaxChangesWait {
 			return nil, cursor, nil
 		}
-		if err := ctx.Err(); err != nil {
+		// A server that answers before it waited gets asked again later.
+		if time.Since(start) < minChangesWait {
+			backoff = min(max(2*backoff, minChangesBackoff), maxChangesBackoff)
+		} else {
+			backoff = 0
+		}
+		if err := sleep(ctx, backoff); err != nil {
 			return nil, "", err
 		}
+	}
+}
+
+// sleep waits for d or for ctx to end.
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
