@@ -262,7 +262,7 @@ func runRelay(ctx context.Context, cfg *globalConfig, d relaydir.Dir, b relayBac
 // manager writes stderr to the log, and stderr otherwise, which Cloud Run
 // collects.
 func relayBackendLog(cfg *globalConfig, d relaydir.Dir, b relayBackend) (io.Writer, func(), error) {
-	toLog := writesTo(os.Stderr, d.LogPath())
+	toLog := logfile.WritesTo(os.Stderr, d.LogPath())
 	if out, ok := cfg.Out.(*os.File); !toLog && (cfg.verbose || !ok || !term.IsTerminal(int(out.Fd()))) {
 		return cfg.stderr(), func() {}, nil
 	}

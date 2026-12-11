@@ -58,6 +58,9 @@ func callerQuestionEvent(task a2a.TaskInfoProvider, q *agentproxy.CallerQuestion
 	info := task.TaskInfo()
 	msg.TaskID, msg.ContextID = info.TaskID, info.ContextID
 	msg.Metadata = map[string]any{callerQuestionKey: q.Rec.ID}
+	if q.Msg != nil {
+		msg.Extensions = q.Msg.Extensions
+	}
 	return a2a.NewStatusUpdateEvent(task, a2a.TaskStateInputRequired, msg)
 }
 

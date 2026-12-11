@@ -125,6 +125,7 @@ These came from the user-simulation round at `9341d2f`, and their locations refe
 - **`recipe --yes` reports one missing variable per run** (`internal/cli/recipe.go:437-445`). Each run names the variable and the flag that sets it.
 - **`pair invite --webhook -o json` prints a zero `created` time for the new node** (`internal/pairings/pairings.go:240-252`). `pair get` shows the real time.
 - **In an agent-to-agent call, the caller's agent may run `a2a send --task-id <callee task> once` itself.** That is model behavior. The callee's real approval reaches the user as its own task.
+- **A failed task drops the JSON-RPC `error.data` of the agent's ACP error from the text callers see** (from #687, `internal/agentsrv/executor.go:139-160`). #211 chose this: callers get the agent's message, and the server logs the full error with the task ID as `the agent failed the turn`, which the owner reads with `a2a-serve logs`.
 - **Polish from the review at `cb010cd`:** `pair list` outside an agent directory fails with a hint, as documented. `pair invite -o json` gives `code` as a string and `pair set --rotate -o json` as an object. The `local` pairing shows `LAST USED never`. Rerunning `start claude --secret KEY` in a new shell asks for the stored key again, and later runs are `a2a-serve start` per the docs. The doctor detail reads `unknown command "serve" for "a2a"` (`internal/doctor/cli.go:118`).
 
 ### User testing

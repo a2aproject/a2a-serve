@@ -122,6 +122,17 @@ func Rotate(path string, limit int64, writers ...*os.File) error {
 	return copyTruncate(path, path+".1")
 }
 
+// WritesTo reports whether out is the file at path, as the output of a
+// detached start or of a service is its log.
+func WritesTo(out io.Writer, path string) bool {
+	f, ok := out.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && sameFile(f, info)
+}
+
 func sameFile(f *os.File, info os.FileInfo) bool {
 	if f == nil {
 		return false

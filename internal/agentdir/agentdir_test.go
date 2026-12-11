@@ -816,6 +816,9 @@ func TestAlreadyRunning(t *testing.T) {
 			if want := fmt.Sprintf(tc.want, d.Root); err == nil || err.Error() != want {
 				t.Fatalf("Dir.AlreadyRunning() error = %v, want %v", err, want)
 			}
+			if _, ok := errors.AsType[*AlreadyRunningError](err); !ok {
+				t.Fatalf("Dir.AlreadyRunning() error = %T, want *AlreadyRunningError", err)
+			}
 		})
 	}
 }

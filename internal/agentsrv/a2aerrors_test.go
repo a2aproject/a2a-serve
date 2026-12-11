@@ -306,3 +306,72 @@ func TestNodeBodyTooLargeIsA2AError(t *testing.T) {
 		})
 	}
 }
+
+func TestListTasksRefusesUnknownStatus(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	owner := "Bearer " + ts.pair("me", auth.RoleOwner)
+	tests := []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		jsonrpc bool
+		want    a2aErrorBody
+	}{
+		{
+			name: "JSON-RPC", method: http.MethodPost, path: "/", jsonrpc: true,
+			body: `{"jsonrpc":"2.0","id":7,"method":"ListTasks","params":{"status":"TASK_STATE_BOGUS"}}`,
+			want: a2aErrorBody{Status: http.StatusBadRequest, Code: -32602, Reason: "INVALID_PARAMS"},
+		},
+		{
+			name: "REST", method: http.MethodGet, path: "/tasks?status=TASK_STATE_BOGUS",
+			want: a2aErrorBody{Status: http.StatusBadRequest, Code: http.StatusBadRequest, Reason: "INVALID_PARAMS"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req, err := http.NewRequest(tc.method, ts.localURL()+tc.path, strings.NewReader(tc.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header = http.Header{"Content-Type": {"application/json"}, "Authorization": {owner}, "A2a-Version": {"1.0"}}
+			resp, err := testHTTP.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s error = %v", tc.method, tc.path, err)
+			}
+			defer func() {
+				if err := resp.Body.Close(); err != nil {
+					t.Errorf("closing the body: %v", err)
+				}
+			}()
+
+			got := readA2AError(t, resp, tc.jsonrpc)
+
+			if !strings.Contains(got.Message, `unknown task state "TASK_STATE_BOGUS"`) {
+				t.Fatalf("%s %s message = %q, want it to name the unknown state", tc.method, tc.path, got.Message)
+			}
+			got.Message = ""
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Fatalf("%s %s wrong result (-want +got) diff = %s", tc.method, tc.path, diff)
+			}
+		})
+	}
+}
+
+func TestListTasksFiltersByKnownStatus(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t, serverOpts{})
+	c := ts.client(ts.pair("me", auth.RoleOwner))
+	send(t, c, userText("hello", "", ""))
+
+	res, err := c.ListTasks(t.Context(), &a2a.ListTasksRequest{Status: a2a.TaskStateWorking})
+	if err != nil {
+		t.Fatalf("ListTasks() error = %v", err)
+	}
+
+	if len(res.Tasks) != 0 {
+		t.Fatalf("ListTasks(working) = %d tasks, want none", len(res.Tasks))
+	}
+}
