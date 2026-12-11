@@ -66,9 +66,9 @@ func (t *PostedTurn) Accept(err error) {
 	}
 }
 
-// errTurnDropped is what a posted turn removed before it was sent is
+// ErrTurnDropped is what a posted turn removed before it was sent is
 // accepted with.
-var errTurnDropped = errors.New("the turn was dropped before it was sent")
+var ErrTurnDropped = errors.New("the turn was dropped before it was sent")
 
 // heldTurn is a posted turn waiting in its context's line.
 type heldTurn struct {
@@ -154,12 +154,19 @@ func (p *PostedTurns) next(contextID string) (*heldTurn, bool) {
 	return t, true
 }
 
-// empty reports whether a context's line has no turns.
-func (p *PostedTurns) empty(contextID string) bool {
+// removeIfEmpty removes a context's line if it has no turns, and reports
+// whether it did, or the line is gone.
+func (p *PostedTurns) removeIfEmpty(contextID string, line *postLine) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	line := p.lines[contextID]
-	return line == nil || len(line.turns) == 0
+	if p.lines[contextID] != line {
+		return true
+	}
+	if len(line.turns) > 0 {
+		return false
+	}
+	delete(p.lines, contextID)
+	return true
 }
 
 // drop removes the waiting turns with key from every line.
@@ -193,7 +200,7 @@ func (p *PostedTurns) dropWhere(match func(*heldTurn) bool) {
 	}
 	p.mu.Unlock()
 	for _, h := range dropped {
-		h.accept(errTurnDropped)
+		h.accept(ErrTurnDropped)
 	}
 }
 
@@ -208,17 +215,41 @@ func (c *ChatTurns) InjectTurn(ctx context.Context, t PostedTurn) error {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
-	line, isNew := c.posted.add(t)
+	line, isNew, err := c.addPosted(t)
+	if err != nil {
+		return err
+	}
 	if line == nil {
 		slog.Info("merged a turn into the one waiting in its context", "context", t.ContextID, "key", t.Key)
 		return nil
 	}
 	if isNew {
 		held := c.holdsTurns(ctx, t.ContextID, false)
-		go c.post(ctx, t.ContextID, line, chName, messenger.ConvKey(conv), held)
+		go func() {
+			defer c.running.Done()
+			c.post(ctx, t.ContextID, line, chName, messenger.ConvKey(conv), held)
+		}()
 	}
 	return nil
 }
+
+// addPosted puts t in its context's line like [PostedTurns.add], and counts
+// the goroutine a new line needs in Wait. It refuses t once Wait started.
+func (c *ChatTurns) addPosted(t PostedTurn) (*postLine, bool, error) {
+	c.stopMu.Lock()
+	defer c.stopMu.Unlock()
+	if c.stopped {
+		return nil, false, errStopping
+	}
+	line, isNew := c.posted.add(t)
+	if isNew {
+		c.running.Add(1)
+	}
+	return line, isNew, nil
+}
+
+// errStopping refuses a turn posted while the server stops.
+var errStopping = errors.New("the server is stopping")
 
 // DropPosted removes the turns with key that wait to be posted, such as
 // the runs of a removed schedule.
@@ -246,7 +277,7 @@ func (c *ChatTurns) post(ctx context.Context, contextID string, line *postLine, 
 
 // awaitTurn waits until the context's latest task holds turns no longer,
 // holding the conversation if the context has one. It reports false when
-// ctx ends.
+// ctx ends, or the line emptied while the task holds turns.
 func (c *ChatTurns) awaitTurn(ctx context.Context, contextID string, line *postLine, chName string, conv messenger.ConvKey, held bool) (func(), bool) {
 	for {
 		changed, unsubscribe := c.bus.SubscribeContext(contextID)
@@ -255,9 +286,16 @@ func (c *ChatTurns) awaitTurn(ctx context.Context, contextID string, line *postL
 			unlock = c.queue.lock(chName, conv)
 		}
 		held = c.holdsTurns(ctx, contextID, held)
-		if !held || c.posted.empty(contextID) {
+		if !held {
 			unsubscribe()
 			return unlock, true
+		}
+		// A turn added after the line emptied starts a new line, which
+		// waits for the task itself.
+		if c.posted.removeIfEmpty(contextID, line) {
+			unsubscribe()
+			unlock()
+			return nil, false
 		}
 		unlock()
 		select {
@@ -280,10 +318,16 @@ func (c *ChatTurns) send(ctx context.Context, t *heldTurn, chName string, conv m
 	}
 	ch := c.supervisor.Messenger(chName)
 	if ch == nil {
+		// The end of the turn's task forgets the context; a turn that
+		// starts no task forgets it here, unless a task before it runs.
+		had := c.unattended.Has(t.ContextID)
 		c.unattended.Add(t.ContextID)
 		_, err := c.sender.SendMessage(auth.InProcess(ctx, t.User), &a2a.SendMessageRequest{Message: msg, Config: &a2a.SendMessageConfig{ReturnImmediately: true}})
 		if err != nil {
 			slog.Error("posting a turn", "context", t.ContextID, "error", err)
+			if !had {
+				c.unattended.Remove(t.ContextID)
+			}
 		}
 		t.accept(err)
 		return

@@ -40,12 +40,22 @@ import (
 type sendingHandler struct {
 	a2asrv.RequestHandler
 	err    error
+	mu     sync.Mutex
 	caller auth.Principal
 }
 
 func (h *sendingHandler) SendMessage(ctx context.Context, _ *a2a.SendMessageRequest) (a2a.SendMessageResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.caller, _ = auth.Caller(ctx)
 	return nil, h.err
+}
+
+// sent returns whom the last answer was sent as, or "".
+func (h *sendingHandler) sent() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.caller.ID
 }
 
 func newService(t *testing.T, h a2asrv.RequestHandler, opts ...func(*Deps)) *Service {
@@ -395,6 +405,42 @@ func TestOnQuestion(t *testing.T) {
 				t.Fatalf("OnQuestion() asked chats wrong result (-want +got) diff = %s", diff)
 			}
 		})
+	}
+}
+
+func TestOnQuestionStoresTheQuestionBeforeItReturns(t *testing.T) {
+	t.Parallel()
+	svc := newService(t, &sendingHandler{}, func(d *Deps) { d.Unattended = func(string) bool { return true } })
+	ctx := context.Background()
+
+	svc.OnQuestion(ctx, &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}, question.FromMessage(permissionMessage(t)))
+	svc.CloseQuestions(ctx, "t1")
+
+	waitFor(t, "the question to be closed", func() bool {
+		open, err := svc.store.UnansweredQuestions(ctx)
+		if err != nil {
+			t.Fatalf("UnansweredQuestions() error = %v", err)
+		}
+		return len(open) == 0
+	})
+}
+
+func TestCloseQuestionsStopsTheApprovalTimeout(t *testing.T) {
+	t.Parallel()
+	h := &sendingHandler{}
+	svc := newService(t, h, func(d *Deps) {
+		d.User = func(context.Context, string) bool { return true }
+		d.UserTimeout = 50 * time.Millisecond
+	})
+	ctx := context.Background()
+	storeTask(t, svc, "t1", a2a.TaskStateInputRequired)
+
+	svc.OnQuestion(ctx, &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}, question.FromMessage(permissionMessage(t)))
+	svc.CloseQuestions(ctx, "t1")
+	time.Sleep(200 * time.Millisecond)
+
+	if got := h.sent(); got != "" {
+		t.Fatalf("answer sent by %q after the question closed, want none", got)
 	}
 }
 
@@ -767,5 +813,16 @@ func TestUserApprovalTimeoutRetriesWhileAnotherAnswerHoldsTheQuestion(t *testing
 	}
 	if got.AnsweredBy != timeoutPrincipal.ID {
 		t.Fatalf("question answered by %q, want %q", got.AnsweredBy, timeoutPrincipal.ID)
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,11 +35,13 @@ import (
 	"github.com/a2aproject/a2a-go/v2/a2aext/structuredinput"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/a2aproject/a2a-serve/internal/a2aerr"
 	"github.com/a2aproject/a2a-serve/internal/a2atext"
 	"github.com/a2aproject/a2a-serve/internal/agentdir"
 	"github.com/a2aproject/a2a-serve/internal/agentrun"
+	"github.com/a2aproject/a2a-serve/internal/agentsrv/agentproxy"
 	"github.com/a2aproject/a2a-serve/internal/agentsrv/approvals"
 	"github.com/a2aproject/a2a-serve/internal/agentsrv/chat"
 	"github.com/a2aproject/a2a-serve/internal/auth"
@@ -153,6 +156,83 @@ func TestCancelStopsTurnAfterConsumerStops(t *testing.T) {
 	}
 }
 
+func TestCancelKeepsTheNotesAndRelayedEventsOfTheExecution(t *testing.T) {
+	t.Parallel()
+	relayed := newRelayEvents()
+	exec := &observedExecutor{inner: &turnExecutor{}, bus: chat.NewBus(), notes: agentrun.NewNotes(), approvals: testApprovals(t), relayed: relayed}
+	execCtx := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+	started, release := make(chan struct{}), make(chan struct{})
+	turn := func(yield func(a2a.Event, error) bool) {
+		if !yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+			return
+		}
+		close(started)
+		<-release
+		yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateCompleted, nil), nil)
+	}
+	done := make(chan []a2a.Event)
+	go func() {
+		var events []a2a.Event
+		for ev, err := range exec.publish(context.Background(), execCtx, turn) {
+			if err != nil {
+				t.Errorf("publish() error = %v", err)
+			}
+			events = append(events, ev)
+		}
+		done <- events
+	}()
+	<-started
+	exec.notes.Add("t1", "rejected git push")
+
+	for _, err := range exec.Cancel(context.Background(), execCtx) {
+		if err != nil {
+			t.Fatalf("Cancel() error = %v", err)
+		}
+	}
+	progress := a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("building")))
+	relayed.publish(agentproxy.Claims{ContextID: "c1", TaskID: "t1"}, "coder", progress)
+	close(release)
+
+	var texts []string
+	for _, ev := range <-done {
+		texts = append(texts, a2atext.Message(eventMessage(ev)))
+	}
+	if diff := cmp.Diff([]string{"", "[coder] building", "rejected git push"}, texts); diff != "" {
+		t.Fatalf("events of the execution wrong result (-want +got) diff = %s", diff)
+	}
+}
+
+func TestFailedExecutionEndsItsFollowers(t *testing.T) {
+	t.Parallel()
+	bus := chat.NewBus()
+	exec := &observedExecutor{bus: bus, notes: agentrun.NewNotes(), approvals: testApprovals(t)}
+	execCtx := &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1"}
+	events, unsubscribe := bus.Subscribe("t1")
+	defer unsubscribe()
+	turn := func(yield func(a2a.Event, error) bool) {
+		if yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateWorking, nil), nil) {
+			yield(nil, errors.New("the agent crashed"))
+		}
+	}
+
+	for range exec.publish(context.Background(), execCtx, turn) {
+	}
+
+	var states []a2a.TaskState
+	timeout := time.After(time.Second)
+	for {
+		ev, ok := events.Next(context.Background(), timeout)
+		if !ok {
+			break
+		}
+		state, _ := eventState(ev)
+		states = append(states, state)
+	}
+	if diff := cmp.Diff([]a2a.TaskState{a2a.TaskStateWorking, a2a.TaskStateFailed}, states); diff != "" {
+		t.Fatalf("states the followers got wrong result (-want +got) diff = %s", diff)
+	}
+}
+
 // statusExecutor yields one status update.
 type statusExecutor struct {
 	state a2a.TaskState
@@ -186,7 +266,7 @@ func TestUnattendedQuestionIsAskedAfterExecutionEnds(t *testing.T) {
 		ends:      newTaskEnds(bus, ts.srv.approvals, ts.srv.unattended),
 		notes:     agentrun.NewNotes(),
 	}
-	execCtx := &a2asrv.ExecutorContext{TaskID: a2a.NewTaskID(), ContextID: contextID}
+	execCtx := &a2asrv.ExecutorContext{TaskID: a2a.NewTaskID(), ContextID: contextID, Message: userText("ask", "", "")}
 
 	// a2a-go processes an event after the executor yields it. An answer sent
 	// before the execution is done with the event fails as concurrent.
@@ -617,6 +697,75 @@ func TestObservedExecutorCleanupForgetsUnattendedContextOfEndedTask(t *testing.T
 			}
 			if !unattended.Has("c2") {
 				t.Fatalf("unattended.Has(c2) = false, want true for another context")
+			}
+		})
+	}
+}
+
+// askedNotifier counts the questions sent to the owner chat.
+type askedNotifier struct {
+	asked atomic.Int64
+}
+
+func (n *askedNotifier) Ask(context.Context, approvals.Chat, string, store.Question) { n.asked.Add(1) }
+
+func (n *askedNotifier) OwnerChat(context.Context) (approvals.Chat, bool) {
+	return approvals.Chat{Messenger: "telegram", Conv: "dm1"}, true
+}
+
+func (n *askedNotifier) MarkAnswered(context.Context, string, string, string) {}
+
+func (n *askedNotifier) MarkClosed(context.Context, string) {}
+
+func (n *askedNotifier) Follow(_ context.Context, _ store.Question, _ auth.Principal, deliver func() error) error {
+	return deliver()
+}
+
+func TestCleanupAsksOnlyTheQuestionOfAnExecution(t *testing.T) {
+	t.Parallel()
+	asking := func(t *testing.T, metadata map[string]any) *a2a.Task {
+		optionSchema := &jsonschema.Schema{Type: "string", OneOf: []*jsonschema.Schema{
+			{Const: jsonschema.Ptr[any]("once"), Title: "Allow"}, {Const: jsonschema.Ptr[any]("reject"), Title: "Deny"},
+		}}
+		part, err := structuredinput.NewSchemaPart("tool1", &jsonschema.Schema{Type: "object", Title: "git push", Properties: map[string]*jsonschema.Schema{"option": optionSchema}})
+		if err != nil {
+			t.Fatalf("structuredinput.NewSchemaPart() error = %v", err)
+		}
+		msg := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("Run git push?"), part)
+		msg.Metadata = metadata
+		return &a2a.Task{ID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired, Message: msg}}
+	}
+	tests := []struct {
+		name      string
+		message   *a2a.Message
+		metadata  map[string]any
+		wantAsked int64
+	}{
+		{name: "execution", message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("push")), wantAsked: 1},
+		{name: "cancel"},
+		{name: "question of another agent", message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("yes")), metadata: map[string]any{approvals.CallerQuestionKey: "q1"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := openTestStore(t)
+			notifier := &askedNotifier{}
+			svc := approvals.New(approvals.Deps{
+				Records:    approvals.NewRecords(approvals.RecordsDeps{Store: st, Tasks: st.Tasks("", func(context.Context) (string, bool, error) { return "", true, nil })}),
+				Notifier:   notifier,
+				Unattended: func(string) bool { return true },
+			})
+			bus := chat.NewBus()
+			e := &observedExecutor{bus: bus, approvals: svc, ends: newTaskEnds(bus, svc, &chat.ContextSet{}), notes: agentrun.NewNotes()}
+
+			e.Cleanup(context.Background(), &a2asrv.ExecutorContext{TaskID: "t1", ContextID: "c1", Message: tc.message}, asking(t, tc.metadata), nil)
+
+			if tc.wantAsked > 0 {
+				waitFor(t, "the question to be asked", func() bool { return notifier.asked.Load() >= tc.wantAsked })
+			}
+			time.Sleep(100 * time.Millisecond)
+			if got := notifier.asked.Load(); got != tc.wantAsked {
+				t.Fatalf("questions asked after Cleanup() = %d, want %d", got, tc.wantAsked)
 			}
 		})
 	}

@@ -48,7 +48,20 @@ func (f *fakeTurns) InjectTurn(_ context.Context, t chat.PostedTurn) error {
 	return nil
 }
 
-func (f *fakeTurns) DropPosted(string) {}
+// DropPosted refuses the posted turns with key, as a dropped turn is.
+func (f *fakeTurns) DropPosted(key string) {
+	f.mu.Lock()
+	var dropped []chat.PostedTurn
+	for _, t := range f.posted {
+		if t.Key == key {
+			dropped = append(dropped, t)
+		}
+	}
+	f.mu.Unlock()
+	for _, t := range dropped {
+		t.Accept(chat.ErrTurnDropped)
+	}
+}
 
 func (f *fakeTurns) ContextOf(context.Context, string, messenger.ConvKey) (string, error) {
 	return "", errors.New("no chats")
@@ -180,6 +193,24 @@ func TestSchedulesRetryRefusedRuns(t *testing.T) {
 				t.Fatalf("turns posted after the retry was accepted = %d, want 2", got)
 			}
 		})
+	}
+}
+
+func TestSchedulesRecreatedScheduleDoesNotRetryTheDroppedRun(t *testing.T) {
+	t.Parallel()
+	fx := newSchedulesFixture(t)
+	due := time.Now().Add(-time.Minute).Truncate(time.Second)
+	fx.addSchedule(t, store.Schedule{Name: "hourly", Cron: "@hourly", NextRun: due})
+	fx.sc.RunDue(fx.ctx)
+
+	if err := fx.sc.Service().Remove(fx.ctx, "hourly", auth.Owner()); err != nil {
+		t.Fatalf("Service.Remove() error = %v", err)
+	}
+	fx.addSchedule(t, store.Schedule{Name: "hourly", Cron: "@hourly", NextRun: time.Now().Add(time.Hour)})
+	fx.sc.RunDue(fx.ctx)
+
+	if got := len(fx.turns.turns()); got != 1 {
+		t.Fatalf("turns posted after the schedule was made again = %d, want 1", got)
 	}
 }
 

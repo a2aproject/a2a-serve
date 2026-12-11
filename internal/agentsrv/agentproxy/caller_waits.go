@@ -122,18 +122,24 @@ func (ws *Watches) redirect(contextID string, o CallerOutcome) {
 	}
 }
 
-// awaited reports whether a task in contextID waits for another agent
-// after its caller answered that agent's question.
-func (ws *Watches) awaited(contextID string) bool {
-	ws.mu.Lock()
-	defer ws.mu.Unlock()
-	cw := ws.callers[contextID]
-	return cw != nil && cw.outcomes != nil
+// awaits reports whether cw waits for agent's task taskID after its
+// caller answered that agent's question.
+func (cw *callerWait) awaits(agent, taskID string) bool {
+	return cw != nil && cw.outcomes != nil && cw.agent == agent && cw.taskID == taskID
 }
 
-// toCaller hands a question to the A2A caller waiting in contextID, and
-// reports whether one took it.
-func (ws *Watches) toCaller(contextID string, q *CallerQuestion) bool {
+// awaited reports whether a task in contextID waits for agent's task taskID
+// after its caller answered that agent's question.
+func (ws *Watches) awaited(contextID, agent, taskID string) bool {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.callers[contextID].awaits(agent, taskID)
+}
+
+// toCaller hands a question of agent's task taskID to the A2A caller
+// waiting in contextID, and reports whether one took it. A caller who waits
+// for another task doesn't.
+func (ws *Watches) toCaller(contextID, agent, taskID string, q *CallerQuestion) bool {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	cw := ws.callers[contextID]
@@ -141,6 +147,9 @@ func (ws *Watches) toCaller(contextID string, q *CallerQuestion) bool {
 	case cw == nil:
 		return false
 	case cw.outcomes != nil:
+		if !cw.awaits(agent, taskID) {
+			return false
+		}
 		select {
 		case cw.outcomes <- CallerOutcome{Question: q}:
 			return true
@@ -154,13 +163,13 @@ func (ws *Watches) toCaller(contextID string, q *CallerQuestion) bool {
 	return true
 }
 
-// resultToCaller hands a watched result to a task in its context which
-// waits for it, and reports whether one took it.
-func (ws *Watches) resultToCaller(t chat.PostedTurn) bool {
+// resultToCaller hands the result of the watched task w to a task in its
+// context which waits for it, and reports whether one took it.
+func (ws *Watches) resultToCaller(w store.Watch, t chat.PostedTurn) bool {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	cw := ws.callers[t.ContextID]
-	if cw == nil || cw.outcomes == nil {
+	if !cw.awaits(w.Contact, w.TaskID) {
 		return false
 	}
 	select {
@@ -177,7 +186,7 @@ func (ws *Watches) endToCaller(w store.Watch, reason string) {
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
 	cw := ws.callers[w.OriginContextID]
-	if cw == nil || cw.outcomes == nil || cw.agent != w.Contact || cw.taskID != w.TaskID {
+	if !cw.awaits(w.Contact, w.TaskID) {
 		return
 	}
 	select {

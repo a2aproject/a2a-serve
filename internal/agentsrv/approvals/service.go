@@ -25,6 +25,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -157,6 +158,12 @@ type Service struct {
 	user         func(ctx context.Context, contextID string) bool
 	userTimeout  time.Duration
 	config       func() *agentdir.Config
+
+	// timers reject the questions nobody answers in time, by the task of a
+	// member's question and by the record of a guest's question, until the
+	// question closes.
+	timersMu sync.Mutex
+	timers   map[string]*time.Timer
 }
 
 // New returns the approvals service of deps.
@@ -172,8 +179,42 @@ func New(deps Deps) *Service {
 		user:         deps.User,
 		userTimeout:  deps.UserTimeout,
 		config:       deps.Config,
+		timers:       map[string]*time.Timer{},
 	}
 }
+
+// afterTimeout calls f after d unless stopTimer(key) runs first. A later
+// timer of key replaces it.
+func (s *Service) afterTimeout(key string, d time.Duration, f func()) {
+	s.timersMu.Lock()
+	defer s.timersMu.Unlock()
+	if t := s.timers[key]; t != nil {
+		t.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(d, func() {
+		s.timersMu.Lock()
+		if s.timers[key] == t {
+			delete(s.timers, key)
+		}
+		s.timersMu.Unlock()
+		f()
+	})
+	s.timers[key] = t
+}
+
+// stopTimer stops the timer of key.
+func (s *Service) stopTimer(key string) {
+	s.timersMu.Lock()
+	defer s.timersMu.Unlock()
+	if t := s.timers[key]; t != nil {
+		t.Stop()
+		delete(s.timers, key)
+	}
+}
+
+// taskTimer is the key of the timer of a member's question of a task.
+func taskTimer(taskID a2a.TaskID) string { return "task:" + string(taskID) }
 
 // ErrNotApprover is returned when someone who may not approve answers an approval.
 var ErrNotApprover = errors.New("only the person who started the task or an owner can answer this")
@@ -245,24 +286,25 @@ func (s *Service) OnQuestion(ctx context.Context, execCtx *a2asrv.ExecutorContex
 	guest := s.guest != nil && s.guest(ctx, execCtx.ContextID)
 	if !guest && s.user != nil && s.user(ctx, execCtx.ContextID) {
 		taskID, contextID := execCtx.TaskID, execCtx.ContextID
-		time.AfterFunc(s.userTimeout, func() { s.expireTask(context.WithoutCancel(ctx), taskID, contextID, q) })
+		s.afterTimeout(taskTimer(taskID), s.userTimeout, func() { s.expireTask(context.WithoutCancel(ctx), taskID, contextID, q) })
 	}
 	if !guest && (s.unattended == nil || !s.unattended(execCtx.ContextID)) {
 		return
 	}
 	ctx = context.WithoutCancel(ctx)
 	starter := s.Starter(ctx, execCtx.TaskID)
+	// The record exists before the task's next execution can close it.
+	rec, err := s.NewRecord(ctx, execCtx.TaskID, execCtx.ContextID, "", starter, q)
+	if err != nil {
+		slog.Error("storing question", "error", err)
+		return
+	}
+	header := fmt.Sprintf("%s needs your approval", auth.DisplayPrincipal(starter))
+	if guest {
+		s.afterTimeout(rec.ID, s.guestTimeout, func() { s.expire(ctx, rec.ID) })
+		header = fmt.Sprintf("%s needs your approval, or it is rejected in %s", guestName(starter), ApprovalTimeout(s.guestTimeout))
+	}
 	go func() {
-		rec, err := s.NewRecord(ctx, execCtx.TaskID, execCtx.ContextID, "", starter, q)
-		if err != nil {
-			slog.Error("storing question", "error", err)
-			return
-		}
-		header := fmt.Sprintf("%s needs your approval", auth.DisplayPrincipal(starter))
-		if guest {
-			time.AfterFunc(s.guestTimeout, func() { s.expire(ctx, rec.ID) })
-			header = fmt.Sprintf("%s needs your approval, or it is rejected in %s", guestName(starter), ApprovalTimeout(s.guestTimeout))
-		}
 		to, ok := s.notifier.OwnerChat(ctx)
 		if !ok {
 			slog.Info("approval waits in the inspector: no owner chat", "task", execCtx.TaskID, "question", rec.ID)
@@ -410,6 +452,7 @@ func (r *Records) remoteWaiting(ctx context.Context, rec store.Question) (bool, 
 // waits for input. The questions are listed before it returns, so that a
 // question the task asks next stays open, and closed in the background.
 func (s *Service) CloseQuestions(ctx context.Context, taskID a2a.TaskID) {
+	s.stopTimer(taskTimer(taskID))
 	ids, err := s.store.UnansweredQuestionsOf(ctx, string(taskID))
 	if err != nil {
 		slog.Warn("listing the questions of a task", "task", taskID, "error", err)
@@ -436,6 +479,7 @@ func (s *Service) CloseStale(ctx context.Context) {
 // shows where they were asked that they can no longer be answered.
 func (s *Service) Close(ctx context.Context, ids ...string) {
 	for _, id := range ids {
+		s.stopTimer(id)
 		if err := s.store.CloseQuestion(ctx, id); err != nil {
 			slog.Warn("marking a question closed", "question", id, "error", err)
 		}
