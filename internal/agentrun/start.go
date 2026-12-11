@@ -232,11 +232,13 @@ func (r *Runner) startPoolAgent(ctx context.Context, procs *procs, key string) (
 	if parent != "" && parent != key {
 		// Stopping the parent waits for the processes under it to start,
 		// and holds new ones until it ends.
-		base := procs.get(parent)
+		base, unpin := procs.pin(parent)
+		defer unpin()
 		base.childrenMu.RLock()
 		defer base.childrenMu.RUnlock()
 	}
-	ua := procs.get(key)
+	ua, unpin := procs.pin(key)
+	defer unpin()
 	ua.startMu.Lock()
 	defer ua.startMu.Unlock()
 	procs.setParent(ua, parent)
@@ -654,7 +656,7 @@ func (r *Runner) acpConfig(procs *procs) *a2aacp.Config {
 	cfg := &a2aacp.Config{
 		AutoAnswer:   r.decider,
 		SessionStore: r.cfg.Sessions,
-		Session:      r.sessionParams,
+		Session:      r.turns.session(r.sessionParams),
 		Settings:     r.sessionSettings,
 		Turn:         r.countAgentTurn(r.stalls.turn(r.turns.turn(turn))),
 		Converter:    r.toolsDone.converter(r.stalls),

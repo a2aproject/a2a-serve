@@ -563,12 +563,12 @@ func (r *Runner) AdmitTurn(ctx context.Context, key, parent string, stale func(s
 	if a, ok := ctx.Value(admissionKey{}).(*admission); ok {
 		a.counted = true
 	}
-	return r.admitTurn(ctx, key, func(p *procs) { p.setParent(p.get(key), parent) }, stale, answer)
+	return r.admitTurn(ctx, key, &parent, stale, answer)
 }
 
-// admitTurn counts a turn in the process of key, after prepare readies its
-// entry, as AdmitTurn does.
-func (r *Runner) admitTurn(ctx context.Context, key string, prepare func(*procs), stale func(state any) bool, answer bool) (release func(), err error) {
+// admitTurn counts a turn in the process of key, after it records parent,
+// if set, as AdmitTurn does.
+func (r *Runner) admitTurn(ctx context.Context, key string, parent *string, stale func(state any) bool, answer bool) (release func(), err error) {
 	p, err := r.poolOf(ctx, key)
 	if err != nil {
 		return nil, err
@@ -576,10 +576,7 @@ func (r *Runner) admitTurn(ctx context.Context, key string, prepare func(*procs)
 	if p == nil {
 		return func() {}, nil
 	}
-	if prepare != nil {
-		prepare(p)
-	}
-	return p.admit(key, stale, answer)
+	return p.admit(key, parent, stale, answer)
 }
 
 // WaitIdle waits up to d for the turns in the process of key to end, and

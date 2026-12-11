@@ -163,7 +163,7 @@ func TestProcsAdmit(t *testing.T) {
 				defer u.turn(key)()
 			}
 
-			release, err := u.admit(key, changedFrom(tt.want), tt.answer)
+			release, err := u.admit(key, nil, changedFrom(tt.want), tt.answer)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("procs.admit() error = %v, want %v", err, tt.wantErr)
@@ -285,4 +285,173 @@ func TestProcsStopClosesTheProcessesTogether(t *testing.T) {
 		t.Fatalf("procs.stop() error = %v", err)
 	}
 	release()
+}
+
+// within fails t unless f returns within a minute.
+func within(t *testing.T, name string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Minute):
+		t.Fatalf("%s didn't return within a minute", name)
+	}
+}
+
+func TestStopTakesRepeatedKeys(t *testing.T) {
+	t.Parallel()
+	const parent, child = "user:a", "user:a#c"
+	tests := []struct {
+		name string
+		keys []string
+	}{
+		{name: "same key twice", keys: []string{parent, parent}},
+		{name: "parent and child", keys: []string{parent, child}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := &Runner{
+				cfg: Config{Callers: fakeCallers{envs: map[string]Environment{
+					parent: {Pool: "users"},
+					child:  {Pool: "users", Process: &ProcessOptions{Parent: parent}},
+				}}},
+				pools: map[string]*procs{"users": {}},
+			}
+			p := r.pools["users"]
+			closers := map[string]*countingCloser{}
+			for _, key := range []string{parent, child} {
+				a := p.get(key)
+				p.setParent(a, map[string]string{child: parent}[key])
+				closers[key] = &countingCloser{}
+				p.started(a, closers[key], nil)
+			}
+
+			within(t, "Runner.Stop()", func() {
+				release, err := r.Stop(context.Background(), tc.keys...)
+				if err != nil {
+					t.Errorf("Runner.Stop() error = %v", err)
+					return
+				}
+				release()
+			})
+
+			got := map[string]int{}
+			for key, c := range closers {
+				got[key] = c.closed
+			}
+			if diff := cmp.Diff(map[string]int{parent: 1, child: 1}, got); diff != "" {
+				t.Fatalf("Runner.Stop() closed processes wrong result (-want +got) diff = %s", diff)
+			}
+		})
+	}
+}
+
+func TestProcsForgetIdleKeys(t *testing.T) {
+	t.Parallel()
+	key := userKey(0)
+	tests := []struct {
+		name string
+		end  func(t *testing.T, u *procs, a *proc, proc io.Closer)
+	}{
+		{name: "process exited", end: func(_ *testing.T, u *procs, a *proc, proc io.Closer) { u.exited(a, proc) }},
+		{name: "idle process closed", end: func(t *testing.T, u *procs, _ *proc, _ io.Closer) {
+			if _, err := u.closeStale(key, func(any) bool { return true }); err != nil {
+				t.Fatalf("procs.closeStale() error = %v", err)
+			}
+		}},
+		{name: "process closed whatever its turns", end: func(t *testing.T, u *procs, _ *proc, _ io.Closer) {
+			if _, err := u.closeIf(key, func(any) bool { return true }); err != nil {
+				t.Fatalf("procs.closeIf() error = %v", err)
+			}
+		}},
+		{name: "process stopped", end: func(t *testing.T, u *procs, _ *proc, _ io.Closer) {
+			release, err := u.stop(key)
+			if err != nil {
+				t.Fatalf("procs.stop() error = %v", err)
+			}
+			release()
+		}},
+		{name: "turn ended after the process exited", end: func(_ *testing.T, u *procs, a *proc, proc io.Closer) {
+			end := u.turn(key)
+			u.exited(a, proc)
+			end()
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			u := &procs{max: testMax}
+			a := u.get(key)
+			proc := &countingCloser{}
+			u.started(a, proc, nil)
+
+			tc.end(t, u, a, proc)
+
+			if u.knows(key) {
+				t.Fatalf("procs.knows(%q) after its process ended = true, want false", key)
+			}
+		})
+	}
+}
+
+func TestProcsKeepHeldKeys(t *testing.T) {
+	t.Parallel()
+	u := &procs{max: testMax}
+	key := userKey(0)
+	release := u.holdIdle(key)
+	if release == nil {
+		t.Fatalf("procs.holdIdle() of an idle key = nil, want a release")
+	}
+	u.forget(key)
+	if !u.knows(key) {
+		release()
+		t.Fatalf("procs.knows(%q) while its start is held = false, want true", key)
+	}
+	if again := u.holdIdle(key); again != nil {
+		again()
+		release()
+		t.Fatalf("procs.holdIdle() of a held key returned a release, want nil")
+	}
+	release()
+	if u.knows(key) {
+		t.Fatalf("procs.knows(%q) after its hold ended = true, want false", key)
+	}
+}
+
+func TestProcsAdmitDuringStopWaitsForRelease(t *testing.T) {
+	t.Parallel()
+	u := &procs{max: testMax}
+	key := userKey(0)
+	u.started(u.get(key), &countingCloser{}, nil)
+	release, err := u.stop(key)
+	if err != nil {
+		t.Fatalf("procs.stop() error = %v", err)
+	}
+	admitted := make(chan func(), 1)
+	go func() {
+		end, err := u.admit(key, nil, nil, false)
+		if err != nil {
+			t.Errorf("procs.admit() error = %v", err)
+		}
+		admitted <- end
+	}()
+
+	if _, ok := u.stateOf(key); ok {
+		t.Fatalf("procs.stateOf(%q) of a stopped process = true, want false", key)
+	}
+	release()
+	var end func()
+	within(t, "procs.admit()", func() { end = <-admitted })
+	if end == nil {
+		return
+	}
+	defer end()
+	if u.waitIdle(context.Background(), key, 0) {
+		t.Fatalf("procs.waitIdle(%q) during the admitted turn = true, want false", key)
+	}
 }

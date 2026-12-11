@@ -53,6 +53,10 @@ type ToolResult struct {
 // the oldest is forgotten first.
 const maxWatchedTasks = 1024
 
+// maxOpenToolCalls bounds the open tool calls a toolWatch follows per task.
+// A call past it is reported with only what its last update says.
+const maxOpenToolCalls = 1024
+
 // toolWatch follows the tool calls of each task in the agent's updates,
 // and passes those that end to done. It forgets a task once an execution
 // of it ends without waiting for an answer.
@@ -176,10 +180,16 @@ func (w *toolWatch) observe(ctx context.Context, execCtx *a2asrv.ExecutorContext
 		slog.Debug("decoding a tool call update", "task", execCtx.TaskID, "error", err)
 		return
 	}
+	ended := up.Status == "completed" || up.Status == "failed"
 	w.mu.Lock()
 	calls := w.calls(execCtx.TaskID)
 	tc := calls[up.ID]
 	if tc == nil {
+		if !ended && len(calls) >= maxOpenToolCalls {
+			w.mu.Unlock()
+			slog.Debug("not following a tool call past the limit of open calls", "task", execCtx.TaskID, "call", up.ID)
+			return
+		}
 		tc = &ToolResult{ID: up.ID}
 		calls[up.ID] = tc
 	}
@@ -190,9 +200,8 @@ func (w *toolWatch) observe(ctx context.Context, execCtx *a2asrv.ExecutorContext
 		tc.Kind = up.Kind
 	}
 	if out, ok := up.output(); ok {
-		tc.Output = out
+		tc.Output, tc.Truncated = truncateUTF8(out, MaxToolOutput)
 	}
-	ended := up.Status == "completed" || up.Status == "failed"
 	var res ToolResult
 	if ended {
 		tc.Status = up.Status
@@ -210,7 +219,6 @@ func (w *toolWatch) observe(ctx context.Context, execCtx *a2asrv.ExecutorContext
 	if call := toolrules.NewCall(res.Kind, res.Title, nil, servers); call.MCP {
 		res.Tool, res.MCP = call.Tool, true
 	}
-	res.Output, res.Truncated = truncateUTF8(res.Output, MaxToolOutput)
 	w.done(ctx, execCtx, res)
 }
 
@@ -243,7 +251,8 @@ func (up toolUpdate) output() (string, bool) {
 }
 
 // truncateUTF8 cuts s to at most n bytes without splitting a character,
-// and reports whether it cut.
+// and reports whether it cut. A cut s is copied, so that it doesn't keep
+// the whole of s in memory.
 func truncateUTF8(s string, n int) (string, bool) {
 	if len(s) <= n {
 		return s, false
@@ -251,5 +260,5 @@ func truncateUTF8(s string, n int) (string, bool) {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return s[:n], true
+	return strings.Clone(s[:n]), true
 }

@@ -345,3 +345,25 @@ func TestModesMatchTheRules(t *testing.T) {
 		t.Fatalf("egress modes wrong result (-want +got) diff = %s", diff)
 	}
 }
+
+func TestClosedEndpointRefusesNewBoundaries(t *testing.T) {
+	t.Parallel()
+	b := newBoundary(t, func() egress.Policy { return egress.Policy{} }, nil)
+	ep, err := b.Open("a", "")
+	if err != nil {
+		t.Fatalf("Boundary.Open() error = %v", err)
+	}
+	if err := ep.Close(); err != nil {
+		t.Fatalf("Endpoint.Close() error = %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- ep.AddBoundary() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatalf("Endpoint.AddBoundary() of a closed endpoint error = nil, want an error")
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("Endpoint.AddBoundary() of a closed endpoint didn't return within a minute")
+	}
+}

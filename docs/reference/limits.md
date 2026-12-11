@@ -186,6 +186,7 @@ This page lists the limits, caps and timeouts of the server, the relay and `a2a-
 | Input of a tool call in `hooks/beforeTool` | 64 KiB; a larger input is omitted |
 | `hooks/afterTool` request | 10 seconds. Up to 64 wait to be sent; more are dropped. |
 | Output of a tool call in `hooks/afterTool` | 64 KiB |
+| Open tool calls of one task that `hooks/afterTool` follows | 1024. A call past that is sent with only what the agent's last update about it says. |
 | An answer of the tools endpoint to `a2a-serve-sidecar` | 1 MiB |
 | A `POST` body from the sandbox to the tools endpoint when `beforeTool` is enabled | 1 MiB |
 | Requests of `a2a-serve-sidecar` to the tools endpoint at once | 16 |

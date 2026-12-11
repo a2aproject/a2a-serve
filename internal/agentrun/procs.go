@@ -33,6 +33,8 @@ var ErrStale = errors.New("the process of this turn is stale and busy")
 // started, and keeps a new one from starting until it is released.
 // They also keep the count of processes at max: a2aacp checks the count
 // before a process starts, so concurrent starts could exceed it.
+// An entry goes once no process of it runs or starts, no turn uses it and
+// nothing pins it.
 type procs struct {
 	// max bounds the processes that run or start; zero doesn't.
 	max int
@@ -44,6 +46,10 @@ type procs struct {
 }
 
 type proc struct {
+	key string
+	// pins counts those that hold the entry across its locks, guarded by
+	// procs.mu, so that it stays while they wait for or hold them.
+	pins int
 	// startMu is held while the process starts and while it is stopped.
 	startMu sync.Mutex
 	// childrenMu is held for reading while a process whose parent this is
@@ -76,15 +82,45 @@ func (e *AgentsBusyError) Error() string {
 func (u *procs) get(key string) *proc {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	return u.getLocked(key)
+}
+
+func (u *procs) getLocked(key string) *proc {
 	if u.keys == nil {
 		u.keys = map[string]*proc{}
 	}
 	a := u.keys[key]
 	if a == nil {
-		a = &proc{}
+		a = &proc{key: key}
 		u.keys[key] = a
 	}
 	return a
+}
+
+// pin returns the entry of key, creating it if needed, and keeps it until
+// unpin.
+func (u *procs) pin(key string) (a *proc, unpin func()) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	a = u.getLocked(key)
+	a.pins++
+	var once sync.Once
+	return a, func() {
+		once.Do(func() {
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			a.pins--
+			u.dropIdleLocked(a)
+		})
+	}
+}
+
+// dropIdleLocked drops the entry a if no process of it runs or starts, no
+// turn uses it and nothing pins it. It runs with u.mu held.
+func (u *procs) dropIdleLocked(a *proc) {
+	if a.proc == nil && !a.starting && a.turns == 0 && a.pins == 0 && u.keys[a.key] == a {
+		delete(u.keys, a.key)
+	}
 }
 
 // setParent records parent as the key whose stop also stops a.
@@ -117,26 +153,28 @@ func (u *procs) children(key string) []string {
 // holdChildStarts holds the starts of the processes whose parents are
 // keys, until release is called.
 func (u *procs) holdChildStarts(keys ...string) (release func()) {
-	keys = slices.Sorted(slices.Values(keys))
+	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
 	held := make([]*proc, len(keys))
+	unpins := make([]func(), len(keys))
 	for i, key := range keys {
-		held[i] = u.get(key)
+		held[i], unpins[i] = u.pin(key)
 		held[i].childrenMu.Lock()
 	}
 	return func() {
-		for _, a := range held {
+		for i, a := range held {
 			a.childrenMu.Unlock()
+			unpins[i]()
 		}
 	}
 }
 
-// forget drops the entry of key if no process of it runs or starts and no
-// turn uses it.
+// forget drops the entry of key if no process of it runs or starts, no
+// turn uses it and nothing pins it.
 func (u *procs) forget(key string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if a := u.keys[key]; a != nil && a.proc == nil && !a.starting && a.turns == 0 {
-		delete(u.keys, key)
+	if a := u.keys[key]; a != nil {
+		u.dropIdleLocked(a)
 	}
 }
 
@@ -157,6 +195,7 @@ func (u *procs) reserve(a *proc) (release func(), err error) {
 			defer u.mu.Unlock()
 			u.starting--
 			a.starting = false
+			u.dropIdleLocked(a)
 		})
 	}, nil
 }
@@ -173,8 +212,8 @@ func (u *procs) runningLocked() int {
 
 // turn counts a turn in the process of key until end.
 func (u *procs) turn(key string) (end func()) {
-	a := u.get(key)
 	u.mu.Lock()
+	a := u.getLocked(key)
 	a.turns++
 	u.mu.Unlock()
 	return u.endTurnOnce(a)
@@ -192,6 +231,7 @@ func (u *procs) endTurnOnce(a *proc) func() {
 				close(a.idle)
 				a.idle = nil
 			}
+			u.dropIdleLocked(a)
 		})
 	}
 }
@@ -199,9 +239,9 @@ func (u *procs) endTurnOnce(a *proc) func() {
 // waitIdle waits up to d for the turns in the process of key to end, and
 // reports whether they did.
 func (u *procs) waitIdle(ctx context.Context, key string, d time.Duration) bool {
-	a := u.get(key)
 	u.mu.Lock()
-	if a.turns == 0 {
+	a := u.keys[key]
+	if a == nil || a.turns == 0 {
 		u.mu.Unlock()
 		return true
 	}
@@ -275,13 +315,18 @@ func (u *procs) stateOf(key string) (any, bool) {
 	return a.state, true
 }
 
-// admit counts a turn in the process of key until release. A process that
-// stale reports stale stops first if no turn uses it. If one does, only an
-// answer to a waiting task may use it; other turns get ErrStale. A nil
-// stale finds no process stale.
-func (u *procs) admit(key string, stale func(state any) bool, answer bool) (release func(), err error) {
-	a := u.get(key)
+// admit counts a turn in the process of key until release, after it
+// records parent, if set, as the key whose stop also stops it. A process
+// that stale reports stale stops first if no turn uses it. If one does,
+// only an answer to a waiting task may use it; other turns get ErrStale. A
+// nil stale finds no process stale.
+func (u *procs) admit(key string, parent *string, stale func(state any) bool, answer bool) (release func(), err error) {
+	a, unpin := u.pin(key)
+	defer unpin()
 	u.mu.Lock()
+	if parent != nil {
+		a.parent = *parent
+	}
 	if a.proc == nil {
 		// A closer unsets the process before it closes it, holding startMu
 		// until it did; a turn admitted before that would run in the
@@ -325,10 +370,12 @@ func (u *procs) admit(key string, stale func(state any) bool, answer bool) (rele
 // from starting until it closed, so that a new process doesn't start under
 // the same container name. It reports whether it closed one.
 func (u *procs) closeStale(key string, stale func(state any) bool) (bool, error) {
-	u.mu.Lock()
-	a := u.keys[key]
-	u.mu.Unlock()
-	if a == nil || !a.startMu.TryLock() {
+	if !u.knows(key) {
+		return false, nil
+	}
+	a, unpin := u.pin(key)
+	defer unpin()
+	if !a.startMu.TryLock() {
 		return false, nil
 	}
 	defer a.startMu.Unlock()
@@ -345,9 +392,10 @@ func (u *procs) closeStale(key string, stale func(state any) bool) (bool, error)
 
 // closeIf closes the process of key if cond reports true for its state,
 // whatever its turns, while holding it from starting. It keeps the entry
-// of key, which counts the turns. It reports whether it closed one.
+// of key while turns use it. It reports whether it closed one.
 func (u *procs) closeIf(key string, cond func(state any) bool) (bool, error) {
-	a := u.get(key)
+	a, unpin := u.pin(key)
+	defer unpin()
 	a.startMu.Lock()
 	defer a.startMu.Unlock()
 	u.mu.Lock()
@@ -364,8 +412,9 @@ func (u *procs) closeIf(key string, cond func(state any) bool) (bool, error) {
 // holdIdle holds the process of key from starting until release is called,
 // unless the process runs or starts: then release is nil.
 func (u *procs) holdIdle(key string) (release func()) {
-	a := u.get(key)
+	a, unpin := u.pin(key)
 	if !a.startMu.TryLock() {
+		unpin()
 		return nil
 	}
 	u.mu.Lock()
@@ -373,9 +422,13 @@ func (u *procs) holdIdle(key string) (release func()) {
 	u.mu.Unlock()
 	if busy {
 		a.startMu.Unlock()
+		unpin()
 		return nil
 	}
-	return a.startMu.Unlock
+	return func() {
+		a.startMu.Unlock()
+		unpin()
+	}
 }
 
 // exited forgets proc once it is closed.
@@ -385,36 +438,35 @@ func (u *procs) exited(a *proc, proc io.Closer) {
 	if a.proc == proc {
 		a.proc = nil
 	}
+	u.dropIdleLocked(a)
 }
 
 // stop closes the processes of keys, and holds them from starting until
-// release is called, which also forgets the keys.
+// release is called, which also forgets the keys that no turn uses.
 func (u *procs) stop(keys ...string) (release func(), err error) {
-	keys = slices.Sorted(slices.Values(keys))
+	keys = slices.Compact(slices.Sorted(slices.Values(keys)))
 	held := make([]*proc, 0, len(keys))
+	var unpins []func()
 	release = func() {
-		u.mu.Lock()
 		for i, a := range held {
-			if u.keys[keys[i]] == a {
-				delete(u.keys, keys[i])
-			}
-		}
-		u.mu.Unlock()
-		for _, a := range held {
 			a.startMu.Unlock()
+			unpins[i]()
 		}
 	}
 	for _, key := range keys {
-		a := u.get(key)
+		a, unpin := u.pin(key)
 		a.startMu.Lock()
 		held = append(held, a)
+		unpins = append(unpins, unpin)
 	}
-	// Each process can take seconds to exit, so they stop together.
+	// Each process can take seconds to exit, so they stop together. A turn
+	// admitted meanwhile waits for release, as for any closer.
 	errs := make([]error, len(held))
 	var wg sync.WaitGroup
 	for i, a := range held {
 		u.mu.Lock()
 		proc := a.proc
+		a.proc = nil
 		u.mu.Unlock()
 		if proc == nil {
 			continue

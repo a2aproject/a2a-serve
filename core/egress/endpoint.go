@@ -68,11 +68,13 @@ func (e *Endpoint) newBoundary(hostGateway func(ctx context.Context, port uint16
 		return nil, err
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	if e.closed {
+		e.mu.Unlock()
+		// Close runs OnClose, which takes e.mu.
 		return nil, errors.Join(errors.New("the egress endpoint is closed"), b.Close())
 	}
 	e.boundaries[b] = struct{}{}
+	e.mu.Unlock()
 	return b, nil
 }
 
