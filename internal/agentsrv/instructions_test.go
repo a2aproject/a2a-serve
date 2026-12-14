@@ -20,7 +20,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -35,6 +34,7 @@ import (
 	"github.com/a2aproject/a2a-serve/internal/auth"
 	"github.com/a2aproject/a2a-serve/internal/cardinfo"
 	"github.com/a2aproject/a2a-serve/internal/network"
+	"github.com/a2aproject/a2a-serve/internal/testutil"
 )
 
 func TestWriteSection(t *testing.T) {
@@ -314,8 +314,8 @@ func TestWriteInstructionsSkipsFilesItCannotRead(t *testing.T) {
 		{
 			name: "FIFO",
 			setup: func(t *testing.T, path string) {
-				if err := syscall.Mkfifo(path, 0o600); err != nil {
-					t.Fatal(err)
+				if err := testutil.Mkfifo(path, 0o600); err != nil {
+					t.Skipf("mkfifo: %v", err)
 				}
 			},
 		},

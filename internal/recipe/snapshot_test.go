@@ -20,10 +20,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/a2aproject/a2a-serve/internal/testutil"
 )
 
 func sha(s string) string {
@@ -138,7 +139,7 @@ func TestScanRefuses(t *testing.T) {
 		{
 			name: "named pipe",
 			setup: func(t *testing.T, dir string) {
-				if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o644); err != nil {
+				if err := testutil.Mkfifo(filepath.Join(dir, "pipe"), 0o644); err != nil {
 					t.Skipf("mkfifo: %v", err)
 				}
 			},

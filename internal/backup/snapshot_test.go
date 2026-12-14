@@ -28,13 +28,13 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/a2aproject/a2a-serve/internal/fsutil"
+	"github.com/a2aproject/a2a-serve/internal/testutil"
 )
 
 // hookWriter calls onHeader with the entry name of every tar header block
@@ -133,14 +133,20 @@ func TestAddTreeSkipsFileReplacedDuringCopy(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name    string
+		fifo    bool
 		replace func(t *testing.T, path string) error
 	}{
-		{name: "FIFO", replace: func(_ *testing.T, path string) error { return syscall.Mkfifo(path, 0o600) }},
+		{name: "FIFO", fifo: true, replace: func(_ *testing.T, path string) error { return testutil.Mkfifo(path, 0o600) }},
 		{name: "symlink out of the tree", replace: func(t *testing.T, path string) error { return os.Symlink(t.TempDir(), path) }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if tc.fifo {
+				if err := testutil.Mkfifo(filepath.Join(t.TempDir(), "probe"), 0o600); err != nil {
+					t.Skipf("mkfifo: %v", err)
+				}
+			}
 			root := t.TempDir()
 			writeFiles(t, root, map[string]string{"a": "1", "f": "2"})
 			var logs bytes.Buffer

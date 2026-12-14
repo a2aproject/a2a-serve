@@ -16,20 +16,19 @@ package testutil
 
 import (
 	"os"
-	"syscall"
 	"testing"
 )
 
 // WriteExecutable writes an executable file for a test to run. A child
 // forked by a parallel test while the file is open for writing keeps the
 // descriptor until it execs, and running the file then fails with ETXTBSY
-// (golang.org/issue/22315). Holding syscall.ForkLock keeps forks out of
-// that window.
+// (golang.org/issue/22315). Holding the fork lock keeps forks out of that
+// window.
 func WriteExecutable(t testing.TB, path string, data []byte) {
 	t.Helper()
-	syscall.ForkLock.RLock()
+	lockForks()
 	err := os.WriteFile(path, data, 0o755)
-	syscall.ForkLock.RUnlock()
+	unlockForks()
 	if err != nil {
 		t.Fatalf("os.WriteFile(%q) error = %v", path, err)
 	}

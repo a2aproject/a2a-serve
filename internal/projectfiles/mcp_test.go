@@ -18,11 +18,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+
+	"github.com/a2aproject/a2a-serve/internal/testutil"
 )
 
 func writeFile(t *testing.T, path, content string) {
@@ -382,8 +383,8 @@ func TestProjectReadsDoNotBlockOnFIFO(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Mkfifo(path, 0o600); err != nil {
-				t.Fatal(err)
+			if err := testutil.Mkfifo(path, 0o600); err != nil {
+				t.Skipf("mkfifo: %v", err)
 			}
 			done := make(chan error, 1)
 			go func() { done <- tc.read(dir) }()
