@@ -190,7 +190,7 @@ site/build.sh serve                  # preview the site with live reload
 Releases are cut by [release-please](https://github.com/googleapis/release-please)
 from the Conventional Commits on `main`: it keeps a release pull request up to
 date, and merging it tags the release. [GoReleaser](https://goreleaser.com)
-(`.goreleaser.yaml`) then attaches the binaries for Linux and macOS with
+(`.goreleaser.yaml`) then attaches the binaries for Linux and macOS (Apple silicon) with
 their checksums, puts the Agent Mesh network provider in each archive next to
 `a2a-serve`, and opens a pull request with the Homebrew formula in the
 `a2aproject/a2a-cli` tap. Try the build locally with

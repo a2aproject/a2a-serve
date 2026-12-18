@@ -29,7 +29,7 @@ Turn opencode, Claude Code, GitHub Copilot CLI, Antigravity CLI, or any ACP codi
 
 ## Quickstart
 
-Install `a2a-serve` and the `a2a` CLI on macOS or Linux:
+Install `a2a-serve` and the `a2a` CLI on macOS (Apple silicon) or Linux:
 
 ```bash
 brew tap a2aproject/a2a-cli https://github.com/a2aproject/a2a-cli

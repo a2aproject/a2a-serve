@@ -15,6 +15,8 @@ Without Homebrew, run the install script:
 curl -fsSL https://raw.githubusercontent.com/a2aproject/a2a-serve/main/install.sh | sh
 ```
 
+There is no prebuilt Intel macOS build, so build from source there:
+
 <details markdown="1">
 <summary>Build from <code>main</code> with Go 1.26+</summary>
 

@@ -33,6 +33,10 @@ builds:
     goarch:
       - amd64
       - arm64
+    ignore:
+      # No Intel macOS build.
+      - goos: darwin
+        goarch: amd64
 
   # a2a-serve-sidecar serves a sandboxed agent to a host process. It ships in the
   # archive next to a2a-serve, and runs as `a2a serve-sidecar`.
@@ -52,6 +56,10 @@ builds:
     goarch:
       - amd64
       - arm64
+    ignore:
+      # No Intel macOS build.
+      - goos: darwin
+        goarch: amd64
 
   # The Agent Mesh network provider ships in the archive next to a2a-serve,
   # which runs it to join relays. It is its own module, so the core go.mod
@@ -72,6 +80,10 @@ builds:
     goarch:
       - amd64
       - arm64
+    ignore:
+      # No Intel macOS build.
+      - goos: darwin
+        goarch: amd64
 
 archives:
   - id: a2a-serve

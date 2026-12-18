@@ -34,11 +34,19 @@ platform() {
     Darwin) os=darwin ;;
     *) fail "unsupported OS $(uname -s): download a release from $SERVE_REPO/releases" ;;
   esac
-  case "$(uname -m)" in
+  cpu=$(uname -m)
+  # A shell running under Rosetta reports x86_64 on Apple Silicon.
+  if [ "$os" = darwin ] && [ "$cpu" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+    cpu=arm64
+  fi
+  case "$cpu" in
     x86_64 | amd64) arch=amd64 ;;
     aarch64 | arm64) arch=arm64 ;;
-    *) fail "unsupported CPU $(uname -m)" ;;
+    *) fail "unsupported CPU $cpu" ;;
   esac
+  if [ "$os" = darwin ] && [ "$arch" = amd64 ]; then
+    fail "there is no prebuilt macOS Intel binary: build from source, see $SERVE_REPO/blob/main/docs/getting-started.md#install"
+  fi
 }
 
 # latest prints the tag of the latest release of a repository.
