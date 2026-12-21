@@ -260,6 +260,24 @@ func (m *memory) OpenRange(ctx context.Context, p string, offset, length int64) 
 	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
+// OpenPinned implements [PinnedOpener]. The node's data is never changed in
+// place, so the returned reader keeps the version it opened.
+func (m *memory) OpenPinned(ctx context.Context, p string) (PinnedFile, error) {
+	if err := checkPath("open", p); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.nodes[p]
+	switch {
+	case !ok:
+		return nil, &fs.PathError{Op: "open", Path: p, Err: fs.ErrNotExist}
+	case !n.mode.IsRegular():
+		return nil, &fs.PathError{Op: "open", Path: p, Err: errNotFile}
+	}
+	return bytesPinned{bytes.NewReader(n.data)}, nil
+}
+
 // checkWriteLocked fails if a write of p with ifVersion can't replace
 // what p holds, and returns its node.
 func (m *memory) checkWriteLocked(p, ifVersion string) (*memNode, error) {

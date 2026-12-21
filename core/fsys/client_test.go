@@ -222,6 +222,11 @@ func TestHandlerRefusesBadRequests(t *testing.T) {
 		{name: "several ranges", method: "GET", target: "/file?path=f", header: http.Header{"Range": {"bytes=0-1,3-4"}}, want: 400},
 		{name: "large request body", method: "POST", target: "/mkdir", body: `{"path":"` + strings.Repeat("a", 70<<10) + `"}`, want: 400},
 		{name: "negative wait", method: "GET", target: "/changes?wait=-1", want: 400},
+		{name: "open without a path", method: "POST", target: "/open", want: 400},
+		{name: "open a directory", method: "POST", target: "/open?path=.", want: 400},
+		{name: "open without a handle", method: "GET", target: "/open", want: 400},
+		{name: "read an unopened handle", method: "GET", target: "/open?handle=deadbeef", want: 404},
+		{name: "close an unopened handle", method: "DELETE", target: "/open?handle=deadbeef", want: 404},
 		{name: "unknown route", method: "GET", target: "/other", want: 404},
 	}
 	for _, tc := range tests {

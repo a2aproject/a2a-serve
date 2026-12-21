@@ -32,8 +32,9 @@ import (
 type detached struct{ tree fsys.FS }
 
 var (
-	_ fsys.FS          = detached{}
-	_ fsys.RangeOpener = detached{}
+	_ fsys.FS           = detached{}
+	_ fsys.RangeOpener  = detached{}
+	_ fsys.PinnedOpener = detached{}
 )
 
 func (d detached) Stat(ctx context.Context, p string) (fsys.Info, error) {
@@ -50,6 +51,10 @@ func (d detached) Open(ctx context.Context, p string) (io.ReadCloser, error) {
 
 func (d detached) OpenRange(ctx context.Context, p string, offset, length int64) (io.ReadCloser, error) {
 	return fsys.OpenRange(context.WithoutCancel(ctx), d.tree, p, offset, length)
+}
+
+func (d detached) OpenPinned(ctx context.Context, p string) (fsys.PinnedFile, error) {
+	return fsys.OpenPinned(context.WithoutCancel(ctx), d.tree, p)
 }
 
 func (d detached) Write(ctx context.Context, p string, r io.Reader, mode fs.FileMode, ifVersion string) (fsys.Info, error) {

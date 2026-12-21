@@ -245,7 +245,16 @@ func (n *node) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uint32,
 		return nil, 0, syscall.EINVAL
 	}
 	writable := flags&syscall.O_ACCMODE != syscall.O_RDONLY
+	readable := flags&syscall.O_ACCMODE != syscall.O_WRONLY
+	var pinned fsys.PinnedFile
+	if readable && !(writable && flags&syscall.O_TRUNC != 0) {
+		pinned, err = fsys.OpenPinned(ctx, n.m.tree, p)
+		if err != nil {
+			return nil, 0, errno(err)
+		}
+	}
 	h := n.newHandle(info.Mode.Perm(), writable)
+	h.pinned = pinned
 	if writable && flags&syscall.O_TRUNC != 0 {
 		if e := h.truncateEmpty(); e != 0 {
 			return nil, 0, release(ctx, h, e)
