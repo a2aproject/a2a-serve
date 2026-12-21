@@ -99,6 +99,45 @@ func TestMountReadsAndWrites(t *testing.T) {
 	}
 }
 
+func TestMountKeepsFileVersionWhenReplaced(t *testing.T) {
+	t.Parallel()
+	dir, tree := mountTree(t, Options{})
+	old := strings.Repeat("old line\n", 2048)
+	put(t, tree, "log", old, 0o644)
+
+	f, err := os.Open(filepath.Join(dir, "log"))
+	if err != nil {
+		t.Fatalf("os.Open(log) error = %v", err)
+	}
+	t.Cleanup(func() { closeQuietly(t, f) })
+	if err := os.WriteFile(filepath.Join(dir, "log.tmp"), []byte("new"), 0o644); err != nil {
+		t.Fatalf("os.WriteFile(log.tmp) error = %v", err)
+	}
+	if err := os.Rename(filepath.Join(dir, "log.tmp"), filepath.Join(dir, "log")); err != nil {
+		t.Fatalf("os.Rename(log.tmp, log) error = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "log")); err != nil || string(got) != "new" {
+		t.Fatalf("os.ReadFile(log) after the write = %q, %v, want the new contents", got, err)
+	}
+	got, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("reading the open log error = %v", err)
+	}
+	if string(got) != old {
+		t.Fatalf("the open log = %d bytes, want the %d bytes it opened", len(got), len(old))
+	}
+	tail := make([]byte, 8)
+	if _, err := f.ReadAt(tail, int64(len(old)-len(tail))); err != nil {
+		t.Fatalf("reading the tail of the open log error = %v", err)
+	}
+	if string(tail) != old[len(old)-len(tail):] {
+		t.Fatalf("the tail of the open log = %q, want %q", tail, old[len(old)-len(tail):])
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("closing log error = %v", err)
+	}
+}
+
 // TestMountWritesWholeFilesOnClose runs alone: a fork in this process,
 // such as by another test, closes the child's copy of the open file when
 // it execs, which flushes the file to the tree, as every close does.

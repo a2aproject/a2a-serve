@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -34,13 +35,16 @@ import (
 // file to [MaxFileSize], a listing and a batch of changes to [MaxEntries],
 // and a request for changes to [MaxChangesWait].
 func Handler(f FS) http.Handler {
-	h := &handler{fs: f, slots: make(chan struct{}, maxInFlight)}
+	h := &handler{fs: f, slots: make(chan struct{}, maxInFlight), pins: map[string]PinnedFile{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stat", h.stat)
 	mux.HandleFunc("GET /list", h.list)
 	mux.HandleFunc("GET /file", h.read)
 	mux.HandleFunc("PUT /file", h.write)
 	mux.HandleFunc("DELETE /file", h.remove)
+	mux.HandleFunc("POST /open", h.openPinned)
+	mux.HandleFunc("GET /open", h.readPinned)
+	mux.HandleFunc("DELETE /open", h.closePinned)
 	mux.HandleFunc("POST /mkdir", h.mkdir)
 	mux.HandleFunc("POST /symlink", h.symlink)
 	mux.HandleFunc("POST /rename", h.rename)
@@ -53,6 +57,9 @@ type handler struct {
 	fs    FS
 	mux   *http.ServeMux
 	slots chan struct{}
+
+	pinMu sync.Mutex
+	pins  map[string]PinnedFile
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {

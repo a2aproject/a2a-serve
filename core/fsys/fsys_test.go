@@ -929,6 +929,46 @@ func TestTreesOpenRangesWithoutReadingWhatComesBefore(t *testing.T) {
 	}
 }
 
+func TestOpenPinnedKeepsTheVersionItOpened(t *testing.T) {
+	forEach(t, func(t *testing.T, newFS func(int) fsys.FS) {
+		tree := newTree(t, newFS)
+		ctx := context.Background()
+		const old = "the old version of the file"
+		write(t, tree, "f", old, 0o644)
+		f, err := fsys.OpenPinned(ctx, tree, "f")
+		if err != nil {
+			t.Fatalf("FS.OpenPinned(f) error = %v", err)
+		}
+		write(t, tree, "f", "new", 0o644)
+		if got := read(t, tree, "f"); got != "new" {
+			t.Fatalf("FS.Open(f) after the write = %q, want %q", got, "new")
+		}
+		got := make([]byte, len(old))
+		if _, err := f.ReadAt(got, 0); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("PinnedFile.ReadAt(f, 0) error = %v", err)
+		}
+		if string(got) != old {
+			t.Fatalf("PinnedFile.ReadAt(f, 0) = %q, want the old version %q", got, old)
+		}
+		tail := make([]byte, 4)
+		if _, err := f.ReadAt(tail, int64(len(old)-len(tail))); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatalf("PinnedFile.ReadAt(f, tail) error = %v", err)
+		}
+		if string(tail) != old[len(old)-len(tail):] {
+			t.Fatalf("PinnedFile.ReadAt(f, tail) = %q, want %q", tail, old[len(old)-len(tail):])
+		}
+		if n, err := f.ReadAt(make([]byte, 1), int64(len(old))); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("PinnedFile.ReadAt(f, end) = %d, %v, want 0, io.EOF", n, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("PinnedFile.Close() error = %v", err)
+		}
+		if _, err := fsys.OpenPinned(ctx, tree, "missing"); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("FS.OpenPinned(missing) error = %v, want fs.ErrNotExist", err)
+		}
+	})
+}
+
 func TestReadDirDescribesEntriesAsStat(t *testing.T) {
 	t.Parallel()
 	forEach(t, func(t *testing.T, newFS func(int) fsys.FS) {

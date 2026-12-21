@@ -238,7 +238,10 @@ type probedTree struct {
 	stats, readDirs, opens, unbounded, streamed, held atomic.Int64
 }
 
-var _ fsys.RangeOpener = (*probedTree)(nil)
+var (
+	_ fsys.RangeOpener  = (*probedTree)(nil)
+	_ fsys.PinnedOpener = (*probedTree)(nil)
+)
 
 func (p *probedTree) serveCounts(w http.ResponseWriter, _ *http.Request) {
 	c := probeCounts{
@@ -270,6 +273,25 @@ func (p *probedTree) OpenRange(ctx context.Context, path string, offset, length 
 		p.unbounded.Add(1)
 	}
 	return p.count(fsys.OpenRange(ctx, p.FS, path, offset, length))
+}
+
+func (p *probedTree) OpenPinned(ctx context.Context, path string) (fsys.PinnedFile, error) {
+	f, err := fsys.OpenPinned(ctx, p.FS, path)
+	if err != nil {
+		return nil, err
+	}
+	return countingPinned{PinnedFile: f, n: &p.streamed}, nil
+}
+
+type countingPinned struct {
+	fsys.PinnedFile
+	n *atomic.Int64
+}
+
+func (c countingPinned) ReadAt(b []byte, off int64) (int, error) {
+	n, err := c.PinnedFile.ReadAt(b, off)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 func (p *probedTree) count(rc io.ReadCloser, err error) (io.ReadCloser, error) {

@@ -304,6 +304,34 @@ func (d *dir) OpenRange(ctx context.Context, p string, offset, length int64) (rc
 	return rc, err
 }
 
+// OpenPinned implements [PinnedOpener]. It opens the file once and returns
+// the descriptor, which keeps the version it opened after the path changes.
+func (d *dir) OpenPinned(ctx context.Context, p string) (f PinnedFile, err error) {
+	err = d.in("open", p, func(r hostRoot, name string) error {
+		fi, err := r.Lstat(name)
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return &fs.PathError{Op: "open", Path: p, Err: errNotFile}
+		}
+		file, err := openChecked(r, p, fs.FileMode.IsRegular, errNotFile)
+		if err != nil {
+			return err
+		}
+		ffi, err := file.Stat()
+		if err != nil {
+			return errors.Join(err, file.Close())
+		}
+		if !ffi.Mode().IsRegular() {
+			return errors.Join(&fs.PathError{Op: "open", Path: p, Err: errNotFile}, file.Close())
+		}
+		f = file
+		return nil
+	})
+	return f, err
+}
+
 // openChecked opens the entry at p and fails with notIs unless is
 // reports true of its type. The entry can change after the caller checked
 // its type, so the open doesn't wait for a writer of a FIFO or the carrier

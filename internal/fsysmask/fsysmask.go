@@ -100,8 +100,9 @@ type masked struct {
 }
 
 var (
-	_ fsys.FS          = (*masked)(nil)
-	_ fsys.RangeOpener = (*masked)(nil)
+	_ fsys.FS           = (*masked)(nil)
+	_ fsys.RangeOpener  = (*masked)(nil)
+	_ fsys.PinnedOpener = (*masked)(nil)
 )
 
 // kind is what a path of the tree is under the masks.
@@ -329,6 +330,34 @@ func (m *masked) OpenRange(ctx context.Context, p string, offset, length int64) 
 	}
 	return fsys.OpenRange(ctx, m.tree, p, offset, length)
 }
+
+// OpenPinned implements [fsys.PinnedOpener].
+func (m *masked) OpenPinned(ctx context.Context, p string) (fsys.PinnedFile, error) {
+	pl := m.classify(p)
+	if err := m.checkParents(ctx, "open", p, pl.kind); err != nil {
+		return nil, err
+	}
+	switch pl.kind {
+	case hidden:
+		return nil, notExist("open", p)
+	case privateRoot:
+		return nil, &fs.PathError{Op: "open", Path: p, Err: syscall.EISDIR}
+	case private:
+		return fsys.OpenPinned(ctx, m.privateTree, p)
+	case fixed:
+		if _, err := m.tree.Stat(ctx, p); err != nil {
+			return nil, err
+		}
+		return bytesPinned{bytes.NewReader(m.rules.Files[p])}, nil
+	}
+	return fsys.OpenPinned(ctx, m.tree, p)
+}
+
+type bytesPinned struct {
+	*bytes.Reader
+}
+
+func (bytesPinned) Close() error { return nil }
 
 func (m *masked) Write(ctx context.Context, p string, r io.Reader, mode fs.FileMode, ifVersion string) (fsys.Info, error) {
 	pl := m.classify(p)

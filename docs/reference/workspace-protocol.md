@@ -46,6 +46,9 @@ Fields with a zero value may be left out.
 | `GET /stat?path=P` | | `200` with the entry at `P`. A symlink isn't followed. |
 | `GET /list?path=P` | | `200` with `{"entries":[...]}`, the entries of the directory `P` sorted by name |
 | `GET /file?path=P` | | `200` with the bytes of the file `P`, and its version in quotes in `ETag` |
+| `POST /open?path=P` | | `200` with `{"handle":"H"}`, a handle for the version of the file `P` it opened |
+| `GET /open?handle=H&offset=N` | | `200` with the bytes of that version from `N` to its end, also after `P` changed |
+| `DELETE /open?handle=H` | | `204`. It closes the handle. |
 | `PUT /file?path=P&mode=0644` | The new contents | `200` with the entry written. It replaces the file or creates it, and creates the missing parent directories. `mode` is octal. |
 | `DELETE /file?path=P` | | `204`. It removes the entry, a directory with its contents. |
 | `POST /mkdir` | `{"path":"P","mode":493}` | `204`. It creates the directory and its missing parents. A directory already there isn't an error. |
@@ -56,6 +59,10 @@ Fields with a zero value may be left out.
 ### Ranges
 
 `GET /file` takes one range, `Range: bytes=FIRST-` or `Range: bytes=FIRST-LAST`, and answers `206` with `Content-Range`. A range that starts past the end of the file gets `416`.
+
+### Open files
+
+`POST /open` opens the file at `path` and returns a handle for the version it opened. `GET /open` reads that version from `offset` to its end, even after a write replaced the entry at the path. `DELETE /open` closes the handle. A handle that isn't open answers `404` with the code `not_exist`.
 
 ### Conditional writes
 

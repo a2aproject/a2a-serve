@@ -15,6 +15,7 @@
 package fsys
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -256,6 +257,56 @@ func OpenRange(ctx context.Context, f FS, path string, offset, length int64) (io
 	}
 	return limitedReadCloser{Reader: io.LimitReader(rc, length), Closer: rc}, nil
 }
+
+// PinnedFile is a regular file opened at a version of an entry. Reads at
+// any offset see that version, even after the entry is replaced.
+type PinnedFile interface {
+	io.ReaderAt
+	io.Closer
+}
+
+// PinnedOpener is a tree that opens a file and keeps the version it opened
+// for reads at any offset.
+type PinnedOpener interface {
+	// OpenPinned opens the regular file at path and keeps the version it
+	// opened for reads at any offset.
+	OpenPinned(ctx context.Context, path string) (PinnedFile, error)
+}
+
+// OpenPinned opens the regular file at path of f at its current version and
+// keeps it for reads at any offset. It uses f's own OpenPinned when f is a
+// [PinnedOpener], and otherwise reads the whole file into memory.
+func OpenPinned(ctx context.Context, f FS, path string) (PinnedFile, error) {
+	if po, ok := f.(PinnedOpener); ok {
+		return po.OpenPinned(ctx, path)
+	}
+	info, err := f.Stat(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode.IsRegular() {
+		return nil, &fs.PathError{Op: "open", Path: path, Err: errNotFile}
+	}
+	rc, err := f.Open(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, MaxFileSize+1))
+	err = errors.Join(err, rc.Close())
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxFileSize {
+		return nil, &fs.PathError{Op: "open", Path: path, Err: errTooLarge}
+	}
+	return bytesPinned{bytes.NewReader(data)}, nil
+}
+
+type bytesPinned struct {
+	*bytes.Reader
+}
+
+func (bytesPinned) Close() error { return nil }
 
 type limitedReadCloser struct {
 	io.Reader

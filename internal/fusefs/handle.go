@@ -54,6 +54,9 @@ type handle struct {
 	rc       io.ReadCloser
 	pos, end int64
 	eof      bool
+	// pinned is the file opened at the version it had when the handle was
+	// opened. Reads of it see that version after the path changes.
+	pinned fsys.PinnedFile
 }
 
 const (
@@ -201,6 +204,13 @@ func (h *handle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadRes
 	defer h.mu.Unlock()
 	if h.buf != nil {
 		n, err := h.buf.ReadAt(dest[:max(min(int64(len(dest)), h.size-off), 0)], off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, errno(err)
+		}
+		return fuse.ReadResultData(dest[:n]), 0
+	}
+	if h.pinned != nil {
+		n, err := h.pinned.ReadAt(dest, off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, errno(err)
 		}
@@ -391,14 +401,20 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	defer cancel()
 	e := h.flushLocked(ctx)
 	var err error
+	if h.pinned != nil {
+		err = h.pinned.Close()
+		h.pinned = nil
+	}
 	if h.buf != nil {
-		err = h.buf.Close()
+		err = errors.Join(err, h.buf.Close())
 		h.buf = nil
 	}
 	h.n.m.budget.release(h.reserved)
 	h.reserved = 0
 	if ce := h.closeStreamLocked(); err == nil {
 		err = errorOf(ce)
+	} else if ce != 0 {
+		err = errors.Join(err, errorOf(ce))
 	}
 	if e != 0 {
 		return e
